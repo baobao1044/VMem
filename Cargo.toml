@@ -28,6 +28,7 @@ members = [
     "crates/hyperram-faiss-duel",
     "crates/hyperram-vram",
     "crates/hyperram-v3",
+    "crates/vmem-gguf",
 ]
 
 [workspace.package]

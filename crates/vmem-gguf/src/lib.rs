@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+// VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+// Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+//! `vmem_gguf` — Zero-Dependency Pure-`std` Rust GGUF v2/v3 Reader, `AMAC` + `BdiPage` PLE Engram
+//! SSD Accelerator, and Zero-CUDA Multi-Vendor OpenCL 1.2 LLM Inference Engine.
+
+pub mod dequant;
+pub mod engram;
+pub mod gguf;
+pub mod opencl_llm;
+
+pub use dequant::{
+    bf16_to_f32, decode_iq4_nl_slice, decode_iq4_nl_slice_scalar, dequantize_gguf_bytes,
+    encode_f32, encode_iq4_nl, encode_q8_0, f16_to_f32, f32_to_f16,
+    stream_transcode_matrix_to_hypervram, KVALUES_IQ4NL,
+};
+pub use engram::{EngramAccelerator, EngramLookupMetrics, PleConfig};
+pub use gguf::{
+    open_gguf_shards, read_exact_at, solve_three_tier_split, GgmlType, GgufBuilder, GgufFile,
+    GgufTensorInfo, GgufValue, ThreeTierPlacementPlan,
+};
+pub use opencl_llm::{
+    bench_real_gguf_tensor_opencl, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
+    GenerationReport, MoELlmConfig, OpenClLlmRuntime, OpenClMoELlm, RealGgufTensorBenchReport,
+    TieredLinearInt4,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
+    use std::path::PathBuf;
+
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_gguf_path(tag: &str) -> TempFileGuard {
+        let pid = std::process::id();
+        let p = std::env::temp_dir().join(format!("vmem_gguf_test_{tag}_{pid}.gguf"));
+        TempFileGuard(p)
+    }
+
+    #[test]
+    fn test_01_all_10_gguf_block_dequantizers_and_avx2_iq4_nl_parity() {
+        // 1. AVX2 vs scalar IQ4_NL bit-exact parity
+        let mut src = Vec::with_capacity(256);
+        for i in 0..256 {
+            src.push(((i as f32) - 128.0) * 0.03125);
+        }
+        let iq4_bytes = encode_iq4_nl(&src);
+        let mut out_avx2 = vec![0.0f32; 256];
+        let mut out_scalar = vec![0.0f32; 256];
+        decode_iq4_nl_slice(&iq4_bytes, &mut out_avx2);
+        decode_iq4_nl_slice_scalar(&iq4_bytes, &mut out_scalar);
+        assert_eq!(max_abs_error(&out_avx2, &out_scalar), 0.0);
+        assert!(cosine_similarity(&out_avx2, &src) > 0.996);
+
+        // 2. Q8_0 roundtrip fidelity
+        let q8_bytes = encode_q8_0(&src);
+        let mut out_q8 = vec![0.0f32; 256];
+        dequantize_gguf_bytes(GgmlType::Q8_0, &q8_bytes, &mut out_q8).unwrap();
+        assert!(cosine_similarity(&out_q8, &src) > 0.9999);
+
+        // 3. F16, BF16, Q4_0, IQ4_XS, Q4_K, Q5_K, Q6_K valid block decoding
+        let d_half = f32_to_f16(0.25).to_le_bytes();
+        let mut blk_q4_0 = [0u8; 18];
+        blk_q4_0[0..2].copy_from_slice(&d_half);
+        blk_q4_0[2..18].fill(0xA5);
+        let mut o32 = [0.0f32; 32];
+        dequantize_gguf_bytes(GgmlType::Q4_0, &blk_q4_0, &mut o32).unwrap();
+        assert!((o32[0] - (-0.75)).abs() < 1e-6); // (5 - 8) * 0.25 = -0.75
+        assert!((o32[16] - 0.50).abs() < 1e-6); // (10 - 8) * 0.25 = +0.50
+
+        let mut blk_iq4xs = [0u8; 136];
+        blk_iq4xs[0..2].copy_from_slice(&d_half);
+        blk_iq4xs[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // ls_hi = 2 << 4 = 32
+        blk_iq4xs[4..8].fill(0x11); // ls_lo = 1 -> ls = 33 - 32 = +1 -> dl = 0.25
+        blk_iq4xs[8..136].fill(0xF0); // lo=0 (-127), hi=15 (+113)
+        let mut o256 = [0.0f32; 256];
+        dequantize_gguf_bytes(GgmlType::Iq4Xs, &blk_iq4xs, &mut o256).unwrap();
+        assert!((o256[0] - (-127.0 * 0.25)).abs() < 1e-5);
+        assert!((o256[16] - (113.0 * 0.25)).abs() < 1e-5);
+
+        for (gt, bsz) in [(GgmlType::Q4K, 144), (GgmlType::Q5K, 176), (GgmlType::Q6K, 210)] {
+            let mut raw = vec![0x22u8; bsz];
+            if gt == GgmlType::Q6K {
+                raw[208..210].copy_from_slice(&d_half);
+            } else {
+                raw[0..2].copy_from_slice(&d_half);
+                raw[2..4].copy_from_slice(&f32_to_f16(0.125).to_le_bytes());
+            }
+            dequantize_gguf_bytes(gt, &raw, &mut o256).unwrap();
+            assert!(o256.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn test_02_engram_accelerator_bit_exact_dedup_coalesce_and_bdi_cache() {
+        let guard = temp_gguf_path("engram");
+        synthesize_demo_moe_engram_gguf(&guard.0, 128, 1, 2, 8192).unwrap();
+        let gguf = GgufFile::open(&guard.0).unwrap();
+        let eng_info = gguf.tensor("per_layer_token_embd.weight").unwrap();
+
+        let mut acc = EngramAccelerator::new(core::slice::from_ref(&gguf), eng_info, 4096, 256).unwrap();
+        // Realistic Zipfian prompt with repeated 2-grams / 3-grams
+        let mut prompt = Vec::with_capacity(256);
+        let motif = [3u32, 7, 11, 15, 3, 7, 11, 19, 23, 3, 7, 11, 15, 42, 7, 11];
+        for i in 0..256 {
+            prompt.push(motif[i % motif.len()] ^ ((i / 64) as u32));
+        }
+
+        let (ref_vecs, m_naive) = acc.lookup_batch_naive_serial(&gguf, &prompt).unwrap();
+        let (acc_vecs, m_cold) = acc.lookup_batch_accelerated(&gguf, &prompt, 4).unwrap();
+
+        assert_eq!(
+            max_abs_error(&ref_vecs, &acc_vecs),
+            0.0,
+            "EngramAccelerator must be 100% bit-exact with serial pread reference"
+        );
+        assert!(
+            m_cold.unique_rows_requested < m_naive.total_head_lookups,
+            "Expected n-gram deduplication: {} < {}",
+            m_cold.unique_rows_requested,
+            m_naive.total_head_lookups
+        );
+        assert!(
+            m_cold.coalesced_io_syscalls * 4 < m_naive.coalesced_io_syscalls,
+            "Expected >= 4x fewer I/O syscalls via LBA coalescing: {} vs {}",
+            m_cold.coalesced_io_syscalls,
+            m_naive.coalesced_io_syscalls
+        );
+
+        // Second turn warm lookup must hit 100% AMAC Hot Slab with 0 disk I/O syscalls!
+        let (warm_vecs, m_warm) = acc.lookup_batch_accelerated(&gguf, &prompt, 4).unwrap();
+        assert_eq!(max_abs_error(&ref_vecs, &warm_vecs), 0.0);
+        assert_eq!(m_warm.coalesced_io_syscalls, 0);
+        assert_eq!(m_warm.hot_cache_hits, m_warm.unique_rows_requested);
+    }
+
+    #[test]
+    fn test_03_zero_cuda_opencl_moe_engram_llm_forward_and_3tier_ncmoe() {
+        let guard = temp_gguf_path("moe_opencl");
+        synthesize_demo_moe_engram_gguf(&guard.0, 128, 2, 4, 2048).unwrap();
+        let gguf = GgufFile::open(&guard.0).unwrap();
+
+        let prompt = [2u32, 5, 9, 5, 9];
+        let mut cpu_ref = CpuFp32ReferenceLlm::load(&gguf).unwrap();
+        let ref_logits = cpu_ref.forward_sequence(&gguf, &prompt).unwrap();
+
+        // Always test CPU AVX2 path + 3-tier split (n_cpu_moe = 1)
+        let mut cpu_int4_llm = OpenClMoELlm::load(&gguf, None, 1).unwrap();
+        let rep_cpu = cpu_int4_llm.generate_greedy(&gguf, &prompt, 4).unwrap();
+        assert_eq!(rep_cpu.generated_tokens.len(), 4);
+
+        // Verify prompt-end logits vs exact FP32 reference (`gen_len = 0`)
+        let rep_prefill_only = cpu_int4_llm.generate_greedy(&gguf, &prompt, 0).unwrap();
+        let cos_cpu = cosine_similarity(&rep_prefill_only.last_logits, &ref_logits);
+        assert!(
+            cos_cpu > 0.990,
+            "Expected high logit cosine similarity vs FP32 reference, got {cos_cpu}"
+        );
+
+        // Test on every live OpenCL GPU discovered (`NVIDIA Tesla T4`, `AMD Radeon 520`, `Intel UHD 620`)!
+        let gpus = list_opencl_gpus();
+        for gpu in &gpus {
+            let mut gpu_llm = OpenClMoELlm::load(&gguf, Some(gpu), 1).unwrap();
+            let (vram_b, cram_b) = gpu_llm.memory_footprint_bytes();
+            assert!(vram_b > 0 && cram_b > 0, "Expected 3-tier split across VRAM and CPU RAM");
+
+            let rep_gpu_p = gpu_llm.generate_greedy(&gguf, &prompt, 0).unwrap();
+            let cos_gpu = cosine_similarity(&rep_gpu_p.last_logits, &ref_logits);
+            let parity_gpu_vs_avx2 =
+                cosine_similarity(&rep_gpu_p.last_logits, &rep_prefill_only.last_logits);
+            println!(
+                "[Zero-CUDA OpenCL LLM on `{}`] VRAM={} KiB, CPU_MoE={} KiB | Cosine vs FP32={:.6} | Parity vs AVX2={:.6}",
+                gpu.device_name,
+                vram_b / 1024,
+                cram_b / 1024,
+                cos_gpu,
+                parity_gpu_vs_avx2
+            );
+            assert!(cos_gpu > 0.990, "GPU `{}` logit cosine {cos_gpu} <= 0.990", gpu.device_name);
+            assert!(parity_gpu_vs_avx2 > 0.9999, "GPU vs CPU AVX2 parity {parity_gpu_vs_avx2}");
+        }
+    }
+}

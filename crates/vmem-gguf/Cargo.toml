@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+# Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+[package]
+name = "vmem-gguf"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-dependency GGUF v2/v3 parser, AMAC+BDI PLE Engram SSD accelerator, and Zero-CUDA Multi-Vendor OpenCL LLM engine"
+
+[lib]
+name = "vmem_gguf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vmem-gguf"
+path = "src/main.rs"
+
+[dependencies]
+hyperram_vram = { path = "../hyperram-vram" }
+hyperram_pool = { path = "../hyperram-pool" }
+
+[lints]
+workspace = true
