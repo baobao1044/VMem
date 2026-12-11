@@ -19,7 +19,7 @@ pub use dequant::{
 pub use engram::{EngramAccelerator, EngramLookupMetrics, PleConfig};
 pub use gguf::{
     open_gguf_shards, read_exact_at, solve_three_tier_split, GgmlType, GgufBuilder, GgufFile,
-    GgufTensorInfo, GgufValue, ThreeTierPlacementPlan,
+    GgufTensorInfo, GgufValue, ThreeTierPlacementPlan, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 pub use opencl_llm::{
     bench_real_gguf_tensor_opencl, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
@@ -27,9 +27,9 @@ pub use opencl_llm::{
     TieredLinearInt4,
 };
 pub use qwen4_driver::{
-    classify_shard1_tier_ranges, fadvise_dontneed_range, parse_llama_cli_tps,
-    prewarm_cpu_resident_spans, reclaim_gpu_only_pagecache, run_qwen4_with_vmem,
-    Qwen4VmemRunReport, TierByteRanges,
+    classify_shard1_tier_ranges, ensure_linux_engram_shield_so, fadvise_dontneed_range,
+    parse_llama_cli_tps, prewarm_cpu_resident_spans, reclaim_gpu_only_pagecache,
+    run_qwen4_with_vmem, Qwen4VmemRunReport, TierByteRanges,
 };
 
 #[cfg(test)]
@@ -232,5 +232,22 @@ mod tests {
         let (pt, gt) = parse_llama_cli_tps("[ Prompt: 34.7 t/s | Generation: 35.0 t/s ]");
         assert_eq!(pt, Some(34.7));
         assert_eq!(gt, Some(35.0));
+
+        // Verify calibrated 3-tier solver separates `token_embd.weight` onto Tier-2 CPU RAM
+        let plan = solve_three_tier_split(
+            core::slice::from_ref(&gguf),
+            14_912.0,
+            DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+            11_000.0,
+        );
+        assert!(plan.cpu_fixed_input_gib > 0.0);
+        assert!(plan.fits_without_oom);
+
+        #[cfg(target_os = "linux")]
+        {
+            let so = ensure_linux_engram_shield_so()
+                .expect("Pure-Rust Linux Engram LD_PRELOAD shield must compile via rustc");
+            assert!(so.exists());
+        }
     }
 }

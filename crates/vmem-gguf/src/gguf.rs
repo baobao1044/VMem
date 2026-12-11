@@ -389,11 +389,16 @@ pub fn open_gguf_shards<P: AsRef<Path>>(primary_path: P) -> Result<Vec<GgufFile>
     Ok(vec![GgufFile::open(p)?])
 }
 
-/// Analytical 3-Tier (`VRAM <-> CPU RAM MoE <-> SSD Lazy Engram`) Memory Placement Plan.
+/// Empirically calibrated GPU VRAM headroom (`MiB`) for `HyperVRAM` / `q4_0` FlashAttention KV-cache
+/// (`ctx <= 2048`), `ubatch <= 256` CUDA compute graph workspace, and allocator alignment slack.
+pub const DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB: f64 = 480.0;
+
+/// Analytical 3-Tier (`VRAM <-> Locked Host RAM CPU-MoE <-> SSD Lazy Engram`) Memory Placement Plan.
 #[derive(Debug, Clone)]
 pub struct ThreeTierPlacementPlan {
     pub total_disk_gib: f64,
     pub active_non_moe_gib: f64,
+    pub cpu_fixed_input_gib: f64,
     pub total_routed_moe_gib: f64,
     pub engram_ple_ssd_gib: f64,
     pub moe_block_count: usize,
@@ -404,7 +409,8 @@ pub struct ThreeTierPlacementPlan {
     pub fits_without_oom: bool,
 }
 
-/// Computes the exact `-ncmoe` 3-tier split across GPU VRAM, Host RAM (`CPU_Mapped`), and SSD (`Lazy PLE Engram`).
+/// Computes the exact `-ncmoe` 3-tier split across GPU VRAM, Locked Host RAM (`-lm dio` CPU-MoE),
+/// and SSD (`Lazy PLE Engram`), accounting for CPU-pinned `token_embd.weight` and skipped MTP blocks.
 pub fn solve_three_tier_split(
     shards: &[GgufFile],
     vram_budget_mib: f64,
@@ -413,21 +419,44 @@ pub fn solve_three_tier_split(
 ) -> ThreeTierPlacementPlan {
     let mut total_bytes = 0u64;
     let mut engram_bytes = 0u64;
+    let mut cpu_fixed_bytes = 0u64;
     let mut non_moe_bytes = 0u64;
     let mut moe_per_blk: BTreeMap<usize, u64> = BTreeMap::new();
+
+    // Detect `qwen4exp` trailing Multi-Token Prediction (MTP) block (`blk.40` when `block_count == 41`),
+    // which standard autoregressive inference skips (`load_mtp = false`).
+    let skipped_mtp_blk: Option<usize> = shards.first().and_then(|sh0| {
+        let arch = match sh0.metadata.get("general.architecture") {
+            Some(GgufValue::Str(s)) => s.as_str(),
+            _ => "",
+        };
+        if arch == "qwen4exp" {
+            if let Some(GgufValue::U64(bc)) = sh0.metadata.get("qwen4exp.block_count") {
+                if *bc > 40 {
+                    return Some((*bc - 1) as usize);
+                }
+            }
+        }
+        None
+    });
 
     for sh in shards {
         total_bytes += sh.file_size;
         for t in &sh.tensors {
+            let blk_id = if t.name.starts_with("blk.") {
+                t.name.split('.').nth(1).and_then(|s| s.parse::<usize>().ok())
+            } else {
+                None
+            };
+            if skipped_mtp_blk.is_some() && blk_id == skipped_mtp_blk {
+                continue;
+            }
             if t.name.contains("per_layer_token_embd") || t.name.contains("engram") {
                 engram_bytes += t.byte_len;
-            } else if t.name.starts_with("blk.") && t.name.contains("_exps.") {
-                let bid = t
-                    .name
-                    .split('.')
-                    .nth(1)
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
+            } else if t.name == "token_embd.weight" {
+                // `token_embd.weight` is always placed in Host CPU input buffer (`buft_list_input`), never GPU VRAM.
+                cpu_fixed_bytes += t.byte_len;
+            } else if let Some(bid) = blk_id.filter(|_| t.name.contains("_exps.")) {
                 *moe_per_blk.entry(bid).or_insert(0) += t.byte_len;
             } else {
                 non_moe_bytes += t.byte_len;
@@ -446,8 +475,8 @@ pub fn solve_three_tier_split(
     };
 
     let usable_vram_mib = (vram_budget_mib - kv_and_compute_headroom_mib).max(0.0);
-    let active_total_mib = (non_moe_bytes + moe_total_bytes) as f64 / mib;
-    let spill_mib = (active_total_mib - usable_vram_mib).max(0.0);
+    let gpu_eligible_total_mib = (non_moe_bytes + moe_total_bytes) as f64 / mib;
+    let spill_mib = (gpu_eligible_total_mib - usable_vram_mib).max(0.0);
 
     let recommended_ncmoe = if spill_mib <= 0.0 || avg_moe_mib <= 0.0 {
         0
@@ -455,21 +484,23 @@ pub fn solve_three_tier_split(
         ((spill_mib / avg_moe_mib).ceil() as usize).min(n_blks)
     };
 
-    let cpu_moe_mib = (recommended_ncmoe as f64) * avg_moe_mib;
-    let vram_weights_mib = (active_total_mib - cpu_moe_mib).max(0.0);
+    let spilled_moe_mib = (recommended_ncmoe as f64) * avg_moe_mib;
+    let cpu_total_mib = spilled_moe_mib + (cpu_fixed_bytes as f64 / mib);
+    let vram_weights_mib = (gpu_eligible_total_mib - spilled_moe_mib).max(0.0);
     let fits_without_oom =
-        vram_weights_mib <= usable_vram_mib + 64.0 && cpu_moe_mib <= host_ram_budget_mib;
+        vram_weights_mib <= usable_vram_mib + 64.0 && cpu_total_mib <= host_ram_budget_mib;
 
     ThreeTierPlacementPlan {
         total_disk_gib: total_bytes as f64 / gib,
         active_non_moe_gib: non_moe_bytes as f64 / gib,
+        cpu_fixed_input_gib: cpu_fixed_bytes as f64 / gib,
         total_routed_moe_gib: moe_total_bytes as f64 / gib,
         engram_ple_ssd_gib: engram_bytes as f64 / gib,
         moe_block_count: n_blks,
         avg_moe_block_mib: avg_moe_mib,
         recommended_ncmoe,
         predicted_vram_weights_gib: vram_weights_mib / 1024.0,
-        predicted_cpu_moe_ram_gib: cpu_moe_mib / 1024.0,
+        predicted_cpu_moe_ram_gib: cpu_total_mib / 1024.0,
         fits_without_oom,
     }
 }

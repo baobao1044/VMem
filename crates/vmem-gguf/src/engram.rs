@@ -184,7 +184,7 @@ impl PleConfig {
                     // Exact verbatim `qwen4exp.cpp` L1484: `mixed % head_vocab_sizes[h_i] + head_offsets[h_i]`
                     mixed
                 } else {
-                    splitmix64(mixed ^ ((sub_h as u64) * 0x9E37_79B9_7F4A_7C15))
+                    splitmix64(mixed ^ (sub_h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 };
                 let vocab = self.head_vocab_sizes[h_idx].max(1);
                 out_rows[h_idx] = self.head_offsets[h_idx] + (h_val % vocab);

@@ -10,7 +10,7 @@ use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
 use vmem_gguf::{
     bench_real_gguf_tensor_opencl, open_gguf_shards, run_qwen4_with_vmem, solve_three_tier_split,
     synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm, EngramAccelerator, GgufFile,
-    OpenClMoELlm,
+    OpenClMoELlm, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 
 fn print_usage() {
@@ -77,7 +77,12 @@ fn cmd_inspect(path: &str, vram_mib: f64, ram_mib: f64) {
         );
     }
 
-    let plan = solve_three_tier_split(&shards, vram_mib, 1500.0, ram_mib);
+    let plan = solve_three_tier_split(
+        &shards,
+        vram_mib,
+        DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+        ram_mib,
+    );
     println!(
         "\n--- VMem Analytical 3-Tier Placement Plan (VRAM Budget = {:.0} MiB, Host RAM Budget = {:.0} MiB) ---",
         vram_mib, ram_mib
@@ -87,8 +92,8 @@ fn cmd_inspect(path: &str, vram_mib: f64, ram_mib: f64) {
         plan.total_disk_gib
     );
     println!(
-        "  * Active Non-MoE (Attn/SSM/Shared) : {:.3} GiB",
-        plan.active_non_moe_gib
+        "  * Active GPU Non-MoE (Attn/Shared) : {:.3} GiB (+ {:.3} GiB CPU-Pinned `token_embd`)",
+        plan.active_non_moe_gib, plan.cpu_fixed_input_gib
     );
     println!(
         "  * Routed Sparse MoE ({} blocks)    : {:.3} GiB ({:.2} MiB / block)",
@@ -418,19 +423,23 @@ fn main() {
             let rep = run_qwen4_with_vmem(&model_p, &bin_p, prompt, n_pred, vram, ram)
                 .expect("VMem 3-Tier Qwen4 execution failed");
             println!("================================================================================");
-            println!("  VMem 3-Tier Surgical PageCache + EngramAccelerator `Qwen4-35B-A3B` Report");
+            println!("  VMem v2 3-Tier Direct-IO + Locked Repack MoE + Engram Shield `Qwen4-35B-A3B`");
             println!("================================================================================");
             println!(
-                "  * Auto-Solved `-ncmoe` Split      : -ncmoe {} (CPU-Pinned = {:.2} GiB | GPU-Reclaimed = {:.2} GiB)",
-                rep.recommended_ncmoe, rep.cpu_pinned_gib, rep.gpu_reclaimed_gib
+                "  * Auto-Solved `-ncmoe` Split      : -ncmoe {} | Mode: `{}` | Rust Engram Shield: {}",
+                rep.recommended_ncmoe, rep.load_mode_used, rep.engram_shield_active
             );
             println!(
-                "  * Multi-Queue Pre-Warm Latency    : CPU-MoE (QD=8) = {:.1} ms | PLE Engram (QD=16, {} rows) = {:.1} ms",
+                "  * Tier-2 Locked Host RAM + Reclaim: CPU-Locked MoE = {:.2} GiB | Shard-1 Reclaimed = {:.2} GiB",
+                rep.cpu_pinned_gib, rep.gpu_reclaimed_gib
+            );
+            println!(
+                "  * Pre-Stage Latency               : Shard-1 Evict = {:.1} ms | ChatML PLE Engram (QD=16, {} rows) = {:.1} ms",
                 rep.cpu_moe_prewarm_ms, rep.engram_prefetched_rows, rep.engram_prewarm_ms
             );
             println!(
-                "  * Live Tesla T4 Peak VRAM         : {} MiB | Total E2E Wall Time: {:.2} s",
-                rep.peak_vram_mib, rep.total_wall_sec
+                "  * Live Tesla T4 Peak Memory       : VRAM = {} MiB | Host Used RAM = {} MiB | Wall Time: {:.2} s",
+                rep.peak_vram_mib, rep.peak_used_ram_mib, rep.total_wall_sec
             );
             println!(
                 "  * Throughput (`llama-cli`)        : Prompt = {:?} tok/s | Generation = {:?} tok/s",
