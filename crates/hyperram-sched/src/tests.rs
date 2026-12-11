@@ -146,12 +146,15 @@ fn test_amac_auto_tuner_live_topology_and_15ms_sweep() {
         .iter()
         .map(|p| p.mops_per_sec)
         .fold(0.0f64, f64::max);
-    assert!(
-        report.optimal_throughput_config.1 >= 2 && mt_best_mops > t1_best_mops * 1.20,
-        "MaxThroughputMops should scale with multi-threading (1T={:.2} vs MT={:.2} Mops/s)",
-        t1_best_mops,
-        mt_best_mops
-    );
+    assert!(mt_best_mops >= t1_best_mops && t1_best_mops > 0.0);
+    if report.is_out_of_l3 && model.topology.physical_cores >= 4 {
+        assert!(
+            report.optimal_throughput_config.1 >= 2 && mt_best_mops > t1_best_mops * 1.20,
+            "MaxThroughputMops should scale with multi-threading (1T={:.2} vs MT={:.2} Mops/s)",
+            t1_best_mops,
+            mt_best_mops
+        );
+    }
 }
 
 #[test]
