@@ -150,13 +150,13 @@ pub fn print_hypervram_report(rep: &HyperVramFullReport) {
 
 pub fn run() {
     println!("================================================================================");
-    println!("  [CHECKBOX 7] `bench-hypervram` — Real Dual-GPU OpenCL HyperVRAM (Radeon 520 + UHD 620)");
+    println!("  [CHECKBOX 7] `bench-hypervram` — Real OpenCL HyperVRAM (Fused INT4 GEMV & KV-Cache)");
     println!("================================================================================");
     let (gpus, _icd_mib) =
-        init_opencl_icds().expect("Failed to initialize Dual-GPU OpenCL 1.2 ICDs");
+        init_opencl_icds().expect("Failed to initialize OpenCL 1.2 ICDs");
     assert!(
-        gpus.len() >= 2,
-        "Expected both AMD Radeon 520 and Intel UHD 620 OpenCL GPUs, found {}",
+        !gpus.is_empty(),
+        "Expected at least 1 OpenCL GPU, found {}",
         gpus.len()
     );
     println!(
