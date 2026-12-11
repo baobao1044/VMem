@@ -364,7 +364,14 @@ pub fn ensure_linux_engram_shield_so() -> Option<PathBuf> {
         }
     }
     std::fs::write(&rs_path, LINUX_ENGRAM_SHIELD_RS).ok()?;
-    let status = Command::new("rustc")
+    let rustc_bin = if Command::new("rustc").arg("--version").output().is_ok() {
+        PathBuf::from("rustc")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".cargo/bin/rustc")
+    } else {
+        PathBuf::from("/root/.cargo/bin/rustc")
+    };
+    let status = Command::new(rustc_bin)
         .args([
             "--edition=2021",
             "-C",
@@ -415,29 +422,18 @@ fn non_engram_page_spans(shard: &GgufFile) -> Vec<(u64, u64)> {
 fn query_linux_used_ram_mib() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let mut total_kb = None;
-    let mut free_kb = None;
-    let mut buf_kb = None;
-    let mut cache_kb = None;
-    let mut sreclaim_kb = None;
+    let mut avail_kb = None;
     for line in meminfo.lines() {
         let mut parts = line.split_whitespace();
         let key = parts.next()?;
         let val: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         match key {
             "MemTotal:" => total_kb = Some(val),
-            "MemFree:" => free_kb = Some(val),
-            "Buffers:" => buf_kb = Some(val),
-            "Cached:" => cache_kb = Some(val),
-            "SReclaimable:" => sreclaim_kb = Some(val),
+            "MemAvailable:" => avail_kb = Some(val),
             _ => {}
         }
     }
-    let tot = total_kb?;
-    let reclaimable = free_kb.unwrap_or(0)
-        + buf_kb.unwrap_or(0)
-        + cache_kb.unwrap_or(0)
-        + sreclaim_kb.unwrap_or(0);
-    Some(tot.saturating_sub(reclaimable) / 1024)
+    Some(total_kb?.saturating_sub(avail_kb?) / 1024)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -629,7 +625,11 @@ pub fn run_qwen4_with_vmem(
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).replace('\u{8}', "");
     let (prompt_tps, gen_tps) = parse_llama_cli_tps(&raw_stdout);
-    let idx = raw_stdout.find("> ").unwrap_or(0);
+    let idx = raw_stdout
+        .rfind("\n> ")
+        .map(|i| i + 1)
+        .or_else(|| raw_stdout.find("> "))
+        .unwrap_or(0);
     let generated_text = raw_stdout[idx..].trim().to_string();
 
     let gib = (1024.0_f64).powi(3);

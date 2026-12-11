@@ -52,7 +52,7 @@
 - [Scientific Papers & Mathematical Proofs / Bài Báo Khoa Học & Chứng Minh Toán Học](#1-scientific-papers--mathematical-proofs--bài-báo-khoa-học--chứng-minh-toán-học)
 - [Unifying Overview (EN + VI) / Tổng Quan Kiến Trúc Hợp Nhất](#2-unifying-overview--tổng-quan-kiến-trúc-hợp-nhất)
 - [Verified Hardware Results / Kết Quả Thực Nghiệm Phần Cứng Đã Kiểm Chứng](#3-headline-verified-hardware-results--kết-quả-thực-nghiệm-phần-cứng-tiêu-biểu)
-- [23-Crate Zero-Dependency Workspace Map / Bản Đồ 23 Crate Thuần `std`](#4-full-23-crate-zero-dependency-workspace-map--bản-đồ-23-crate)
+- [24-Crate Zero-Dependency Workspace Map / Bản Đồ 24 Crate Thuần `std`](#4-full-24-crate-zero-dependency-workspace-map--bản-đồ-24-crate)
 - [Quick-Start Build, Test & Benchmarks / Hướng Dẫn Chạy Nhanh](#5-one-command-quick-start--hướng-dẫn-biên-dịch-kiểm-thử--benchmark)
 - [Academic Citation (BibTeX) / Trích Dẫn Học Thuật](#6-academic-citation-bibtex--trích-dẫn-học-thuật)
 
@@ -88,7 +88,7 @@
 
 | Document / Tài liệu | Scope & Contents / Nội dung Trọng tâm | Language |
 | :--- | :--- | :---: |
-| **[`PAPER.md`](PAPER.md)** | **Flagship Conference Research Paper**: Unifying thesis (*Intermediate-Materialization & Granularity-Mismatch Tax*), 7 formal theorems + constructive proofs, 23-crate zero-dependency design, CPU/RAPL/Dual-GPU/SSD evaluation, and honest negative-results audit. | **English** |
+| **[`PAPER.md`](PAPER.md)** | **Flagship Conference Research Paper**: Unifying thesis (*Intermediate-Materialization & Granularity-Mismatch Tax*), 7 formal theorems + constructive proofs, 24-crate zero-dependency design, CPU/RAPL/3-Vendor-GPU/SSD/Qwen4-56B evaluation, and honest negative-results audit. | **English** |
 | **[`PAPER_VI.md`](PAPER_VI.md)** | **Ấn bản Chuyên khảo Tiếng Việt Đầy đủ**: Toàn văn bài báo nghiên cứu gốc, chứng minh chi tiết 7 định lý toán học, kiểm chứng phần cứng CPU AVX2 + Intel RAPL + Song GPU OpenCL + SSD/USB thật và mổ xẻ điều kiện biên. | **Tiếng Việt** |
 | **[`docs/HYPERRAM_V3_THEORY_VI.md`](docs/HYPERRAM_V3_THEORY_VI.md)** · **[`HYPERRAM_V3_REPORT_VI.md`](HYPERRAM_V3_REPORT_VI.md)** | `VarWidthPfor` 13-width Lagrangian selector, Win64 `W^X` AVX2 JIT Operator Fusion, VIPT + Little's-Law `AmacAutoTuner`, RAPL Pareto + Ski-Rental `EnergyAwareScheduler`, `ClickBench` 4M rows, `FAISS` Iso-Recall duel, and Dual-GPU `HyperVRAM`. | Tiếng Việt |
 | **[`docs/HYPERRAM_V2_THEORY_VI.md`](docs/HYPERRAM_V2_THEORY_VI.md)** · **[`HYPERRAM_V2_REPORT_VI.md`](HYPERRAM_V2_REPORT_VI.md)** | `SplitPlanePfor (8+4)` homomorphic algebra, 60-second sustained Intel RAPL torture, `128 MiB -> 4 GiB` scale sweep, competitor arena (`FastLanes-1024`, `BitWeaving-V`, `VortexCascade`), physical SSD confrontation, `HyperColumnDB` (50M) & `HyperVectorKV`. | Tiếng Việt |
@@ -154,7 +154,7 @@ flowchart TD
 | **`VirtualRamPool` & `AMAC`** (`64 MiB` = `16,384` 4KB pages) | `64.00 MiB` raw; serial pool P50 `268.3 ns` (`Raw Vec<u64>` `112.5 ns`) | **`15.05 MiB` (`4.252x`)**, `21.7 ns` L1d `read_u64`; `3.97 ms` auto-tuned `AMAC` **`36.7 ns`** (`47.7 ns` @ 64M) | **`4.25x` RAM capacity · `7.12x` MLP (`2.36x` faster than Raw!)** |
 | **Real SSD & QLC `FlashStream`** (`C:` 870 EVO SATA, `D:` USB, QLC) | `4KB` `sync_all`: `7.26 s` (`C:`) / `7.56 s` (`D:`); uncoalesced dedup `WAF = 62.079` | `2 MiB` Superblocks + `MiDAS` + `LeaFTL` + `WOM-v`: **`0.12 s` (`C:`) / `0.37 s` (`D:`)**, **`WAF = 1.000–1.008`** | **`63.0x` SATA / `20.4x` USB speedup · `0` QLC block erases** |
 | **Colab `NVIDIA Tesla T4` `HyperVRAM`** (`15 GiB` GDDR6, Ubuntu Linux) | `GPU Unfused INT4`: `0.5249 ms`, `36.54 MiB`; `FP32` 32L GQA max `119,301` tok | **`HyperVRAM Fused INT4`**: **`0.2027 ms` (`165.66 GB/s` logical, `4.54 MiB`)**, **`847,998` GQA / `211,999` MHA tok** | **`2.59x` vs. Unfused (`13.35x` vs. CPU) · `7.11x` T4 context** |
-| **Live `Qwen4-35B-A3B` (`56.38B`) on Free Colab T4** (`15 GiB` VRAM + `11 GiB` RAM, `0B` Swap) | `23.78 GiB` (`UD-IQ2_S`) & **`29.83 GiB` (`UD-IQ4_XS`, > `26 GiB` total RAM+VRAM!)** OOM on naive load | **3-Tier `VRAM (q4 KV) <-> RAM MoE <-> SSD Lazy Engram`**: **`34.01–35.0 tok/s` (`IQ2_S`, `108.25` pp)** · **`11.09 tok/s` (`IQ4_XS` `-ncmoe 15`)** | **`0%` OOM (`12.95–13.18 GiB` VRAM, `~2.1 GiB` Anon RAM)** |
+| **Live `Qwen4-35B-A3B` (`56.38B`) on Free Colab T4** (`15 GiB` VRAM + `11 GiB` RAM, `0B` Swap) | `29.83 GiB` `UD-IQ4_XS` (`-lm mmap -ncmoe 15`): `pp256 = 25.08`, `tg64 = 11.09`, live CLI `3.5 / 5.1 tok/s` (`182.4s` cold) | **`VMem v2` (`-lm dio -ncmoe 11` + Rust `POSIX_FADV_RANDOM` Shield + `QD=16` Engram)**: **`pp256 = 101.96 ± 0.62` (`4.07x`), `tg64 = 16.11`**, live CLI **`32.1–35.3 / 13.8–15.5 tok/s`** (`IQ2_S`: `108.25 / 35.0 tok/s`) | **`9.2x–13.6x` live prefill · `2.7x–3.04x` live gen · `0%` OOM** |
 
 ### 3.1 Live Google Colab `NVIDIA Tesla T4 (15 GiB)` & `Qwen4-35B-A3B` (`56.38B` Total Params) Validation
 
@@ -163,13 +163,15 @@ flowchart TD
 1. **Zero-Dependency Cross-Platform Linux Port & Turing Warp Bank-Conflict Fix (`hyperram-vram`, `hyperram-jit`, `hyperram-win11`, `hyperram-profiler`)**: All 23 crates compile and pass on Linux `x86_64` via dynamic `dlopen("libOpenCL.so.1")`, `mmap`/`mprotect(PROT_READ | PROT_EXEC)` `W^X` JIT (`/proc/self/maps` `r-xp`), and `/proc` + `sysfs` telemetry. Eliminating a 32-way shared-memory bank conflict across 32-thread NVIDIA Turing warps accelerated `HyperVRAM Fused INT4 GEMV` (`2048 x 4096`) **`4.75x`** on Tesla T4 (`0.9638 ms -> 0.2027 ms`, **`165.66 GB/s` logical**, `2.59x` faster than `GPU Unfused`, `7.09x` VRAM reduction) and expanded 32-layer `KV-Cache` capacity **`7.11x`** to **`211,999` MHA / `847,998` GQA tokens** (`Cosine = 0.999973–0.999986`). On the Colab Xeon CPU, `VarWidthPfor` hit **`81.44 GB/s` (1T)** (`7.50x` vs. `FastLanes-1024`), `ClickBench 4M` accelerated queries **`8.96x–30.86x`**, and `HyperVectorV3-8+4` beat `FaissIvfSq8` by **`18.47x–18.69x` QPS** at `Recall@10 >= 0.99`.
 2. **Real-World `unsloth/Qwen4-35B-A3B-GGUF` (`56.38B` Params = `35B` 41-Block 256-Expert MoE + `21.4B` [`10.73 GiB`] 3-Gram PLE Engram) End-to-End Inference (`llama.cpp b13171`)**:
 
-| Configuration (`Qwen4-35B-A3B`, `56.38B` Total Params) | Disk Footprint | 3-Tier Memory Placement (`VRAM <-> Host RAM <-> SSD`) | Prefill (`pp256`) | Decode (`tg64` / Live) | Peak T4 VRAM | Peak Host Anon RAM | OOM / Swap |
+| Configuration (`Qwen4-35B-A3B`, `56.38B` Total Params) | Disk Footprint | 3-Tier Memory Placement (`VRAM <-> Host RAM <-> SSD`) | Prefill (`pp256` / Live CLI) | Decode (`tg64` / Live CLI) | Peak T4 VRAM | Peak Host RAM | OOM / Swap |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Config 1: `UD-IQ2_S`** (`2.5 bpw`, Max Speed) | **`23.78 GiB`** (`13.06` + `10.73 GiB`) | `41/41` MoE+Attn + `q4_0` KV in T4 VRAM (`ncmoe=0`) + `10.73 GiB` Engram lazy-mmap SSD | **`108.25 ± 0.29 tok/s`** | **`34.01 ± 0.84 tok/s`** (`35.0` live) | **`13,179 / 15,360 MiB`** (`85.8%`) | **`2,296 MiB`** (`11.6 GiB` cache) | **`0%` OOM (`0B` Swap)** |
-| **Config 2: `UD-IQ4_XS`** (`4.25 bpw`, **Exceeds `26 GiB` VRAM+RAM!**) | **`29.83 GiB`** (`19.11` + `10.73 GiB`) | `26/41` MoE+Attn + `q4_0` KV in T4 VRAM + `15/41` MoE (`6.13 GiB`) `CPU_Mapped` RAM (`-ncmoe 15`) + `10.73 GiB` Engram lazy SSD | **`25.08 ± 18.95 tok/s`** | **`11.09 ± 2.83 tok/s`** | **`12,945 / 15,360 MiB`** (`84.3%`) | **`2,060 MiB`** (`11.6 GiB` cache) | **`0%` OOM (`0B` Swap)** |
+| **Config 1: `UD-IQ2_S`** (`2.5 bpw`, Max Speed) | **`23.78 GiB`** (`13.06` + `10.73 GiB`) | `40/40` MoE+Attn + `q4_0` KV in T4 VRAM (`ncmoe=0`) + `10.73 GiB` Engram lazy-mmap SSD | **`108.25 ± 0.29`** (`34.7` live) | **`34.01 ± 0.84`** (`35.0` live) | **`13,179 / 15,360 MiB`** (`85.8%`) | **`2,296 MiB`** Anon | **`0%` OOM (`0B` Swap)** |
+| **Config 2 Baseline (`llama.cpp` `-lm mmap -ncmoe 15`)** | **`29.83 GiB`** (`19.11` + `10.73 GiB`) | `25/40` MoE in T4 VRAM + `15/40` MoE (`6.13 GiB`) evictable `mmap` + unshielded `POSIX_FADV_SEQUENTIAL` Engram | `25.08 ± 18.95` (`2.6–3.5` live) | `11.09 ± 2.83` (`5.1–5.3` live) | `12,945 / 15,360 MiB` (`84.3%`) | `11,268 MiB` thrash cache | `0%` OOM (`182.35s` cold) |
+| **Config 2 `VMem v2` (`vmem-gguf run-qwen4`)** | **`29.83 GiB`** (**> `26 GiB` VRAM+RAM!**) | **`29/40` MoE (`-ncmoe 11`) via `O_DIRECT` Async Pinned GPU + `11/40` MoE (`4.79 GiB`) Locked `CPU_REPACK` RAM + Rust `LD_PRELOAD` `POSIX_FADV_RANDOM` Shield & `QD=16` ChatML Engram** | **`101.96 ± 0.62`** (**`32.1–35.3` live = `9.2x–13.6x`!**) | **`16.11 ± 3.51`** (**`13.8–15.5` live = `2.7x–3.04x`!**) | **`14,581 / 15,360 MiB`** (`94.9%`) | **`6,722 MiB`** locked + `6.1 GiB` Engram cache | **`0%` OOM (`100.9–113.3s` cold)** |
 
-3. **`crates/vmem-gguf` — Native Zero-CUDA `.gguf` Engine & `EngramAccelerator` on Real `29.83 GiB` `Qwen4-35B-A3B` (`Tesla T4` + `Radeon 520` + `UHD 620`)**:
-   - **Breaking the `10.73 GiB` Cold-SSD Engram Wall (`per_layer_token_embd.weight` `IQ4_NL` `[128 x 160,003,584]`, `512` tokens = `8,192` head lookups, fair `posix_fadvise(POSIX_FADV_DONTNEED)` flush)**: Naive serial `QD=1` `pread` takes `1,256.90 ms` (`407.4 tok/s`, `8,192` syscalls) $\to$ **`VMem EngramAccelerator` (N-Gram Dedup + LBA-Coalesced `QD=8` + AVX2 `vpshufb` `IQ4_NL`) finishes in `46.82 ms` (`10,936.2 tok/s` = `26.85x` Cold-SSD speedup, `0.000000` error)**, and **`1.161 ms` (`440,891.3 tok/s` = `1,082.34x` Warm `AMAC` + `VirtualRamPool` speedup, `0` disk I/O!)**.
+3. **`crates/vmem-gguf` v2 — Breaking the `Qwen4` Cold-SSD Wall & Multi-Vendor Zero-CUDA `.gguf` Engine (`Tesla T4` + `Radeon 520` + `UHD 620`)**:
+   - **End-to-End `Qwen4-35B-A3B` (`UD-IQ4_XS` `29.83 GiB`) Acceleration (`4.07x` `pp256`, `9.2x–13.6x` Live Prefill, `2.7x–3.04x` Live Generation)**: Source-level root-cause analysis of `llama.cpp` revealed three compounding bottlenecks: (i) counting CPU-pinned `token_embd.weight` (`343 MiB`) & skipped `blk.40` MTP (`454 MiB`) inside GPU budget left `2.0 GiB` of Tesla T4 GDDR6 idle (`-ncmoe 15 -> -ncmoe 11`), (ii) `-lm mmap` placed CPU-MoE weights in evictable PageCache where `14.3 GiB` of GPU weight reads and Engram faults continuously evicted them while disabling AVX-512 `CPU_REPACK`, and (iii) `llama_mmap` unconditionally called `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` on the `10.73 GiB` Engram shard (`64x` wasted `256 KiB` kernel readahead!). `vmem-gguf run-qwen4` resolves all three via calibrated `-ncmoe 11`, `-lm dio` (`O_DIRECT` + `4 x 1 MiB` CUDA pinned async upload + locked non-evictable `CPU_REPACK` Host RAM), a zero-dependency pure-`std` Rust `cdylib` `LD_PRELOAD` (`libvmem_engram_shield_v2.so`) rewriting `POSIX_FADV_SEQUENTIAL -> POSIX_FADV_RANDOM` on secondary Engram shards, and `QD=16` ChatML `EngramAccelerator` pre-staging.
+   - **Isolated `10.73 GiB` Cold-SSD Engram Benchmark (`per_layer_token_embd.weight` `IQ4_NL` `[128 x 160,003,584]`, exact `qwen4exp` 16-head 2/3-gram hash, `512` tokens = `8,192` head lookups)**: Naive serial `QD=1` `pread` takes `1,355.21 ms` (`377.8 tok/s`) $\to$ **`VMem EngramAccelerator` (`QD=16` LBA-coalesced + AVX2 `vpshufb` `IQ4_NL`) finishes in `45.03 ms` (`11,370.5 tok/s` = `30.10x` Cold-SSD speedup, `0.000000` error)**, and **`1.202 ms` (`426,093.6 tok/s` = `1,127.82x` Warm `AMAC` speedup, `0` disk I/O!)**.
    - **Zero-CUDA Real `Qwen4` Weight Matrix & 4-Vendor Token-Identical OpenCL Generation**: Streaming `Qwen4-35B-A3B`'s `96.00 MiB` (`12,288 x 2,048` `Q5_K` $\to$ `13.59 MiB` `INT4`) `blk.0.attn_qkv_gate.weight` directly into **Tesla T4 OpenCL** hits **`192.62 GB/s` logical (`0.5229 ms`, `12.41x` vs. CPU AVX2, `Cosine = 0.995953`)**, while `vmem-gguf demo-opencl` produces **100% identical 12-token autoregressive sequences (`[41, 5, 44, 9, 28, 27, 5, 5, 5, 23, 5, 54]`)** across **`NVIDIA Tesla T4` + `AMD Radeon 520` + `Intel UHD 620` + `CPU AVX2`** with zero CUDA SDK!
 
 ---
@@ -203,7 +205,7 @@ Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`)
 | | [`crates/hyperram-faiss-duel`](crates/hyperram-faiss-duel) | AVX2 `FaissFlatFp32`, `Sq8`, `Sq4`, `PqAdc` (`16x256` ADC), `IvfSq8` vs. unbiased `HyperVectorV3` |
 | | [`crates/hyperram-vram`](crates/hyperram-vram) | Dynamic zero-link `OpenCL.dll` Dual-GPU Fused `INT4` GEMV & Compressed `INT4` `KV-Cache` Flash-Decoding |
 | | [`crates/hyperram-v3`](crates/hyperram-v3) | Unified 7-suite low-commit (`<= 140 MiB` `SuiteMemGuard`) CPU + RAPL + Dual-GPU verification CLI |
-| **Zero-CUDA GGUF & Engram LLM (1)** | [`crates/vmem-gguf`](crates/vmem-gguf) | Zero-RAM GGUF v2/v3 multi-shard parser, 10 bit-exact `ggml` codecs (`IQ4_NL`/`IQ4_XS`/`Q4_K`..`Q6_K`), `26.85x` Cold-SSD / `1,082x` Warm-`AMAC` `EngramAccelerator`, and Zero-CUDA Multi-Vendor OpenCL Sparse-MoE + PLE LLM engine |
+| **Zero-CUDA GGUF & Engram LLM (1)** | [`crates/vmem-gguf`](crates/vmem-gguf) | Zero-RAM GGUF v2/v3 multi-shard parser, calibrated `-ncmoe` 3-tier solver, pure-Rust `LD_PRELOAD` `POSIX_FADV_RANDOM` Engram Shield, `30.10x` Cold / `1,127.82x` Warm `EngramAccelerator`, `run-qwen4` DIO orchestrator (`9.2x–13.6x` live prefill, `2.7x–3.04x` live gen), & Zero-CUDA 4-vendor OpenCL Sparse-MoE + PLE LLM engine |
 
 ---
 
@@ -214,13 +216,13 @@ Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`)
 - **OS & Hardware:** **Windows 10 / 11 `x86_64`** and **Ubuntu / Linux `x86_64`** (runtime AVX2 dispatch with bit-identical scalar fallbacks; `W^X` AVX2 JIT via `VirtualAlloc`/`VirtualProtect` on Windows and `mmap`/`mprotect` + `/proc/self/maps` verification on Linux; `hyperram-vram` dynamically probes `OpenCL.dll` / `libOpenCL.so.1` across **NVIDIA CUDA (`Tesla T4`), AMD GCN/RDNA, and Intel UMA GPUs** and degrades gracefully to CPU AVX2 on headless CI runners).
 - **Low-Commit Memory Discipline (`-j 2`):** On machines with tight free virtual commit (`< 2 GiB`), pass `-j 2` and `--test-threads=1` so parallel `rustc` / test runners stay well below commit limits.
 
-### A. Unified Workspace Build & Test / Kiểm Thử Toàn Bộ 23 Crate
+### A. Unified Workspace Build & Test / Kiểm Thử Toàn Bộ 24 Crate
 
 ```powershell
-# Type-check all 23 crates and targets (0 warnings):
+# Type-check all 24 crates and targets (0 warnings):
 cargo check --workspace --all-targets -j 2
 
-# Run the entire 23-crate release test suite (bit-exact + Win64 W^X ABI canaries + Dual-GPU OpenCL):
+# Run the entire 24-crate release test suite (bit-exact + Win64/Linux W^X ABI canaries + Multi-GPU OpenCL):
 cargo test --workspace --release -j 2 -- --test-threads=1
 ```
 
@@ -285,8 +287,11 @@ cargo run --release -j 2 -p vmem-gguf -- demo-opencl
 cargo run --release -j 2 -p vmem-gguf -- inspect path/to/model-00001-of-00002.gguf 14912 11000
 
 # Benchmark VMem EngramAccelerator vs serial lazy pread & run real GGUF tensors on OpenCL VRAM:
-cargo run --release -j 2 -p vmem-gguf -- bench-engram path/to/model-00001-of-00002.gguf 512 8
+cargo run --release -j 2 -p vmem-gguf -- bench-engram path/to/model-00001-of-00002.gguf 512 16
 cargo run --release -j 2 -p vmem-gguf -- bench-tensor path/to/model-00001-of-00002.gguf attn_qkv_gate 20
+
+# Run full Qwen4-35B-A3B (29.83 GiB UD-IQ4_XS) end-to-end with VMem v2 (-lm dio + Rust Engram Shield + QD=16 ChatML pre-stage):
+cargo run --release -j 2 -p vmem-gguf -- run-qwen4 path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf path/to/llama_bin "Your prompt here" 220 14912 11000
 ```
 
 ---
