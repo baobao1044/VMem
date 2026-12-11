@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram_vram"
+version = "0.3.0"
+edition = "2021"
+description = "HyperVRAM Prototype: Zero-Link Dual-GPU OpenCL 1.2 + CPU AVX2 Fused INT4 GEMV & Compressed LLM KV-Cache Flash-Decoding"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

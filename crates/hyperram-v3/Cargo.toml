@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram-v3"
+version = "0.3.0"
+edition = "2021"
+description = "HyperRAM v3 & HyperVRAM Master Unified Benchmark, ClickBench Analytics & Verification CLI"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+hyperram_varpfor = { path = "../hyperram-varpfor" }
+hyperram_jit_fusion = { path = "../hyperram-jit-fusion" }
+hyperram_sched = { path = "../hyperram-sched" }
+hyperram_faiss_duel = { path = "../hyperram-faiss-duel" }
+hyperram_vram = { path = "../hyperram-vram" }
+hyperram_profiler = { path = "../hyperram-profiler" }
+hyperram_algebra = { path = "../hyperram-algebra" }
+hyperram_competitors = { path = "../hyperram-competitors" }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram_win11"
+version = "0.1.0"
+edition = "2021"
+description = "Layer 3 Native Windows 11 RAM Telemetry & Safe Working-Set Optimizer (zero-dependency Win32 FFI)"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

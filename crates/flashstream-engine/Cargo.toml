@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "flashstream-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Unified FlashStream 5-layer I/O acceleration engine, CLI, and benchmark suite"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+vector_cdc = { path = "../vector-cdc" }
+delta_lz = { path = "../delta-lz" }
+midas_store = { path = "../midas-store" }
+nand_womv = { path = "../nand-womv" }
+
+[lints]
+workspace = true

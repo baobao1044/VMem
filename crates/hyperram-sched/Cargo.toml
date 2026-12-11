@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram_sched"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+hyperram_algebra = { path = "../hyperram-algebra" }
+hyperram_bitslice = { path = "../hyperram-bitslice" }
+hyperram_competitors = { path = "../hyperram-competitors" }
+hyperram_pool = { path = "../hyperram-pool" }
+hyperram_prefetch = { path = "../hyperram-prefetch" }
+hyperram_profiler = { path = "../hyperram-profiler" }
+hyperram_win11 = { path = "../hyperram-win11" }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+name: VMem CI
+
+"on":
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Windows x86_64 Zero-Warning Check & Release Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout VMem repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Display Rust & Cargo toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Workspace zero-warning static check (--all-targets)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Workspace release test suite (--test-threads=1)
+        run: cargo test --workspace --release -- --test-threads=1

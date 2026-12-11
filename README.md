@@ -1,0 +1,231 @@
+# VMem — Virtual Memory
+
+### *Unified Decompression-Free SIMD RAM, Dual-GPU VRAM & Zero-Wear Flash Storage Hierarchy*  
+### *Hệ Phân Cấp Bộ Nhớ SIMD Không Giải Nén, VRAM Song GPU & Lưu Trữ Flash Không Hao Mòn*
+
+**Author & Copyright Holder / Tác giả & Chủ sở hữu Bản quyền:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
+**Implementation:** **23 Pure-`std` Rust Crates** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Win64 `W^X` AVX2 JIT, Dynamic Dual-Vendor OpenCL 1.2, Hardware Intel RAPL)  
+**Flagship Scientific Papers / Công trình Khoa học Chính:** [**`PAPER.md` (English Research Paper)**](PAPER.md) | [**`PAPER_VI.md` (Chuyên khảo Tiếng Việt Đầy đủ)**](PAPER_VI.md)
+
+---
+
+> [!IMPORTANT]
+> ### Dual-License Legal Notice / Thông Báo Pháp Lý Giấy Phép Kép
+>
+> **`VMem — Virtual Memory`** (`HyperRAM`, `HyperVRAM`, and `FlashStream`) is Copyright (c) 2026 **Bui Gia Bao (`@baobao1044`)** and is **dual-licensed** under:
+>
+> 1. **Free Non-Commercial & Academic Research License ([`LICENSE`](LICENSE) — PolyForm Noncommercial License 1.0.0):**  
+>    **100% Free** for personal study, individual hobbyists, university students, classroom teaching, and non-profit academic/scientific research — **strictly subject to mandatory attribution** to **`Bui Gia Bao (@baobao1044)`** by preserving [`NOTICE`](NOTICE) and citing [`CITATION.cff`](CITATION.cff).
+> 2. **Paid Commercial Enterprise License ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) — `LicenseRef-Commercial`):**  
+>    A **Paid Commercial License signed by Bui Gia Bao is MANDATORY for ALL commercial, corporate, or for-profit business uses** — explicitly including internal company R&D or production servers, internal analytics, commercial AI/LLM training or inference, SaaS/PaaS/Cloud/API hosting, hardware/driver/OEM embedding, and paid consultancy/client engagements. Unauthorized commercial use automatically terminates all copyright and patent grants *ab initio*.
+>
+> - **Tiếng Việt:** **Miễn phí 100%** cho cá nhân học tập, sinh viên, giảng dạy và nghiên cứu khoa học phi lợi nhuận với điều kiện **bắt buộc giữ nguyên ghi nhận tác giả `Bui Gia Bao (@baobao1044)`** ([`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff)). **Bắt buộc phải mua Giấy phép Thương mại có thu phí** ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)) đối với **mọi mục đích thương mại / doanh nghiệp / tổ chức sinh lời** (bao gồm cả máy chủ nội bộ, R&D doanh nghiệp, suy luận/huấn luyện AI thương mại, dịch vụ Cloud/SaaS/API và nhúng OEM).
+> - **Commercial Licensing & Inquiries / Liên hệ Cấp phép Thương mại:** GitHub [`@baobao1044`](https://github.com/baobao1044) | Email ID: `baobgg1` (`baobgg1@gmail.com`) | Governance: [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
+
+---
+
+## Navigation / Điều Hướng Nhanh
+
+- [Scientific Papers & Mathematical Proofs / Bài Báo Khoa Học & Chứng Minh Toán Học](#1-scientific-papers--mathematical-proofs--bài-báo-khoa-học--chứng-minh-toán-học)
+- [Unifying Overview (EN + VI) / Tổng Quan Kiến Trúc Hợp Nhất](#2-unifying-overview--tổng-quan-kiến-trúc-hợp-nhất)
+- [Verified Hardware Results / Kết Quả Thực Nghiệm Phần Cứng Đã Kiểm Chứng](#3-headline-verified-hardware-results--kết-quả-thực-nghiệm-phần-cứng-tiêu-biểu)
+- [23-Crate Zero-Dependency Workspace Map / Bản Đồ 23 Crate Thuần `std`](#4-full-23-crate-zero-dependency-workspace-map--bản-đồ-23-crate)
+- [Quick-Start Build, Test & Benchmarks / Hướng Dẫn Chạy Nhanh](#5-one-command-quick-start--hướng-dẫn-biên-dịch-kiểm-thử--benchmark)
+- [Academic Citation (BibTeX) / Trích Dẫn Học Thuật](#6-academic-citation-bibtex--trích-dẫn-học-thuật)
+
+---
+
+## 1. Scientific Papers & Mathematical Proofs / Bài Báo Khoa Học & Chứng Minh Toán Học
+
+| Document / Tài liệu | Scope & Contents / Nội dung Trọng tâm | Language |
+| :--- | :--- | :---: |
+| **[`PAPER.md`](PAPER.md)** | **Flagship Conference Research Paper**: Unifying thesis (*Intermediate-Materialization & Granularity-Mismatch Tax*), 7 formal theorems + constructive proofs, 23-crate zero-dependency design, CPU/RAPL/Dual-GPU/SSD evaluation, and honest negative-results audit. | **English** |
+| **[`PAPER_VI.md`](PAPER_VI.md)** | **Ấn bản Chuyên khảo Tiếng Việt Đầy đủ**: Toàn văn bài báo nghiên cứu gốc, chứng minh chi tiết 7 định lý toán học, kiểm chứng phần cứng CPU AVX2 + Intel RAPL + Song GPU OpenCL + SSD/USB thật và mổ xẻ điều kiện biên. | **Tiếng Việt** |
+| **[`docs/HYPERRAM_V3_THEORY_VI.md`](docs/HYPERRAM_V3_THEORY_VI.md)** · **[`HYPERRAM_V3_REPORT_VI.md`](HYPERRAM_V3_REPORT_VI.md)** | `VarWidthPfor` 13-width Lagrangian selector, Win64 `W^X` AVX2 JIT Operator Fusion, VIPT + Little's-Law `AmacAutoTuner`, RAPL Pareto + Ski-Rental `EnergyAwareScheduler`, `ClickBench` 4M rows, `FAISS` Iso-Recall duel, and Dual-GPU `HyperVRAM`. | Tiếng Việt |
+| **[`docs/HYPERRAM_V2_THEORY_VI.md`](docs/HYPERRAM_V2_THEORY_VI.md)** · **[`HYPERRAM_V2_REPORT_VI.md`](HYPERRAM_V2_REPORT_VI.md)** | `SplitPlanePfor (8+4)` homomorphic algebra, 60-second sustained Intel RAPL torture, `128 MiB -> 4 GiB` scale sweep, competitor arena (`FastLanes-1024`, `BitWeaving-V`, `VortexCascade`), physical SSD confrontation, `HyperColumnDB` (50M) & `HyperVectorKV`. | Tiếng Việt |
+| **[`docs/HYPERRAM_THEORY_VI.md`](docs/HYPERRAM_THEORY_VI.md)** · **[`HYPERRAM_REPORT_VI.md`](HYPERRAM_REPORT_VI.md)** | In-Register SIMD Roofline proof, `4 GiB + 8 GiB` Asymmetric Flex-Mode harmonic cliff & $M/D/1$ queueing model, $O(1)$ 64B cache-line `BdiPage` vs. LZ4 VIPT L1d pollution, and Windows 11 live working-set X-Ray/reclaimer. | Tiếng Việt |
+| **[`docs/MATHEMATICAL_PROOFS.md`](docs/MATHEMATICAL_PROOFS.md)** · **[`RESEARCH_REPORT_VI.md`](RESEARCH_REPORT_VI.md)** | Shannon/Pigeonhole effective bus bound + $O(1)$ `EntropyGate`, `MiDAS` $K=4$ `FDP` + `2 MiB` Superblock resolution of the `WAF = 62.079` dedup paradox, `LeaFTL` $O(M)$ learned index, and $q=16$ QLC `WOM-v` absorbing Markov chain ($\mathbb{E}[G] = 10.1112$). | Tiếng Việt |
+
+---
+
+## 2. Unifying Overview / Tổng Quan Kiến Trúc Hợp Nhất
+
+### English Summary
+Conventional operating systems, database engines, GPU inference runtimes, and flash translation layers treat compression as a storage-only wrapper — materializing intermediate uncompressed pages in DRAM (`>= (1 + 1/CR)N` bus traffic + `RFO` invalidations), materializing temporary `FP32` matrices in GPU VRAM (`8.565 B/elem` traffic, **`1.70x–5.28x` slower** than unquantized `FP32`!), or writing variable-length deduplicated chunks into lifetime-mixed `4 KiB` flash pages (**`WAF = 62.079`**). **VMem** eliminates intermediate materialization across all three tiers in **100% pure `std` Rust (`0` external crates)**:
+- **`HyperRAM` (CPU SIMD & Virtual RAM):** Executes homomorphic reductions (`SimdForArray`, `SplitPlanePfor`, 13-width `VarWidthPfor`, `BitSlice`), unbiased split-plane vector search (`HyperVectorV3`), and runtime Win64 `W^X` AVX2 JIT-fused operators directly inside `256-bit` `YMM` registers (`0` dirty writebacks), while packing random-access 4 KiB heaps `4.252x` smaller via $O(1)$ 64-byte cache-line `BdiPage` + `Exact CoW` and hiding pointer-chasing latency `7.12x` via `AmacAutoTuner`.
+- **`HyperVRAM` (Vendor-Neutral Dual-GPU OpenCL 1.2):** Streams Group-32 asymmetric `INT4` weights and `256`-token paged `KV-Cache` blocks directly into GPU VGPRs across both discrete **AMD GCN (`Radeon 520 2 GiB GDDR5`)** and integrated **Intel UMA (`UHD 620`)** GPUs via zero-link `OpenCL.dll` FFI, shrinking VRAM `7.09x–7.11x` with zero decompressed `K`/`V` or weight scratch buffers.
+- **`FlashStream` (Sequential Superblock & QLC `WOM-v` Persistence):** Chunks streams at `4.35 GB/s` (`VectorCDC` AVX2), gates incompressible data in $O(1)$ (`EntropyGate`), applies `Odess` similarity delta + verified LZ, isolates chunks into $K=4$ `MiDAS` Markov lifetime streams packed into `2 MiB` aligned Superblocks with an $O(M)$ `LeaFTL` DRAM index and $q=16$ QLC voltage-monotonic `WOM-v` coding (`WAF = 1.000–1.008`, `0` block erases).
+
+### Tóm Tắt Tiếng Việt
+Các hệ điều hành, cơ sở dữ liệu, runtime AI trên GPU và FTL truyền thống đều mắc chung **Thuế Vật Chất Hóa Trung Gian và Lệch Cỡ Hạt**: giải nén trang nén ra khung DRAM trung gian làm lưu lượng bus tăng lên $\ge (1 + 1/\text{CR})N$; giải lượng tử hóa hai lượt `INT4 -> FP32` trong VRAM làm GPU chạy **chậm hơn `1.70x–5.28x`** so với `FP32` gốc; và ghi trực tiếp mảnh dedup biến thiên xuống trang flash `4 KiB` đẩy khuếch đại ghi lên **`WAF = 62.079`**. **VMem** giải quyết triệt để cả ba tầng bằng **23 crate Rust thuần `std` (`0` crate ngoài)**:
+- **`HyperRAM`:** Tính toán đồng cấu, tìm kiếm vector tách mặt phẳng `HyperVectorV3` và biên dịch mã máy runtime `W^X` AVX2 JIT **100% nội thanh ghi `YMM`** (`0` byte ghi trả bẩn), kết hợp hồ RAM ảo `VirtualRamPool` (`BdiPage` dòng cache `64 B` truy cập $O(1)$ + `CoW` nhân dung lượng `4.252x`), tiền nạp tự tinh chỉnh `AmacAutoTuner` (`3.97 ms`, tăng tốc MLP `7.12x`), bộ lập lịch năng lượng trực tiếp Intel RAPL `EnergyAwareScheduler` và trình thu hồi Working Set an toàn trên Windows 11.
+- **`HyperVRAM`:** Nạp động `OpenCL.dll` chạy đồng thời trên cả GPU rời **`AMD Radeon 520 (2 GiB GDDR5)`** và GPU tích hợp **`Intel UHD 620`** với nhân `Fused INT4 GEMV` nhân tử hóa trong `__local` SRAM và `Compressed INT4 KV-Cache Flash-Decoding` (`0` buffer giải nén, tiết kiệm `7.09x–7.11x` VRAM, mở rộng ngữ cảnh LLM 32 tầng lên `116,457` token).
+- **`FlashStream`:** Kết hợp `VectorCDC` AVX2 (`4.35 GB/s`), `EntropyGate` $O(1)$, `Odess` Delta, phân luồng tuổi thọ Markov `MiDAS` 4 luồng `FDP` gom vào Superblock căn lề `2 MiB`, chỉ mục học máy `LeaFTL` $O(M)$ và mã hóa điện áp 16 mức QLC `WOM-v` (`WAF = 1.000–1.008`, `0` lần xóa khối, tăng tốc `sync_all()` `63.0x` trên SSD SATA).
+
+```mermaid
+flowchart TD
+    subgraph COMPUTE["Register Execution Layer (Zero Intermediate Materialization)"]
+        CPU["Intel Core i5-8250U (4C/8T, 16x 256-bit AVX2 YMM) | Win64 W^X JIT Compiler (VirtualQuery == 0x20)"]
+        GPU["Dual-GPU OpenCL 1.2 (Zero-Link OpenCL.dll FFI) | AMD Radeon 520 (2 GiB GDDR5) + Intel UHD 620 (UMA)"]
+    end
+
+    subgraph RAM_VRAM["In-Memory & In-VRAM Compressed Tiers"]
+        T2["HyperRAM Analytical & Vector Store (<= 8 GiB Dual-Channel DRAM) | SimdForArray, SplitPlanePfor, VarWidthPfor (6.22x), BitSlice, HyperVectorV3"]
+        TV["HyperVRAM Group-32 INT4 Store (7.09x-7.11x VRAM Savings) | Fused In-VGPR GEMV + Online-Softmax INT4 KV-Cache Flash-Decoding"]
+        T3["VirtualRamPool & Autonomous Runtime (4.25x Heap Capacity) | ZeroPage + Exact CoW + O(1) 64B BdiPage | AmacAutoTuner | RAPL Ski-Rental | Win11 Guard"]
+    end
+
+    subgraph FLASH["FlashStream 5-Layer Sequential Persistence & Cold-Spill Tier"]
+        T4["VectorCDC (4.35 GB/s) + EntropyGate + Odess Delta + Verified LZ | MiDAS 4-Stream FDP -> 2 MiB Superblocks + LeaFTL O(M) Index + QLC WOM-v (q=16)"]
+    end
+
+    CPU <-->|"Stream (1/CR)*N Bytes -> Up to 129.5 GB/s & 2.51x GB/Joule"| T2
+    GPU <-->|"In-VGPR Dequant -> Up to 3.06x GEMV & 2.16x KV Flash-Decode"| TV
+    CPU <-->|"O(1) read_u64 (21.7 ns L1d) & 7.12x AMAC MLP (36.7 ns P50)"| T3
+    T3 ==>|"Evict Cold Pages / Sync Files -> 63.0x SATA Speedup, WAF 1.000, 0 Erases"| T4
+    T4 -.->|"Zero Double-Read LeaFTL Lookup + Per-Page SHA-256 Restore"| T3
+```
+
+---
+
+## 3. Headline Verified Hardware Results / Kết Quả Thực Nghiệm Phần Cứng Tiêu Biểu
+
+*Measured directly on `Intel Core i5-8250U` (`12 GiB` `4+8 GiB` DDR4-2400 Flex-Mode, `6 MiB` L3, Windows 11), `AMD Radeon (TM) 520 (2.00 GiB GDDR5)` + `Intel(R) UHD Graphics 620`, `Samsung SSD 870 EVO SATA` (`C:`) & `JMicron USB` (`D:`), and hardware Intel RAPL (`pdh.dll` EMI `3.6e-9 J`).*
+
+| Tier & Workload | Baseline Measurement | **VMem Verified Measurement** | Verified Gain / Impact |
+| :--- | :--- | :--- | :---: |
+| **DRAM Streaming Roofline** (`128 MiB = 21.3x L3`, 8T AVX2) | Raw `Vec<u32>` 4x-AVX2: `14.13–14.53 GB/s` | `SimdForArray`: **`129.52 GB/s`** (`4b` `count_ge`, `128.18` `sum`, Turbo `144.70`) · **`61.79 GB/s`** (`8b`) | **`8.9x` (`4b`) / `4.3x` (`8b`)** over physical DRAM wall |
+| **60s Sustained RAPL Energy** (`512 MiB` logical, `60.60 s` 8T) | Raw `Vec<u32>` 8T: `12.94 GB/s`, `1.225 GB/Pkg-J` | `SplitPlanePfor` (`200 MiB`): **`35.07 GB/s` mean**, **`3.079 GB/Pkg-J`** (`11.39 W` avg) | **`2.71x` sustained BW · `2.51x` `GB/Joule`** |
+| **Skewed Outliers (`Dist C`)** (`64 MiB`, `0.5%` 32b patches) | `FastLanes-1024`: `6.22x`, `18.08` (1T) / `31.33 GB/s` (8T) | **`VarWidthPfor` v3**: **`6.22x` (`10.29 MiB`)**, **`35.66–50.42 GB/s` (1T) / `45.56 GB/s` (8T)** | **`1.97x–2.33x` (1T) / `1.45x` (8T)** vs. `FastLanes` |
+| **`W^X` AVX2 JIT Operator Fusion** (`32 MiB`, `50%` selectivity) | Two-pass `Unfused`: `0.73 GB/s` (GB) / `1.06 GB/s` (DotI8, `252 mJ`) | `W^X JIT` (`0x20`): **`2.54 GB/s` (`3.47x` GroupBy)** · **`10.96 GB/s` (`10.38x` DotI8, `28.4 mJ` 8T)** | **`10.38x` speedup · `8.40x` lower RAPL energy** |
+| **`ClickBench` + Telemetry** (`4,000,000` rows, `95.37 MiB`) | Raw Columnar: `1.89–28.41 ms`, `95.37 MiB` (`136.7 mJ` Q4) | `HyperRAM v3` (`31.29 MiB` core = **`3.05x`**): **`0.09 ms` (`176.9 GB/s` Q1) · `0.80 ms` (`6.8 mJ` Q4)** | **`20.92x` (Q1) · `5.62x` (Q2) · `6.50x` (Q3) · `18.17x` (Q4)** |
+| **Vector Search vs. `FAISS`** (`16,384 x 128d`, `R@10 >= 0.99–1.00`) | `FaissIvfSq8 (np=64)`: stuck at `R@10 = 0.9869` (`2,686–2,874 QPS`) | **`HyperVectorV3-8+4`**: **`R@10 = 0.9912–1.0000`**, **`53,353 / 36,529 QPS`** (`88%–90.6%` pruned) | **`13.60x–18.56x` QPS** & breaks `SQ8` recall ceiling |
+| **Dual-GPU `HyperVRAM` GEMV** (`Radeon 520` & `Intel UHD 620`) | Two-pass `Unfused INT4`: `1.70x–5.28x` *slower* than `FP32` (`36.54 MiB`) | **`HyperVRAM Fused INT4`** (`4.54 MiB` = **`7.09x`**): **`0.29 ms`** (`1024x2048` R520) · **`29.59 GB/s`** (UHD 620) | **`3.06x` vs. FP32 (R520) · `1.82x` (UHD 620) · `5.28x–6.24x` vs. Unfused** |
+| **Dual-GPU `INT4` `KV-Cache`** (`MHA 2048` / `GQA 4096`, `2 GiB`) | `GPU FP32 KV`: `1.53 ms` (`21.94 GB/s`), max `16,384` GQA tokens | **`HyperVRAM INT4 KV`** (**`7.11x`**): **`0.71 ms` (`47.50 GB/s`, Cosine `0.99997`)**, **`116,457` tokens** | **`2.16x` faster Flash-Decoding · `7.11x` LLM context** |
+| **`VirtualRamPool` & `AMAC`** (`64 MiB` = `16,384` 4KB pages) | `64.00 MiB` raw; serial pool P50 `268.3 ns` (`Raw Vec<u64>` `112.5 ns`) | **`15.05 MiB` (`4.252x`)**, `21.7 ns` L1d `read_u64`; `3.97 ms` auto-tuned `AMAC` **`36.7 ns`** (`47.7 ns` @ 64M) | **`4.25x` RAM capacity · `7.12x` MLP (`2.36x` faster than Raw!)** |
+| **Real SSD & QLC `FlashStream`** (`C:` 870 EVO SATA, `D:` USB, QLC) | `4KB` `sync_all`: `7.26 s` (`C:`) / `7.56 s` (`D:`); uncoalesced dedup `WAF = 62.079` | `2 MiB` Superblocks + `MiDAS` + `LeaFTL` + `WOM-v`: **`0.12 s` (`C:`) / `0.37 s` (`D:`)**, **`WAF = 1.000–1.008`** | **`63.0x` SATA / `20.4x` USB speedup · `0` QLC block erases** |
+
+---
+
+## 4. Full 23-Crate Zero-Dependency Workspace Map / Bản Đồ 23 Crate
+
+Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`) with **zero external dependencies**:
+
+| Layer / Nhóm | Crate Path | Key Components & Responsibilities |
+| :--- | :--- | :--- |
+| **FlashStream Storage (5)** | [`crates/vector-cdc`](crates/vector-cdc) | Hashless AVX2/scalar Content-Defined Chunking (`4.35 GB/s`), `fast_hash64`, FIPS 180-4 `SHA-256` |
+| | [`crates/delta-lz`](crates/delta-lz) | $O(1)$ sampled `EntropyGate` ($\tau_H = 7.65$), `Odess` 3-super-feature similarity sketch, Delta & LZ4 codecs |
+| | [`crates/midas-store`](crates/midas-store) | `MidasClassifier` ($K=4$ Markov `FDP`), `2 MiB` `SuperblockStore`, `LeaFTL` `LearnedIndex`, `FLSHSTRM` atomic footer |
+| | [`crates/nand-womv`](crates/nand-womv) | `QlcNandSimulator` (FDP, Greedy GC, $q=16$ `WOM-v` monotonic coset coding) & `UsbTransferSim` |
+| | [`crates/flashstream-engine`](crates/flashstream-engine) | Multi-threaded `.fls` `pack` / `unpack` / `sync` CLI & 5-layer QLC endurance ablation suite |
+| **HyperRAM Core (4)** | [`crates/hyperram-simd`](crates/hyperram-simd) | `SimdForArray` (`0..=32b` in-register FoR+AVX2), `BytePlanePage` transpose, 16-lane `fast_page_hash64` |
+| | [`crates/hyperram-pool`](crates/hyperram-pool) | `100%` safe Rust 6-mode `BdiPage` ($O(1)$ `128B` dir), `VirtualRamPool` (`Zero` + `Exact CoW` + LRU eviction) |
+| | [`crates/hyperram-win11`](crates/hyperram-win11) | Win32 Flex-Mode & CPU cache X-Ray, fail-closed `[FG-PROTECTED]` background working-set reclaimer |
+| | [`crates/hyperram-engine`](crates/hyperram-engine) | `#![forbid(unsafe_code)]` 4-tier SHA-256 spill store, live Windows 11 `status`, `optimize`, `benchmark-all` CLI |
+| **HyperRAM v2 Algebra & JIT (8)** | [`crates/hyperram-profiler`](crates/hyperram-profiler) | `pdh.dll` EMI Intel RAPL (`3.6e-9 J`, `0.19%` power-verified), `RDTSCP`, `QueryThreadCycleTime`, `IOCTL_DISK_PERFORMANCE` |
+| | [`crates/hyperram-algebra`](crates/hyperram-algebra) | `SplitPlanePfor` (`8+4` physical plane separation, homomorphic `vpsadbw`) & `QuantizedVectorStore` |
+| | [`crates/hyperram-competitors`](crates/hyperram-competitors) | Fair AVX2 baselines: `NativeU8/16/32`, `FastLanes-1024` (PVLDB '23), `VortexCascade` |
+| | [`crates/hyperram-bitslice`](crates/hyperram-bitslice) | `BsiColumn` (`BitWeaving-V` vertical bit-sliced arithmetic & predicate evaluation) |
+| | [`crates/hyperram-jit`](crates/hyperram-jit) | Runtime Win64 `W^X` (`0x04 -> 0x20`) VEX-AVX2 machine-code compiler (`JitSplitPlaneFilterSum`, `JitFusedExprU8`) |
+| | [`crates/hyperram-prefetch`](crates/hyperram-prefetch) | 3-stage `AMAC` pointer-chasing state machine (`CompactBdiArena`) & 64-shard `ConcurrentRamPool` |
+| | [`crates/hyperram-adaptive`](crates/hyperram-adaptive) | `< 5 ms` hardware micro-calibrator, 4-term cost model & 2-competitive `AdaptiveBlockController` |
+| | [`crates/hyperram-v2`](crates/hyperram-v2) | 60s sustained RAPL verifier, `4 GiB` scale sweep, physical SSD duel, `HyperColumnDB` (50M) & `HyperVectorKV` |
+| **HyperRAM v3 & HyperVRAM (6)** | [`crates/hyperram-varpfor`](crates/hyperram-varpfor) | 13-width Lagrangian `VarWidthPforColumn` + saturated-sentinel zero-patch-read core filtering |
+| | [`crates/hyperram-jit-fusion`](crates/hyperram-jit-fusion) | Zero-materialization `W^X` `JitFusedFilterGroupBySum` & saturation-free branchless `JitFusedFilterDotI8` |
+| | [`crates/hyperram-sched`](crates/hyperram-sched) | `AmacAutoTuner` (`3.97 ms` VIPT/LFB sweep) & live Intel RAPL Pareto/Ski-Rental `EnergyAwareScheduler` |
+| | [`crates/hyperram-faiss-duel`](crates/hyperram-faiss-duel) | AVX2 `FaissFlatFp32`, `Sq8`, `Sq4`, `PqAdc` (`16x256` ADC), `IvfSq8` vs. unbiased `HyperVectorV3` |
+| | [`crates/hyperram-vram`](crates/hyperram-vram) | Dynamic zero-link `OpenCL.dll` Dual-GPU Fused `INT4` GEMV & Compressed `INT4` `KV-Cache` Flash-Decoding |
+| | [`crates/hyperram-v3`](crates/hyperram-v3) | Unified 7-suite low-commit (`<= 140 MiB` `SuiteMemGuard`) CPU + RAPL + Dual-GPU verification CLI |
+
+---
+
+## 5. One-Command Quick-Start / Hướng Dẫn Biên Dịch, Kiểm Thử & Benchmark
+
+### Prerequisites / Yêu cầu Hệ thống
+- **Rust Toolchain** (`cargo >= 1.75`, `edition = "2021"`). **Zero internet access or external packages required** (`0` `crates.io` dependencies).
+- **OS & Hardware:** Windows 10 / Windows 11 x86-64 (runtime AVX2 dispatch with bit-identical scalar fallbacks; `hyperram-vram` dynamically probes `OpenCL.dll` for discrete/integrated GPUs and degrades gracefully to CPU AVX2 on headless CI runners; `flashstream-engine` is cross-platform Windows/Linux/macOS).
+- **Low-Commit Memory Discipline (`-j 2`):** On machines with tight free virtual commit (`< 2 GiB`), pass `-j 2` and `--test-threads=1` so parallel `rustc` / test runners stay well below commit limits.
+
+### A. Unified Workspace Build & Test / Kiểm Thử Toàn Bộ 23 Crate
+
+```powershell
+# Type-check all 23 crates and targets (0 warnings):
+cargo check --workspace --all-targets -j 2
+
+# Run the entire 23-crate release test suite (bit-exact + Win64 W^X ABI canaries + Dual-GPU OpenCL):
+cargo test --workspace --release -j 2 -- --test-threads=1
+```
+
+### B. Flagship `HyperRAM v3` & Dual-GPU `HyperVRAM` Benchmarks (`hyperram-v3`)
+
+```powershell
+# Run all 7 flagship v3 + Dual-GPU OpenCL suites sequentially (peak commit delta <= 107.39 MiB):
+cargo run --release -j 2 -p hyperram-v3 -- run-all
+
+# Or execute individual research suites:
+cargo run --release -j 2 -p hyperram-v3 -- bench-dist-c
+cargo run --release -j 2 -p hyperram-v3 -- bench-jit-fusion
+cargo run --release -j 2 -p hyperram-v3 -- bench-amac-autotune
+cargo run --release -j 2 -p hyperram-v3 -- bench-energy-sched
+cargo run --release -j 2 -p hyperram-v3 -- bench-clickbench
+cargo run --release -j 2 -p hyperram-v3 -- bench-faiss-duel
+cargo run --release -j 2 -p hyperram-v3 -- bench-hypervram
+```
+
+### C. Live Windows 11 RAM/Flex-Mode X-Ray, Safe Working-Set Optimizer & 4-Tier Spill (`hyperram-engine`)
+
+```powershell
+# Live Physical RAM, Virtual Commit, 4+8 GiB Flex-Mode spill risk, CPU L1/L2/L3 & Top-15 processes:
+cargo run --release -j 2 -p hyperram-engine -- status
+
+# Read-only audit of reclaimable idle background working sets (default --dry-run, touches 0 processes):
+cargo run --release -j 2 -p hyperram-engine -- optimize
+
+# Safely reclaim idle background frames (protects [FG-PROTECTED] active window & all critical NT processes):
+cargo run --release -j 2 -p hyperram-engine -- optimize --apply
+
+# Run 4 out-of-L3 hardware benchmarks (128 MiB AVX2 wall, 64 MiB BDI+CoW pool, 4-tier QLC spill, self-trim):
+cargo run --release -j 2 -p hyperram-engine -- benchmark-all
+```
+
+### D. `FlashStream` Sequential `.fls` Backup/Sync & QLC Endurance Suite (`flashstream-engine`)
+
+```powershell
+# Run all 4 storage & 5-layer QLC NAND ablation benchmarks (auto-cleans temp folders via RAII):
+cargo run --release -j 2 -p flashstream-engine -- benchmark-all
+
+# Pack, verify/unpack (per-chunk SHA-256), and incrementally delta-sync real directories:
+cargo run --release -j 2 -p flashstream-engine -- pack "D:\my_project" "E:\backup\project_v1.fls"
+cargo run --release -j 2 -p flashstream-engine -- unpack "E:\backup\project_v1.fls" "D:\restored_project"
+cargo run --release -j 2 -p flashstream-engine -- sync "D:\my_project_v2" "E:\backup\project_v1.fls" "E:\backup\project_v2.fls"
+```
+
+### E. 60-Second Sustained RAPL Torture, `4 GiB` Scale Sweep & Physical SSD Duel (`hyperram-v2`)
+
+```powershell
+# Run full v2 verification (includes real 60-second continuous 8T RAPL thermal test + C:/D: SSD sync_all duel):
+cargo run --release -j 2 -p hyperram-v2 -- run-all
+```
+
+---
+
+## 6. Academic Citation (BibTeX) / Trích Dẫn Học Thuật
+
+If you refer to, build upon, or benchmark against **VMem (`HyperRAM`, `HyperVRAM`, or `FlashStream`)** in academic publications, theses, or technical reports, please cite ([`CITATION.cff`](CITATION.cff)):
+
+```bibtex
+@software{bui2026vmem,
+  author       = {Bui, Gia Bao},
+  title        = {{VMem --- Virtual Memory: Unified Decompression-Free SIMD RAM, Dual-GPU VRAM, and Zero-Wear Flash Storage Hierarchy}},
+  year         = {2026},
+  month        = {12},
+  version      = {3.0.0},
+  publisher    = {GitHub},
+  url          = {https://github.com/baobao1044/VMem},
+  note         = {GitHub: @baobao1044. Dual-licensed under PolyForm-Noncommercial-1.0.0 and VMem Commercial License}
+}
+```
+
+---
+
+*Copyright (c) 2026 **Bui Gia Bao (`@baobao1044`)**. All Rights Reserved. Licensed under [`PolyForm-Noncommercial-1.0.0`](LICENSE) for non-commercial research/educational use with attribution, or [`LicenseRef-Commercial`](LICENSE-COMMERCIAL.md) for commercial use.*

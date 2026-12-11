@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram-v2"
+version = "0.2.0"
+edition = "2021"
+description = "Master HyperRAM v1.1 + v2 Verification, Competitor Duel, Adaptive Cost-Model & Real-World Applications CLI"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+hyperram_profiler = { path = "../hyperram-profiler" }
+hyperram_algebra = { path = "../hyperram-algebra" }
+hyperram_competitors = { path = "../hyperram-competitors" }
+hyperram_bitslice = { path = "../hyperram-bitslice" }
+hyperram_jit = { path = "../hyperram-jit" }
+hyperram_prefetch = { path = "../hyperram-prefetch" }
+hyperram_adaptive = { path = "../hyperram-adaptive" }
+hyperram_simd = { path = "../hyperram-simd" }
+hyperram_pool = { path = "../hyperram-pool" }
+hyperram_win11 = { path = "../hyperram-win11" }
+nand_womv = { path = "../nand-womv" }
+
+[lints]
+workspace = true

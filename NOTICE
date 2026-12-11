@@ -1,0 +1,61 @@
+================================================================================
+NOTICE — MANDATORY ATTRIBUTION & INTELLECTUAL PROPERTY PROVENANCE
+================================================================================
+
+VMem — Virtual Memory
+Unified Decompression-Free SIMD RAM, Dual-GPU VRAM, and Zero-Wear Flash Storage Hierarchy
+(Comprising the HyperRAM, HyperVRAM, and FlashStream 23-Crate Rust Systems Architecture)
+
+Copyright (c) 2026 Bui Gia Bao (@baobao1044). All rights reserved.
+
+Official Repository:          https://github.com/baobao1044/VMem
+Author Profile:               https://github.com/baobao1044
+Commercial Licensing Contact: GitHub @baobao1044 (https://github.com/baobao1044)
+                              Email ID: baobgg1 (baobgg1@gmail.com)
+
+--------------------------------------------------------------------------------
+1. MANDATORY POLYFORM REQUIRED NOTICES (RETAIN VERBATIM IN ALL COPIES & FORKS)
+--------------------------------------------------------------------------------
+Required Notice: VMem — Virtual Memory (HyperRAM, HyperVRAM, and FlashStream Storage-Memory Hierarchy)
+Required Notice: Copyright (c) 2026 Bui Gia Bao (@baobao1044) — https://github.com/baobao1044/VMem
+Required Notice: Licensed under PolyForm Noncommercial License 1.0.0 for non-commercial, student, and non-profit research use only. Any commercial or for-profit business use requires a paid Commercial License from Bui Gia Bao (GitHub: @baobao1044 | Email: baobgg1 / baobgg1@gmail.com).
+
+--------------------------------------------------------------------------------
+2. OBLIGATIONS FOR SOURCE FORKS, DERIVATIVE WORKS, BINARIES & PUBLICATIONS
+--------------------------------------------------------------------------------
+  (a) Source Distributions, Forks & Modified Works:
+      Every copy, mirror, fork, translation, or derivative work containing any
+      portion of VMem — Virtual Memory MUST retain intact copies of `LICENSE`,
+      `LICENSE-COMMERCIAL.md`, `CITATION.cff`, and this `NOTICE` file in the
+      root directory, together with all file-level SPDX & copyright headers
+      crediting Bui Gia Bao (@baobao1044).
+
+  (b) Binary & Executable Distributions:
+      Any non-commercial distribution in compiled object, library, or executable
+      form (or any authorized commercial distribution unless expressly waived in
+      a signed OEM Commercial License Agreement) MUST reproduce the full
+      `Required Notice:` block above in the accompanying documentation, CLI
+      `--version` / help attribution, or user-visible "About / Legal Notices"
+      display.
+
+  (c) Academic Papers, Benchmarks & Technical Reports:
+      Any academic publication, thesis, technical report, blog post, or
+      benchmark suite using, extending, or comparing against VMem, HyperRAM,
+      HyperVRAM, or FlashStream MUST cite Bui Gia Bao (@baobao1044) in
+      accordance with `CITATION.cff` and `PAPER.md`.
+
+--------------------------------------------------------------------------------
+3. ZERO THIRD-PARTY DEPENDENCY & CLEAN-IP PROVENANCE ATTESTATION
+--------------------------------------------------------------------------------
+All 23 Rust crates in VMem — Virtual Memory (`vector-cdc`, `delta-lz`,
+`midas-store`, `nand-womv`, `flashstream-engine`, `hyperram-simd`,
+`hyperram-pool`, `hyperram-win11`, `hyperram-engine`, `hyperram-profiler`,
+`hyperram-algebra`, `hyperram-competitors`, `hyperram-bitslice`, `hyperram-jit`,
+`hyperram-prefetch`, `hyperram-adaptive`, `hyperram-v2`, `hyperram-varpfor`,
+`hyperram-jit-fusion`, `hyperram-sched`, `hyperram-faiss-duel`, `hyperram-vram`,
+and `hyperram-v3`) are authored from scratch in 100% pure Rust `std` (Rust 2021
+Edition) with ZERO external `crates.io` library dependencies, interacting
+directly with CPU x86-64 AVX2/FMA3 hardware intrinsics, runtime `W^X` machine
+code generation, and standard OS/driver dynamic ABIs (`kernel32.dll`,
+`user32.dll`, `pdh.dll`, `OpenCL.dll`).
+================================================================================

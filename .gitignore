@@ -1,0 +1,18 @@
+# VMem — Virtual Memory | Build & Runtime Artifacts
+/target/
+**/target/
+
+# Temporary Benchmark & Scratch Directories
+bench_tmp/
+**/bench_tmp/
+
+# FlashStream / Spill Container & Windows Debug/Binary Artifacts
+*.fls
+*.pdb
+*.exe
+
+# OS & Editor Metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

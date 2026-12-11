@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+
+[package]
+name = "hyperram-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Unified HyperRAM 4-Tier Memory Acceleration Engine, Windows 11 Live Optimizer CLI & Out-of-Cache Hardware Benchmark Suite"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+hyperram_simd = { path = "../hyperram-simd" }
+hyperram_pool = { path = "../hyperram-pool" }
+hyperram_win11 = { path = "../hyperram-win11" }
+midas_store = { path = "../midas-store" }
+delta_lz = { path = "../delta-lz" }
+nand_womv = { path = "../nand-womv" }
+
+[lints]
+workspace = true

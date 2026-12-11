@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+# Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/vector-cdc",
+    "crates/delta-lz",
+    "crates/midas-store",
+    "crates/nand-womv",
+    "crates/flashstream-engine",
+    "crates/hyperram-simd",
+    "crates/hyperram-pool",
+    "crates/hyperram-win11",
+    "crates/hyperram-engine",
+    "crates/hyperram-profiler",
+    "crates/hyperram-algebra",
+    "crates/hyperram-competitors",
+    "crates/hyperram-bitslice",
+    "crates/hyperram-jit",
+    "crates/hyperram-prefetch",
+    "crates/hyperram-adaptive",
+    "crates/hyperram-v2",
+    "crates/hyperram-varpfor",
+    "crates/hyperram-jit-fusion",
+    "crates/hyperram-sched",
+    "crates/hyperram-faiss-duel",
+    "crates/hyperram-vram",
+    "crates/hyperram-v3",
+]
+
+[workspace.package]
+authors = ["Bui Gia Bao (@baobao1044)"]
+license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial"
+repository = "https://github.com/baobao1044/VMem"
+homepage = "https://github.com/baobao1044/VMem"
+
+[workspace.lints.cargo]
+redundant_homepage = "allow"
