@@ -97,6 +97,63 @@ jobs:
       - name: Upload Raw Cloud Benchmark Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: vmem-cloud-benchmark-logs
+          name: vmem-cloud-benchmark-logs-windows
           path: bench_*.txt
+          retention-days: 30
+
+  ubuntu-cloud-benchmarks:
+    name: Ubuntu Linux x86_64 Cloud Benchmarks (Azure Runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout VMem repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Print Linux runner hardware specs
+        run: |
+          CPU_NAME=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
+          CORES=$(nproc)
+          L3_KB=$(cat /sys/devices/system/cpu/cpu0/cache/index3/size 2>/dev/null || echo "N/A")
+          MEM_GIB=$(awk '/MemTotal/ {printf "%.2f", $2/1048576}' /proc/meminfo)
+          echo "CPU: $CPU_NAME (${CORES}T, L3=$L3_KB) | RAM: $MEM_GIB GiB"
+          {
+            echo "## VMem — Live Cloud Benchmark Report (GitHub Actions \`ubuntu-latest\`)"
+            echo "- **CPU:** \`$CPU_NAME\` (\`${CORES}\` logical threads, L3 = \`$L3_KB\`)"
+            echo "- **RAM:** \`$MEM_GIB GiB\` Total"
+            echo "- **Commit:** \`${GITHUB_SHA:0:7}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build release benchmark binaries
+        run: cargo build --release -p hyperram-v3 -p flashstream-engine
+
+      - name: Run Linux Cloud Benchmark Suite
+        run: |
+          for pair in \
+            "1. Adaptive Variable-Width PFOR vs FastLanes / Vortex (Dist C)|bench_dist_c_linux.txt|./target/release/hyperram-v3 bench-dist-c" \
+            "2. Linux mmap W^X AVX2 JIT Operator Fusion (Filter + GroupBy + Dot)|bench_jit_fusion_linux.txt|./target/release/hyperram-v3 bench-jit-fusion" \
+            "3. ClickBench (4,000,000 Rows) & Server Telemetry|bench_clickbench_linux.txt|./target/release/hyperram-v3 bench-clickbench" \
+            "4. Quantized Vector Search vs FAISS (Iso-Recall)|bench_faiss_duel_linux.txt|./target/release/hyperram-v3 bench-faiss-duel" \
+            "5. FlashStream 5-Layer SSD & USB Engine|bench_flashstream_linux.txt|./target/release/flashstream-engine benchmark-all"
+          do
+            IFS='|' read -r TITLE FILE CMD <<< "$pair"
+            echo "=== $TITLE ==="
+            $CMD 2>&1 | tee "$FILE"
+            {
+              echo "### $TITLE"
+              echo '```text'
+              cat "$FILE"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload Raw Linux Cloud Benchmark Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmem-cloud-benchmark-logs-ubuntu
+          path: bench_*_linux.txt
           retention-days: 30
