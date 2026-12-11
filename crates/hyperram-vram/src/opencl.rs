@@ -2,9 +2,10 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! Dynamic Zero-Link `OpenCL.dll` Runtime FFI & Safe RAII Wrappers (OpenCL 1.2).
+//! Dynamic Zero-Link `OpenCL.dll` / `libOpenCL.so.1` Runtime FFI & Safe RAII Wrappers (OpenCL 1.2).
 //!
-//! Loads `OpenCL.dll` dynamically at runtime via Win32 `LoadLibraryA` + `GetProcAddress`
+//! Loads `OpenCL.dll` (via Win32 `LoadLibraryA` + `GetProcAddress`) on Windows or `libOpenCL.so.1`
+//! (via POSIX `dlopen` + `dlsym`) on Linux/Unix dynamically at runtime
 //! with zero `.lib` link dependencies and zero external crates. Wraps all OpenCL handles
 //! (`cl_context`, `cl_command_queue`, `cl_mem`, `cl_program`, `cl_kernel`, `cl_event`)
 //! in deterministic `Drop` types so GPU VRAM is always released immediately.
@@ -82,6 +83,16 @@ pub const CL_PROFILING_COMMAND_END: u32 = 0x1283;
 extern "system" {
     fn LoadLibraryA(lp_lib_file_name: *const u8) -> HModule;
     fn GetProcAddress(h_module: HModule, lp_proc_name: *const u8) -> *const c_void;
+}
+
+#[cfg(unix)]
+const RTLD_NOW: i32 = 2;
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+extern "C" {
+    fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *const c_void;
 }
 
 type FnGetPlatformIDs = unsafe extern "system" fn(u32, *mut ClPlatformId, *mut u32) -> i32;
@@ -167,7 +178,7 @@ type FnGetEventProfilingInfo =
     unsafe extern "system" fn(ClEvent, u32, usize, *mut c_void, *mut usize) -> i32;
 type FnReleaseEvent = unsafe extern "system" fn(ClEvent) -> i32;
 
-/// Dynamically resolved OpenCL 1.2 dispatch table from `OpenCL.dll`.
+/// Dynamically resolved OpenCL 1.2 dispatch table (25 entry points) from `OpenCL.dll` / `libOpenCL.so.1`.
 pub struct OpenClApi {
     _module: usize,
     pub get_platform_ids: FnGetPlatformIDs,
@@ -197,26 +208,69 @@ pub struct OpenClApi {
     pub release_event: FnReleaseEvent,
 }
 
+#[cfg(any(windows, unix))]
 unsafe fn load_sym<T: Copy>(module: HModule, nul_terminated_name: &[u8]) -> Result<T, String> {
+    #[cfg(windows)]
     let sym = unsafe { GetProcAddress(module, nul_terminated_name.as_ptr()) };
+    #[cfg(unix)]
+    let sym = unsafe { dlsym(module, nul_terminated_name.as_ptr()) };
+
     if sym.is_null() {
         let printable = core::str::from_utf8(&nul_terminated_name[..nul_terminated_name.len() - 1])
             .unwrap_or("<unknown>");
+        #[cfg(windows)]
         return Err(format!(
             "GetProcAddress failed for OpenCL symbol `{printable}`"
         ));
+        #[cfg(unix)]
+        return Err(format!("dlsym failed for OpenCL symbol `{printable}`"));
     }
     Ok(unsafe { transmute_copy(&sym) })
 }
 
+#[cfg(any(windows, unix))]
+unsafe fn resolve_opencl_dispatch(module: HModule) -> Result<OpenClApi, String> {
+    unsafe {
+        Ok(OpenClApi {
+            _module: module as usize,
+            get_platform_ids: load_sym(module, b"clGetPlatformIDs\0")?,
+            get_platform_info: load_sym(module, b"clGetPlatformInfo\0")?,
+            get_device_ids: load_sym(module, b"clGetDeviceIDs\0")?,
+            get_device_info: load_sym(module, b"clGetDeviceInfo\0")?,
+            create_context: load_sym(module, b"clCreateContext\0")?,
+            release_context: load_sym(module, b"clReleaseContext\0")?,
+            create_command_queue: load_sym(module, b"clCreateCommandQueue\0")?,
+            release_command_queue: load_sym(module, b"clReleaseCommandQueue\0")?,
+            finish: load_sym(module, b"clFinish\0")?,
+            flush: load_sym(module, b"clFlush\0")?,
+            create_buffer: load_sym(module, b"clCreateBuffer\0")?,
+            release_mem_object: load_sym(module, b"clReleaseMemObject\0")?,
+            enqueue_write_buffer: load_sym(module, b"clEnqueueWriteBuffer\0")?,
+            enqueue_read_buffer: load_sym(module, b"clEnqueueReadBuffer\0")?,
+            create_program_with_source: load_sym(module, b"clCreateProgramWithSource\0")?,
+            build_program: load_sym(module, b"clBuildProgram\0")?,
+            get_program_build_info: load_sym(module, b"clGetProgramBuildInfo\0")?,
+            release_program: load_sym(module, b"clReleaseProgram\0")?,
+            create_kernel: load_sym(module, b"clCreateKernel\0")?,
+            set_kernel_arg: load_sym(module, b"clSetKernelArg\0")?,
+            release_kernel: load_sym(module, b"clReleaseKernel\0")?,
+            enqueue_nd_range_kernel: load_sym(module, b"clEnqueueNDRangeKernel\0")?,
+            wait_for_events: load_sym(module, b"clWaitForEvents\0")?,
+            get_event_profiling_info: load_sym(module, b"clGetEventProfilingInfo\0")?,
+            release_event: load_sym(module, b"clReleaseEvent\0")?,
+        })
+    }
+}
+
 static OPENCL_API: OnceLock<Result<OpenClApi, String>> = OnceLock::new();
 
-/// Loads `OpenCL.dll` once for the lifetime of the process and resolves OpenCL 1.2 entry points.
+/// Loads `OpenCL.dll` (Windows) or `libOpenCL.so.1` (Linux/Unix) once for the lifetime of the
+/// process and resolves OpenCL 1.2 entry points.
 pub fn opencl_api() -> Result<&'static OpenClApi, String> {
     let res = OPENCL_API.get_or_init(|| {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, unix)))]
         {
-            Err("Dynamic OpenCL.dll loader is only supported on Windows.".to_string())
+            Err("Dynamic OpenCL loader is only supported on Windows and Unix.".to_string())
         }
         #[cfg(windows)]
         unsafe {
@@ -227,34 +281,28 @@ pub fn opencl_api() -> Result<&'static OpenClApi, String> {
             if module.is_null() {
                 return Err("Failed to load OpenCL.dll via LoadLibraryA".to_string());
             }
-            Ok(OpenClApi {
-                _module: module as usize,
-                get_platform_ids: load_sym(module, b"clGetPlatformIDs\0")?,
-                get_platform_info: load_sym(module, b"clGetPlatformInfo\0")?,
-                get_device_ids: load_sym(module, b"clGetDeviceIDs\0")?,
-                get_device_info: load_sym(module, b"clGetDeviceInfo\0")?,
-                create_context: load_sym(module, b"clCreateContext\0")?,
-                release_context: load_sym(module, b"clReleaseContext\0")?,
-                create_command_queue: load_sym(module, b"clCreateCommandQueue\0")?,
-                release_command_queue: load_sym(module, b"clReleaseCommandQueue\0")?,
-                finish: load_sym(module, b"clFinish\0")?,
-                flush: load_sym(module, b"clFlush\0")?,
-                create_buffer: load_sym(module, b"clCreateBuffer\0")?,
-                release_mem_object: load_sym(module, b"clReleaseMemObject\0")?,
-                enqueue_write_buffer: load_sym(module, b"clEnqueueWriteBuffer\0")?,
-                enqueue_read_buffer: load_sym(module, b"clEnqueueReadBuffer\0")?,
-                create_program_with_source: load_sym(module, b"clCreateProgramWithSource\0")?,
-                build_program: load_sym(module, b"clBuildProgram\0")?,
-                get_program_build_info: load_sym(module, b"clGetProgramBuildInfo\0")?,
-                release_program: load_sym(module, b"clReleaseProgram\0")?,
-                create_kernel: load_sym(module, b"clCreateKernel\0")?,
-                set_kernel_arg: load_sym(module, b"clSetKernelArg\0")?,
-                release_kernel: load_sym(module, b"clReleaseKernel\0")?,
-                enqueue_nd_range_kernel: load_sym(module, b"clEnqueueNDRangeKernel\0")?,
-                wait_for_events: load_sym(module, b"clWaitForEvents\0")?,
-                get_event_profiling_info: load_sym(module, b"clGetEventProfilingInfo\0")?,
-                release_event: load_sym(module, b"clReleaseEvent\0")?,
-            })
+            resolve_opencl_dispatch(module)
+        }
+        #[cfg(unix)]
+        unsafe {
+            const CANDIDATES: [&[u8]; 5] = [
+                b"libOpenCL.so.1\0",
+                b"/usr/lib/x86_64-linux-gnu/libOpenCL.so.1\0",
+                b"/lib/x86_64-linux-gnu/libOpenCL.so.1\0",
+                b"/usr/local/cuda/targets/x86_64-linux/lib/libOpenCL.so.1\0",
+                b"libOpenCL.so\0",
+            ];
+            let mut module: HModule = null_mut();
+            for cand in CANDIDATES {
+                module = dlopen(cand.as_ptr(), RTLD_NOW);
+                if !module.is_null() {
+                    break;
+                }
+            }
+            if module.is_null() {
+                return Err("Failed to load libOpenCL.so.1 via dlopen".to_string());
+            }
+            resolve_opencl_dispatch(module)
         }
     });
     match res {
@@ -474,13 +522,26 @@ pub fn list_opencl_gpus() -> Vec<GpuInfo> {
                     raw_device_name
                 };
 
-                let is_discrete = if host_unified == CL_TRUE {
+                let lower_dev = device_name.to_ascii_lowercase();
+                let lower_ven = vendor_name.to_ascii_lowercase();
+                let named_discrete = lower_ven.contains("nvidia")
+                    || lower_dev.contains("nvidia")
+                    || lower_dev.contains("tesla")
+                    || lower_dev.contains("geforce")
+                    || lower_dev.contains("rtx")
+                    || lower_dev.contains("a100")
+                    || lower_dev.contains("l4")
+                    || lower_dev.contains("radeon")
+                    || vendor_id == 0x10DE;
+
+                let is_discrete = if named_discrete {
+                    true
+                } else if host_unified == CL_TRUE {
                     false
                 } else if host_unified == CL_FALSE && vendor_id != 0x8086 {
                     true
                 } else {
-                    !device_name.to_ascii_lowercase().contains("uhd")
-                        && !device_name.to_ascii_lowercase().contains("hd graphics")
+                    !lower_dev.contains("uhd") && !lower_dev.contains("hd graphics")
                 };
 
                 gpus.push(GpuInfo {

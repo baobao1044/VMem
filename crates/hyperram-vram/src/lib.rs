@@ -6,7 +6,8 @@
 //! Fused `INT4` GEMV & Compressed LLM `KV-Cache` Multi-Head Flash-Decoding Attention).
 //!
 //! Pure `std` Rust (`edition = "2021"`, zero crates.io dependencies, zero `.lib` link files):
-//! - [`opencl`]: Dynamic runtime `OpenCL.dll` loader (`LoadLibraryA` + `GetProcAddress`) with
+//! - [`opencl`]: Dynamic runtime `OpenCL.dll` / `libOpenCL.so.1` loader (`LoadLibraryA` +
+//!   `GetProcAddress` on Windows, `dlopen` + `dlsym` on Linux/Unix) with
 //!   deterministic RAII `Drop` wrappers and `CL_PROFILING_COMMAND_START..END` hardware nanosecond
 //!   kernel timers.
 //! - [`quant`]: Group-32 Asymmetric `INT4` quantizer (`8` nibbles per `u32` + compact scale/min,
@@ -158,22 +159,40 @@ mod tests {
                 g.opencl_c_version
             );
         }
-        assert!(
-            gpus.len() >= 2,
-            "Expected both AMD Radeon 520 and Intel UHD 620 OpenCL GPUs, found {}",
-            gpus.len()
-        );
-        assert!(
-            gpus.iter().any(|g| {
-                let lower = g.device_name.to_ascii_lowercase();
-                g.is_discrete && (lower.contains("radeon") || lower.contains("hainan"))
-            }),
-            "Expected discrete AMD Radeon (TM) 520 / Hainan GPU"
-        );
-        assert!(
-            gpus.iter().any(|g| !g.is_discrete && g.device_name.to_ascii_lowercase().contains("uhd")),
-            "Expected integrated Intel(R) UHD Graphics 620 GPU"
-        );
+        #[cfg(windows)]
+        {
+            assert!(
+                gpus.len() >= 2,
+                "Expected both AMD Radeon 520 and Intel UHD 620 OpenCL GPUs, found {}",
+                gpus.len()
+            );
+            assert!(
+                gpus.iter().any(|g| {
+                    let lower = g.device_name.to_ascii_lowercase();
+                    g.is_discrete && (lower.contains("radeon") || lower.contains("hainan"))
+                }),
+                "Expected discrete AMD Radeon (TM) 520 / Hainan GPU"
+            );
+            assert!(
+                gpus.iter()
+                    .any(|g| !g.is_discrete && g.device_name.to_ascii_lowercase().contains("uhd")),
+                "Expected integrated Intel(R) UHD Graphics 620 GPU"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                !gpus.is_empty(),
+                "Expected at least one OpenCL GPU when list_opencl_gpus() is non-empty"
+            );
+            for g in &gpus {
+                assert!(
+                    g.global_mem_bytes > 0 && g.compute_units > 0,
+                    "Expected positive global_mem_bytes and compute_units on `{}`",
+                    g.device_name
+                );
+            }
+        }
     }
 
     #[test]
@@ -252,6 +271,7 @@ mod tests {
             assert!(report.cpu_avx2_fused_int4.cosine_sim_vs_fp32 > 0.999);
             return;
         }
+        #[cfg(windows)]
         assert!(gpus.len() >= 2, "Requires both live OpenCL GPUs");
 
         let report = run_gemv_suite(&gpus, 1024, 2048, 10)
@@ -324,6 +344,7 @@ mod tests {
             assert!(gqa_rep.cpu_avx2_int4_kv.cosine_sim_vs_fp32 > 0.998);
             return;
         }
+        #[cfg(windows)]
         assert!(gpus.len() >= 2, "Requires both live OpenCL GPUs");
 
         // Scope A: Standard MHA (16 heads, seq_len = 1024, head_dim = 128) -> ~18.3 MiB host RAM (<= 32 MiB)

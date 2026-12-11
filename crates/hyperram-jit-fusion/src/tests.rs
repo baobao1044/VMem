@@ -182,6 +182,13 @@ fn test_strict_wx_virtual_query_and_win64_abi_canaries() {
         .executable_buffer()
         .query_kernel_wx_protection()
         .unwrap();
+    assert_eq!(
+        jit_gb
+            .executable_buffer()
+            .query_protection()
+            .expect("query_protection must succeed"),
+        PAGE_EXECUTE_READ
+    );
     assert_eq!(mbi_gb.allocation_protect, PAGE_READWRITE);
     assert_eq!(mbi_gb.protect, PAGE_EXECUTE_READ);
     assert_ne!(mbi_gb.protect, FORBIDDEN_PAGE_EXECUTE_READWRITE);

@@ -5,6 +5,7 @@
 //! Shared deterministic PRNG, thread-scoped map helper, live RAPL window profiler,
 //! and Win32 virtual-commit / working-set anti-paging guard (`<= 140 MiB` peak per suite).
 
+#[cfg(windows)]
 use core::mem::{size_of, zeroed};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ pub const KIB: usize = 1024;
 pub const MIB: usize = 1024 * 1024;
 pub const MAX_SUITE_COMMIT_DELTA_BYTES: usize = 140 * MIB;
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MemoryStatusEx {
@@ -29,18 +31,20 @@ struct MemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
 }
 
-/// System-wide available physical RAM and virtual commit bytes (`GlobalMemoryStatusEx`).
+/// System-wide available physical RAM and virtual commit bytes (`GlobalMemoryStatusEx` / `/proc/meminfo`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostMemSummary {
     pub avail_phys_bytes: u64,
     pub avail_commit_bytes: u64,
 }
 
+#[cfg(windows)]
 pub fn query_host_mem_summary() -> Option<HostMemSummary> {
     // SAFETY: `MemoryStatusEx` is initialized with exact `dw_length` per Win32 ABI.
     unsafe {
@@ -55,6 +59,61 @@ pub fn query_host_mem_summary() -> Option<HostMemSummary> {
             None
         }
     }
+}
+
+#[cfg(unix)]
+pub fn query_host_mem_summary() -> Option<HostMemSummary> {
+    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: u64 = 0;
+    let mut buffers_kb: u64 = 0;
+    let mut cached_kb: u64 = 0;
+    let mut swap_free_kb: u64 = 0;
+    let mut commit_limit_kb: Option<u64> = None;
+    let mut committed_as_kb: Option<u64> = None;
+
+    for line in content.lines() {
+        let Some((k, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(v) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match k.trim() {
+            "MemAvailable" => mem_avail_kb = Some(v),
+            "MemFree" => mem_free_kb = v,
+            "Buffers" => buffers_kb = v,
+            "Cached" => cached_kb = v,
+            "SwapFree" => swap_free_kb = v,
+            "CommitLimit" => commit_limit_kb = Some(v),
+            "Committed_AS" => committed_as_kb = Some(v),
+            _ => {}
+        }
+    }
+
+    let avail_kb = mem_avail_kb.unwrap_or_else(|| {
+        mem_free_kb
+            .saturating_add(buffers_kb)
+            .saturating_add(cached_kb)
+    });
+    let avail_phys_bytes = avail_kb.saturating_mul(1024);
+    let avail_phys_plus_swap = avail_phys_bytes.saturating_add(swap_free_kb.saturating_mul(1024));
+    let avail_commit_bytes = match (commit_limit_kb, committed_as_kb) {
+        (Some(cl), Some(cas)) => cl
+            .saturating_sub(cas)
+            .saturating_mul(1024)
+            .max(avail_phys_plus_swap),
+        _ => avail_phys_plus_swap,
+    };
+
+    Some(HostMemSummary {
+        avail_phys_bytes,
+        avail_commit_bytes,
+    })
 }
 
 /// Tracks a sub-suite's baseline and peak process private commit delta to enforce `<= 140 MiB`.

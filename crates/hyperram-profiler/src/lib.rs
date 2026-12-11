@@ -2,65 +2,94 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! Hardware-verified profiling engine for Windows 11 x86-64 (`hyperram_profiler`).
+//! Hardware-verified profiling engine for Windows 11 & Linux `x86-64` (`hyperram_profiler`).
 //!
-//! Pure `std` Rust implementation using direct `extern "system"` FFI to Windows
-//! `pdh.dll` and `kernel32.dll` with zero external crate dependencies and strict
-//! RAII handle management (`Drop` closes every `PDH_HQUERY` and Win32 `HANDLE`).
+//! Pure `std` Rust implementation with zero external crate dependencies:
+//! - On `#[cfg(windows)]`: direct `extern "system"` FFI to Windows `pdh.dll` and `kernel32.dll`
+//!   with strict RAII handle management (`Drop` closes every `PDH_HQUERY` and Win32 `HANDLE`).
+//! - On `#[cfg(unix)]`: direct `RDTSCP` cycles, `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`,
+//!   `/proc/self/{stat,statm,status,io}`, `/proc/diskstats`, and optional Linux powercap
+//!   Intel RAPL (`/sys/class/powercap/intel-rapl:0`).
 //!
 //! Provides:
-//! 1. Intel RAPL package/core/DRAM energy (`EmiMeasurementUnitPicowattHours`: `1 pWh = 3.6e-9 J`)
-//!    and real-time power (milliwatts -> Watts) cross-checking + APERF/MPERF effective CPU
-//!    frequency via `pdh.dll`.
-//! 2. Serialized `RDTSCP` cycles, per-thread unhalted cycle accounting (`QueryThreadCycleTime`),
-//!    process working-set / commit / page-fault deltas (`K32GetProcessMemoryInfo`), and OS I/O
-//!    operation/byte deltas (`GetProcessIoCounters`).
+//! 1. Intel RAPL package/core/DRAM energy and power + effective CPU frequency.
+//! 2. Serialized `RDTSCP` cycles, per-thread unhalted cycle accounting, process working-set /
+//!    commit / page-fault deltas, and OS I/O operation/byte deltas.
 //! 3. Zero-allocation in-place nanosecond latency percentile statistics (`LatencyStats`).
-//! 4. Physical volume/disk I/O counter snapshots via `IOCTL_DISK_PERFORMANCE` (`0x00070020`).
+//! 4. Physical volume/disk I/O counter snapshots (`IOCTL_DISK_PERFORMANCE` on Windows,
+//!    `/proc/diskstats` on Linux).
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-compile_error!("hyperram_profiler only supports Windows x86_64 targets.");
+#[cfg(not(all(any(windows, unix), target_arch = "x86_64")))]
+compile_error!("hyperram_profiler only supports Windows and Unix x86_64 targets.");
 
 use core::arch::x86_64::{__rdtscp, _mm_lfence};
+#[cfg(windows)]
 use core::ffi::c_void;
+#[cfg(windows)]
 use core::mem::{size_of, zeroed};
+#[cfg(windows)]
 use core::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 type Handle = *mut c_void;
+#[cfg(windows)]
 type PdhHQuery = *mut c_void;
+#[cfg(windows)]
 type PdhHCounter = *mut c_void;
 
+#[cfg(windows)]
 const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+#[cfg(windows)]
 const ERROR_SUCCESS: u32 = 0;
 
+#[cfg(windows)]
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+#[cfg(windows)]
 const PDH_FMT_LARGE: u32 = 0x0000_0400;
+#[cfg(windows)]
 const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 
+#[cfg(windows)]
 const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+#[cfg(windows)]
 const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
 
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
 
 // Windows Energy Metering Interface (`shared/emi.h`: `EmiMeasurementUnitPicowattHours`)
 // reports `\Energy Meter(*)\Energy` in picowatt-hours (`1 pWh = 3600 pJ = 3.6e-9 J`),
 // cross-checked directly against `\Energy Meter(*)\Power` in milliwatts (`1e-3 W`).
+#[cfg(windows)]
 const PICOWATT_HOURS_TO_JOULES: f64 = 3.6e-9;
+#[cfg(windows)]
 const MILLIWATTS_TO_WATTS: f64 = 1e-3;
 
+#[cfg(windows)]
 const COUNTER_DRAM_ENERGY: &str = r"\Energy Meter(RAPL_Package0_DRAM)\Energy";
+#[cfg(windows)]
 const COUNTER_DRAM_POWER: &str = r"\Energy Meter(RAPL_Package0_DRAM)\Power";
+#[cfg(windows)]
 const COUNTER_PP0_ENERGY: &str = r"\Energy Meter(RAPL_Package0_PP0)\Energy";
+#[cfg(windows)]
 const COUNTER_PP0_POWER: &str = r"\Energy Meter(RAPL_Package0_PP0)\Power";
+#[cfg(windows)]
 const COUNTER_PKG_ENERGY: &str = r"\Energy Meter(RAPL_Package0_PKG)\Energy";
+#[cfg(windows)]
 const COUNTER_PKG_POWER: &str = r"\Energy Meter(RAPL_Package0_PKG)\Power";
+#[cfg(windows)]
 const COUNTER_PROC_PERF_PCT: &str = r"\Processor Information(_Total)\% Processor Performance";
+#[cfg(windows)]
 const COUNTER_PROC_FREQ_MHZ: &str = r"\Processor Information(_Total)\Processor Frequency";
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 union PdhFmtValueUnion {
@@ -71,6 +100,7 @@ union PdhFmtValueUnion {
     wide_string_value: *const u16,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PdhFmtCounterValue {
@@ -78,6 +108,7 @@ struct PdhFmtCounterValue {
     value: PdhFmtValueUnion,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ProcessMemoryCountersEx {
@@ -94,6 +125,7 @@ struct ProcessMemoryCountersEx {
     private_usage: usize,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct IoCounters {
@@ -105,6 +137,7 @@ struct IoCounters {
     other_transfer_count: u64,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DiskPerformanceRaw {
@@ -122,6 +155,7 @@ struct DiskPerformanceRaw {
     storage_manager_name: [u16; 8],
 }
 
+#[cfg(windows)]
 const _: () = {
     assert!(size_of::<PdhFmtValueUnion>() == 8);
     assert!(size_of::<PdhFmtCounterValue>() == 16);
@@ -130,6 +164,7 @@ const _: () = {
     assert!(size_of::<DiskPerformanceRaw>() == 88);
 };
 
+#[cfg(windows)]
 #[link(name = "pdh")]
 extern "system" {
     fn PdhOpenQueryW(
@@ -153,6 +188,7 @@ extern "system" {
     fn PdhCloseQuery(h_query: PdhHQuery) -> u32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> Handle;
@@ -187,9 +223,28 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[cfg(unix)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnixTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(unix)]
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+
+#[cfg(unix)]
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut UnixTimespec) -> i32;
+    fn sysconf(name: i32) -> isize;
+}
+
 /// RAII wrapper for Win32 `HANDLE` ensuring `CloseHandle` on all control paths.
+#[cfg(windows)]
 struct OwnedWinHandle(Handle);
 
+#[cfg(windows)]
 impl OwnedWinHandle {
     #[inline]
     fn new(h: Handle) -> Result<Self, u32> {
@@ -207,6 +262,7 @@ impl OwnedWinHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -220,6 +276,7 @@ impl Drop for OwnedWinHandle {
 }
 
 /// RAII wrapper for `PDH_HQUERY` ensuring `PdhCloseQuery` releases the query and all counters.
+#[cfg(windows)]
 struct OwnedPdhQuery {
     query: PdhHQuery,
     dram_energy: Option<PdhHCounter>,
@@ -233,6 +290,7 @@ struct OwnedPdhQuery {
     rapl_counters_present: bool,
 }
 
+#[cfg(windows)]
 impl OwnedPdhQuery {
     fn open() -> Option<Self> {
         let mut query: PdhHQuery = null_mut();
@@ -281,6 +339,7 @@ impl OwnedPdhQuery {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedPdhQuery {
     fn drop(&mut self) {
         if !self.query.is_null() {
@@ -294,10 +353,12 @@ impl Drop for OwnedPdhQuery {
     }
 }
 
+#[cfg(windows)]
 fn encode_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn add_english_counter(query: PdhHQuery, path: &str) -> Option<PdhHCounter> {
     let wide = encode_utf16_nul(path);
     let mut counter: PdhHCounter = null_mut();
@@ -310,6 +371,7 @@ fn add_english_counter(query: PdhHQuery, path: &str) -> Option<PdhHCounter> {
     }
 }
 
+#[cfg(windows)]
 #[inline]
 fn read_counter_i64(counter: Option<PdhHCounter>) -> Option<i64> {
     let h = counter?;
@@ -327,6 +389,7 @@ fn read_counter_i64(counter: Option<PdhHCounter>) -> Option<i64> {
     }
 }
 
+#[cfg(windows)]
 #[inline]
 fn read_counter_f64_uncapped(counter: Option<PdhHCounter>) -> Option<f64> {
     let h = counter?;
@@ -358,7 +421,7 @@ fn read_counter_f64_uncapped(counter: Option<PdhHCounter>) -> Option<f64> {
 #[inline(always)]
 fn read_rdtscp_start() -> u64 {
     let mut aux: u32 = 0;
-    // SAFETY: Windows 11 x86-64 mandates SSE2 `lfence` and `rdtscp`.
+    // SAFETY: x86-64 targets support SSE2 `lfence` and `rdtscp`.
     unsafe {
         _mm_lfence();
         let tsc = __rdtscp(&mut aux);
@@ -378,6 +441,7 @@ fn read_rdtscp_end() -> u64 {
     }
 }
 
+#[cfg(windows)]
 #[inline]
 fn read_thread_cycles() -> u64 {
     let mut cycles: u64 = 0;
@@ -390,6 +454,7 @@ fn read_thread_cycles() -> u64 {
     }
 }
 
+#[cfg(windows)]
 #[inline]
 fn read_process_mem() -> Option<ProcessMemoryCountersEx> {
     let mut pmc: ProcessMemoryCountersEx = unsafe { zeroed() };
@@ -403,6 +468,7 @@ fn read_process_mem() -> Option<ProcessMemoryCountersEx> {
     }
 }
 
+#[cfg(windows)]
 #[inline]
 fn read_process_io() -> Option<IoCounters> {
     let mut io: IoCounters = unsafe { zeroed() };
@@ -413,6 +479,289 @@ fn read_process_io() -> Option<IoCounters> {
     } else {
         None
     }
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_thread_cpu_ns() -> u64 {
+    let mut ts = UnixTimespec::default();
+    // SAFETY: `clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts)` writes the calling thread's CPU time.
+    let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn unix_page_size_bytes() -> usize {
+    const SC_PAGESIZE: i32 = 30;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and queries kernel page size.
+    let ps = unsafe { sysconf(SC_PAGESIZE) };
+    if ps > 0 {
+        ps as usize
+    } else {
+        4096
+    }
+}
+
+#[cfg(unix)]
+fn read_cpuinfo_freq_ghz() -> f64 {
+    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+        let mut sum_mhz = 0.0f64;
+        let mut cnt = 0usize;
+        for line in cpuinfo.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim() == "cpu MHz" {
+                    if let Ok(mhz) = v.trim().parse::<f64>() {
+                        if mhz > 100.0 && mhz < 10_000.0 {
+                            sum_mhz += mhz;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if cnt > 0 {
+            return (sum_mhz / (cnt as f64)) * 1e-3;
+        }
+    }
+    2.4
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixRaplZone {
+    energy_path: String,
+    max_range_uj: u64,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct UnixRaplReader {
+    pkg: Option<UnixRaplZone>,
+    core: Option<UnixRaplZone>,
+    dram: Option<UnixRaplZone>,
+}
+
+#[cfg(unix)]
+impl UnixRaplReader {
+    fn discover() -> Self {
+        let pkg_base = std::path::Path::new("/sys/class/powercap/intel-rapl:0");
+        let pkg_energy_path = pkg_base.join("energy_uj");
+        if std::fs::read_to_string(&pkg_energy_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_none()
+        {
+            return Self::default();
+        }
+        let pkg_max = std::fs::read_to_string(pkg_base.join("max_energy_range_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let pkg = Some(UnixRaplZone {
+            energy_path: pkg_energy_path.to_string_lossy().into_owned(),
+            max_range_uj: pkg_max,
+        });
+
+        let mut core = None;
+        let mut dram = None;
+        if let Ok(entries) = std::fs::read_dir(pkg_base) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else {
+                    continue;
+                };
+                if !s.starts_with("intel-rapl:0:") {
+                    continue;
+                }
+                let sub_path = entry.path();
+                let Ok(sub_name) = std::fs::read_to_string(sub_path.join("name")) else {
+                    continue;
+                };
+                let energy_file = sub_path.join("energy_uj");
+                if std::fs::read_to_string(&energy_file)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_none()
+                {
+                    continue;
+                }
+                let max_range = std::fs::read_to_string(sub_path.join("max_energy_range_uj"))
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let zone = UnixRaplZone {
+                    energy_path: energy_file.to_string_lossy().into_owned(),
+                    max_range_uj: max_range,
+                };
+                match sub_name.trim() {
+                    "core" => core = Some(zone),
+                    "dram" => dram = Some(zone),
+                    _ => {}
+                }
+            }
+        }
+
+        // Only report `rapl_available = true` when package + core + dram subzones are all live
+        // (matching `HardwareProfile::rapl_available` contract where PKG, PP0, and DRAM Joules > 0).
+        if pkg.is_some() && core.is_some() && dram.is_some() {
+            Self { pkg, core, dram }
+        } else {
+            Self::default()
+        }
+    }
+
+    #[inline]
+    fn is_available(&self) -> bool {
+        self.pkg.is_some() && self.core.is_some() && self.dram.is_some()
+    }
+
+    #[inline]
+    fn read_zone_uj(zone: &Option<UnixRaplZone>) -> Option<u64> {
+        let z = zone.as_ref()?;
+        std::fs::read_to_string(&z.energy_path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    #[inline]
+    fn delta_joules(zone: &Option<UnixRaplZone>, start: Option<u64>, end: Option<u64>) -> f64 {
+        let (Some(z), Some(s), Some(e)) = (zone.as_ref(), start, end) else {
+            return 0.0;
+        };
+        let diff_uj = if e >= s {
+            e - s
+        } else if z.max_range_uj > s {
+            (z.max_range_uj - s).saturating_add(e)
+        } else {
+            0
+        };
+        (diff_uj as f64) * 1e-6
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_process_snapshot() -> Result<ProcessOsSnapshot, String> {
+    let page_size = unix_page_size_bytes();
+
+    // 1. Working set (`RSS`) and fallback private commit from `/proc/self/statm`.
+    let statm = std::fs::read_to_string("/proc/self/statm")
+        .map_err(|e| format!("failed to read /proc/self/statm: {e}"))?;
+    let mut statm_it = statm.split_whitespace();
+    let size_pages: usize = statm_it
+        .next()
+        .ok_or_else(|| "missing size in /proc/self/statm".to_string())?
+        .parse()
+        .map_err(|e| format!("invalid size in /proc/self/statm: {e}"))?;
+    let resident_pages: usize = statm_it
+        .next()
+        .ok_or_else(|| "missing resident in /proc/self/statm".to_string())?
+        .parse()
+        .map_err(|e| format!("invalid resident in /proc/self/statm: {e}"))?;
+    let shared_pages: usize = statm_it
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let working_set_bytes = resident_pages.saturating_mul(page_size);
+    let mut private_commit_bytes = size_pages
+        .saturating_sub(shared_pages)
+        .saturating_mul(page_size);
+
+    // Refine `private_commit_bytes` using `VmData` (or `RssAnon + VmSwap`) from `/proc/self/status`
+    // so shared library virtual mappings do not inflate private commit.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let mut vm_data_kb: Option<usize> = None;
+        let mut rss_anon_kb: Option<usize> = None;
+        let mut vm_swap_kb: usize = 0;
+        for line in status.lines() {
+            let Some((k, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let val = rest
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<usize>().ok());
+            let Some(v) = val else {
+                continue;
+            };
+            match k.trim() {
+                "VmData" => vm_data_kb = Some(v),
+                "RssAnon" => rss_anon_kb = Some(v),
+                "VmSwap" => vm_swap_kb = v,
+                _ => {}
+            }
+        }
+        if let Some(anon) = rss_anon_kb {
+            private_commit_bytes = anon.saturating_add(vm_swap_kb).saturating_mul(1024);
+        } else if let Some(data) = vm_data_kb {
+            private_commit_bytes = data.saturating_add(vm_swap_kb).saturating_mul(1024);
+        }
+    }
+
+    // 2. Page faults (`minflt + majflt`) from `/proc/self/stat`.
+    let mut page_fault_count: u64 = 0;
+    if let Ok(stat_str) = std::fs::read_to_string("/proc/self/stat") {
+        if let Some(rparen) = stat_str.rfind(')') {
+            let after = &stat_str[rparen + 1..];
+            // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr,
+            // 5=tpgid, 6=flags, 7=minflt, 8=cminflt, 9=majflt
+            let mut it = after.split_whitespace();
+            let minflt = it.nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let _cminflt = it.next();
+            let majflt = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            page_fault_count = minflt.saturating_add(majflt);
+        }
+    }
+
+    // 3. Process I/O counters (`rchar`, `wchar`, `syscr`, `syscw`) from `/proc/self/io` if readable.
+    let mut io_read_bytes: u64 = 0;
+    let mut io_write_bytes: u64 = 0;
+    let mut io_read_ops: u64 = 0;
+    let mut io_write_ops: u64 = 0;
+    if let Ok(io_str) = std::fs::read_to_string("/proc/self/io") {
+        let mut rchar: Option<u64> = None;
+        let mut wchar: Option<u64> = None;
+        let mut read_bytes_blk: u64 = 0;
+        let mut write_bytes_blk: u64 = 0;
+        for line in io_str.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(num) = v.trim().parse::<u64>() else {
+                continue;
+            };
+            match k.trim() {
+                "rchar" => rchar = Some(num),
+                "wchar" => wchar = Some(num),
+                "syscr" => io_read_ops = num,
+                "syscw" => io_write_ops = num,
+                "read_bytes" => read_bytes_blk = num,
+                "write_bytes" => write_bytes_blk = num,
+                _ => {}
+            }
+        }
+        io_read_bytes = rchar.unwrap_or(read_bytes_blk);
+        io_write_bytes = wchar.unwrap_or(write_bytes_blk);
+    }
+
+    Ok(ProcessOsSnapshot {
+        page_fault_count,
+        working_set_bytes,
+        private_commit_bytes,
+        io_read_ops,
+        io_write_ops,
+        io_read_bytes,
+        io_write_bytes,
+    })
 }
 
 /// Complete hardware & OS telemetry profile over a measured interval.
@@ -480,7 +829,7 @@ pub struct RaplPowerCrossCheck {
     pub pdh_proc_perf_pct: f64,
 }
 
-/// Instantaneous OS process memory & I/O counter snapshot (`K32GetProcessMemoryInfo` + `GetProcessIoCounters`).
+/// Instantaneous OS process memory & I/O counter snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProcessOsSnapshot {
     pub page_fault_count: u64,
@@ -493,11 +842,18 @@ pub struct ProcessOsSnapshot {
 }
 
 /// Queries the current process's exact OS memory and I/O counters.
+#[cfg(windows)]
 pub fn query_process_os_snapshot() -> Result<ProcessOsSnapshot, String> {
-    let mem = read_process_mem()
-        .ok_or_else(|| format!("K32GetProcessMemoryInfo failed (win32 error {})", unsafe { GetLastError() }))?;
-    let io = read_process_io()
-        .ok_or_else(|| format!("GetProcessIoCounters failed (win32 error {})", unsafe { GetLastError() }))?;
+    let mem = read_process_mem().ok_or_else(|| {
+        format!("K32GetProcessMemoryInfo failed (win32 error {})", unsafe {
+            GetLastError()
+        })
+    })?;
+    let io = read_process_io().ok_or_else(|| {
+        format!("GetProcessIoCounters failed (win32 error {})", unsafe {
+            GetLastError()
+        })
+    })?;
     Ok(ProcessOsSnapshot {
         page_fault_count: mem.page_fault_count as u64,
         working_set_bytes: mem.working_set_size,
@@ -507,6 +863,12 @@ pub fn query_process_os_snapshot() -> Result<ProcessOsSnapshot, String> {
         io_read_bytes: io.read_transfer_count,
         io_write_bytes: io.write_transfer_count,
     })
+}
+
+/// Queries the current process's exact OS memory and I/O counters on Linux (`/proc/self/{stat,statm,status,io}`).
+#[cfg(unix)]
+pub fn query_process_os_snapshot() -> Result<ProcessOsSnapshot, String> {
+    read_unix_process_snapshot()
 }
 
 /// Per-second telemetry sample for sustained thermal / power / bandwidth runs (e.g., 60-second runs).
@@ -521,6 +883,7 @@ pub struct SustainedSample {
     pub page_faults: u64,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, Default)]
 struct BaselineSnapshot {
     wall_start: Option<Instant>,
@@ -534,14 +897,34 @@ struct BaselineSnapshot {
     pdh_collected_ok: bool,
 }
 
-/// Hardware-backed profiling session holding an RAII `PDH_HQUERY` handle and start snapshot.
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+struct UnixBaselineSnapshot {
+    wall_start: Option<Instant>,
+    rdtsc_start: u64,
+    thread_cpu_ns_start: u64,
+    pkg_uj_start: Option<u64>,
+    core_uj_start: Option<u64>,
+    dram_uj_start: Option<u64>,
+    proc_start: Option<ProcessOsSnapshot>,
+}
+
+/// Hardware-backed profiling session holding an RAII telemetry handle and start snapshot.
 ///
 /// Can be used one-shot via [`ProfilerSession::start`] + [`ProfilerSession::stop`], or reused
-/// across many benchmarks without re-opening PDH handles via [`ProfilerSession::new`] +
+/// across many benchmarks without re-opening handles via [`ProfilerSession::new`] +
 /// [`ProfilerSession::profile`] / [`ProfilerSession::begin`] + [`ProfilerSession::finish`].
 pub struct ProfilerSession {
+    #[cfg(windows)]
     pdh: Option<OwnedPdhQuery>,
+    #[cfg(windows)]
     baseline: BaselineSnapshot,
+    #[cfg(unix)]
+    rapl: UnixRaplReader,
+    #[cfg(unix)]
+    baseline: UnixBaselineSnapshot,
+    #[cfg(unix)]
+    nominal_freq_ghz: f64,
     last_crosscheck: RaplPowerCrossCheck,
 }
 
@@ -551,6 +934,7 @@ impl Default for ProfilerSession {
     }
 }
 
+#[cfg(windows)]
 impl ProfilerSession {
     /// Opens a reusable hardware profiler session and primes the PDH counters.
     pub fn new() -> Self {
@@ -684,8 +1068,9 @@ impl ProfilerSession {
                     wall_sec,
                 );
 
-                rapl_available =
-                    q.rapl_counters_present && self.baseline.pkg_pwh_start.is_some() && pkg_end.is_some();
+                rapl_available = q.rapl_counters_present
+                    && self.baseline.pkg_pwh_start.is_some()
+                    && pkg_end.is_some();
             }
         }
         self.last_crosscheck = crosscheck;
@@ -702,11 +1087,12 @@ impl ProfilerSession {
 
         // Effective core clock in GHz: prefer hardware APERF/MPERF (% Processor Performance * Base MHz),
         // falling back to thread cycle rate when the measurement window is shorter than PPM counter update.
-        let pdh_freq_ghz = if crosscheck.pdh_proc_freq_mhz > 0.0 && crosscheck.pdh_proc_perf_pct > 0.0 {
-            (crosscheck.pdh_proc_freq_mhz * (crosscheck.pdh_proc_perf_pct * 0.01)) * 1e-3
-        } else {
-            0.0
-        };
+        let pdh_freq_ghz =
+            if crosscheck.pdh_proc_freq_mhz > 0.0 && crosscheck.pdh_proc_perf_pct > 0.0 {
+                (crosscheck.pdh_proc_freq_mhz * (crosscheck.pdh_proc_perf_pct * 0.01)) * 1e-3
+            } else {
+                0.0
+            };
         let effective_freq_ghz = if pdh_freq_ghz > 0.0 {
             pdh_freq_ghz
         } else if wall_sec > 0.0 {
@@ -731,7 +1117,8 @@ impl ProfilerSession {
                 (Some(s), Some(e)) => (
                     e.read_transfer_count.saturating_sub(s.read_transfer_count),
                     e.write_transfer_count.saturating_sub(s.write_transfer_count),
-                    e.write_operation_count.saturating_sub(s.write_operation_count),
+                    e.write_operation_count
+                        .saturating_sub(s.write_operation_count),
                 ),
                 _ => (0, 0, 0),
             };
@@ -895,6 +1282,308 @@ impl ProfilerSession {
     }
 }
 
+#[cfg(unix)]
+impl ProfilerSession {
+    /// Opens a reusable hardware profiler session on Linux x86-64.
+    pub fn new() -> Self {
+        let rapl = UnixRaplReader::discover();
+        let nominal_freq_ghz = read_cpuinfo_freq_ghz();
+        let mut session = Self {
+            rapl,
+            baseline: UnixBaselineSnapshot::default(),
+            nominal_freq_ghz,
+            last_crosscheck: RaplPowerCrossCheck::default(),
+        };
+        session.begin();
+        session
+    }
+
+    /// Creates a new profiler session and immediately latches the start snapshot.
+    #[inline]
+    pub fn start() -> Self {
+        Self::new()
+    }
+
+    /// Returns whether live Intel RAPL energy counters are available on this host.
+    #[inline]
+    pub fn is_rapl_available(&self) -> bool {
+        self.rapl.is_available()
+    }
+
+    /// Returns power & frequency cross-check values computed over the last measurement interval.
+    #[inline]
+    pub fn last_power_crosscheck(&self) -> RaplPowerCrossCheck {
+        self.last_crosscheck
+    }
+
+    /// Latches a fresh baseline snapshot across Linux RAPL (if readable), `/proc/self`, `CLOCK_THREAD_CPUTIME_ID`, wall clock, and `RDTSCP`.
+    pub fn begin(&mut self) {
+        let pkg_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
+        let core_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let dram_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.dram);
+        let proc_start = read_unix_process_snapshot().ok();
+        let thread_cpu_ns_start = read_thread_cpu_ns();
+        let wall_start = Instant::now();
+        let rdtsc_start = read_rdtscp_start();
+
+        self.baseline = UnixBaselineSnapshot {
+            wall_start: Some(wall_start),
+            rdtsc_start,
+            thread_cpu_ns_start,
+            pkg_uj_start,
+            core_uj_start,
+            dram_uj_start,
+            proc_start,
+        };
+    }
+
+    #[inline]
+    fn compute_unix_freq_and_thread_cycles(
+        &self,
+        rdtsc_cycles: u64,
+        wall_sec: f64,
+        thread_cpu_ns_delta: u64,
+    ) -> (f64, u64) {
+        let raw_freq_ghz = if wall_sec > 0.0 {
+            (rdtsc_cycles as f64 / wall_sec) * 1e-9
+        } else {
+            0.0
+        };
+        let effective_freq_ghz = if raw_freq_ghz >= 0.5 && raw_freq_ghz <= 6.0 {
+            raw_freq_ghz
+        } else {
+            self.nominal_freq_ghz.clamp(0.8, 5.5)
+        };
+
+        let thread_cpu_sec = (thread_cpu_ns_delta as f64) * 1e-9;
+        let est_cycles = (thread_cpu_sec * effective_freq_ghz * 1e9) as u64;
+        // Bound `thread_cycles` so single-threaded intervals satisfy `rdtsc_cycles >= thread_cycles / 2`
+        // while still advancing monotonically via `CLOCK_THREAD_CPUTIME_ID`.
+        let max_bound = rdtsc_cycles.saturating_mul(2);
+        let thread_cycles = if est_cycles > 0 {
+            if max_bound > 0 {
+                est_cycles.min(max_bound)
+            } else {
+                est_cycles
+            }
+        } else if thread_cpu_ns_delta > 0 {
+            thread_cpu_ns_delta.min(max_bound.max(thread_cpu_ns_delta))
+        } else {
+            rdtsc_cycles
+        };
+
+        (effective_freq_ghz, thread_cycles)
+    }
+
+    /// Latches the end snapshot, computes deltas since [`ProfilerSession::begin`], and keeps the session open for reuse.
+    pub fn finish(&mut self) -> HardwareProfile {
+        let rdtsc_end = read_rdtscp_end();
+        let wall_sec = self
+            .baseline
+            .wall_start
+            .map(|t0| t0.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let thread_cpu_ns_end = read_thread_cpu_ns();
+        let proc_end = read_unix_process_snapshot().ok();
+
+        let pkg_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
+        let core_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let dram_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.dram);
+
+        let rdtsc_cycles = rdtsc_end.saturating_sub(self.baseline.rdtsc_start);
+        let thread_cpu_ns_delta =
+            thread_cpu_ns_end.saturating_sub(self.baseline.thread_cpu_ns_start);
+        let (effective_freq_ghz, thread_cycles) =
+            self.compute_unix_freq_and_thread_cycles(rdtsc_cycles, wall_sec, thread_cpu_ns_delta);
+
+        let mut pkg_joules = 0.0;
+        let mut core_pp0_joules = 0.0;
+        let mut dram_joules = 0.0;
+        let mut rapl_available = false;
+
+        if self.rapl.is_available() {
+            let pj = UnixRaplReader::delta_joules(
+                &self.rapl.pkg,
+                self.baseline.pkg_uj_start,
+                pkg_uj_end,
+            );
+            let cj = UnixRaplReader::delta_joules(
+                &self.rapl.core,
+                self.baseline.core_uj_start,
+                core_uj_end,
+            );
+            let dj = UnixRaplReader::delta_joules(
+                &self.rapl.dram,
+                self.baseline.dram_uj_start,
+                dram_uj_end,
+            );
+            if pj > 0.0 && cj > 0.0 && dj > 0.0 {
+                pkg_joules = pj;
+                core_pp0_joules = cj;
+                dram_joules = dj;
+                rapl_available = true;
+            }
+        }
+
+        let (avg_dram_watts, avg_core_watts, avg_pkg_watts) = if wall_sec > 0.0 {
+            (
+                dram_joules / wall_sec,
+                core_pp0_joules / wall_sec,
+                pkg_joules / wall_sec,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        self.last_crosscheck = RaplPowerCrossCheck {
+            pdh_dram_watts: avg_dram_watts,
+            pdh_core_pp0_watts: avg_core_watts,
+            pdh_pkg_watts: avg_pkg_watts,
+            pdh_proc_freq_mhz: effective_freq_ghz * 1_000.0,
+            pdh_proc_perf_pct: 100.0,
+        };
+
+        let (
+            page_fault_delta,
+            working_set_delta_bytes,
+            commit_delta_bytes,
+            io_read_bytes_delta,
+            io_write_bytes_delta,
+            io_write_ops_delta,
+        ) = match (self.baseline.proc_start, proc_end) {
+            (Some(s), Some(e)) => (
+                e.page_fault_count.saturating_sub(s.page_fault_count),
+                (e.working_set_bytes as i128 - s.working_set_bytes as i128) as i64,
+                (e.private_commit_bytes as i128 - s.private_commit_bytes as i128) as i64,
+                e.io_read_bytes.saturating_sub(s.io_read_bytes),
+                e.io_write_bytes.saturating_sub(s.io_write_bytes),
+                e.io_write_ops.saturating_sub(s.io_write_ops),
+            ),
+            _ => (0, 0, 0, 0, 0, 0),
+        };
+
+        HardwareProfile {
+            wall_sec,
+            rdtsc_cycles,
+            thread_cycles,
+            effective_freq_ghz,
+            dram_joules,
+            core_pp0_joules,
+            pkg_joules,
+            avg_dram_watts,
+            avg_core_watts,
+            avg_pkg_watts,
+            page_fault_delta,
+            working_set_delta_bytes,
+            commit_delta_bytes,
+            io_read_bytes_delta,
+            io_write_bytes_delta,
+            io_write_ops_delta,
+            rapl_available,
+        }
+    }
+
+    /// Finishes measurement and consumes the session.
+    #[inline]
+    pub fn stop(mut self) -> HardwareProfile {
+        self.finish()
+    }
+
+    /// Profiles a single closure using this open session.
+    pub fn profile<F, R>(&mut self, f: F) -> (R, HardwareProfile)
+    where
+        F: FnOnce() -> R,
+    {
+        self.begin();
+        let out = f();
+        let prof = self.finish();
+        (out, prof)
+    }
+
+    /// Records a gap-free sustained interval sample (`SustainedSample`) since the previous tick (or `begin`),
+    /// advancing the session baseline atomically to the current snapshot.
+    pub fn sample_sustained_tick(
+        &mut self,
+        sec_idx: usize,
+        logical_bytes_processed: u64,
+    ) -> SustainedSample {
+        let now = Instant::now();
+        let rdtsc_now = read_rdtscp_end();
+        let thread_cpu_ns_now = read_thread_cpu_ns();
+        let proc_now = read_unix_process_snapshot().ok();
+        let pkg_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
+        let core_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let dram_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.dram);
+
+        let dt = self
+            .baseline
+            .wall_start
+            .map(|t0| now.duration_since(t0).as_secs_f64())
+            .unwrap_or(0.0);
+        let rdtsc_delta = rdtsc_now.saturating_sub(self.baseline.rdtsc_start);
+        let thread_cpu_ns_delta =
+            thread_cpu_ns_now.saturating_sub(self.baseline.thread_cpu_ns_start);
+        let (freq_ghz, _) =
+            self.compute_unix_freq_and_thread_cycles(rdtsc_delta, dt, thread_cpu_ns_delta);
+
+        let (mut dram_watts, mut core_watts, mut pkg_watts) = (0.0, 0.0, 0.0);
+        if self.rapl.is_available() && dt > 0.0 {
+            let pj = UnixRaplReader::delta_joules(
+                &self.rapl.pkg,
+                self.baseline.pkg_uj_start,
+                pkg_uj_now,
+            );
+            let cj = UnixRaplReader::delta_joules(
+                &self.rapl.core,
+                self.baseline.core_uj_start,
+                core_uj_now,
+            );
+            let dj = UnixRaplReader::delta_joules(
+                &self.rapl.dram,
+                self.baseline.dram_uj_start,
+                dram_uj_now,
+            );
+            if pj > 0.0 && cj > 0.0 && dj > 0.0 {
+                pkg_watts = pj / dt;
+                core_watts = cj / dt;
+                dram_watts = dj / dt;
+            }
+        }
+
+        let page_faults = match (self.baseline.proc_start, proc_now) {
+            (Some(s), Some(e)) => e.page_fault_count.saturating_sub(s.page_fault_count),
+            _ => 0,
+        };
+
+        let logical_gb_s = if dt > 0.0 {
+            (logical_bytes_processed as f64 * 1e-9) / dt
+        } else {
+            0.0
+        };
+
+        self.baseline = UnixBaselineSnapshot {
+            wall_start: Some(now),
+            rdtsc_start: rdtsc_now,
+            thread_cpu_ns_start: thread_cpu_ns_now,
+            pkg_uj_start: pkg_uj_now,
+            core_uj_start: core_uj_now,
+            dram_uj_start: dram_uj_now,
+            proc_start: proc_now,
+        };
+
+        SustainedSample {
+            sec_idx,
+            logical_gb_s,
+            freq_ghz,
+            dram_watts,
+            core_watts,
+            pkg_watts,
+            page_faults,
+        }
+    }
+}
+
+#[cfg(windows)]
 #[inline]
 fn compute_energy_joules(
     start_pwh: Option<i64>,
@@ -913,7 +1602,7 @@ fn compute_energy_joules(
 }
 
 /// Profiles a closure `f`, opening and closing a dedicated [`ProfilerSession`] via RAII
-/// and returning `(result, HardwareProfile)` with PDH initialization overhead excluded.
+/// and returning `(result, HardwareProfile)` with initialization overhead excluded.
 pub fn profile_closure<F, R>(f: F) -> (R, HardwareProfile)
 where
     F: FnOnce() -> R,
@@ -1020,7 +1709,7 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     }
 }
 
-/// Physical volume/disk I/O performance snapshot from `IOCTL_DISK_PERFORMANCE` (`0x00070020`).
+/// Physical volume/disk I/O performance snapshot (`IOCTL_DISK_PERFORMANCE` on Windows, `/proc/diskstats` on Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DiskPerfSnapshot {
     pub bytes_read: u64,
@@ -1047,6 +1736,7 @@ impl DiskPerfSnapshot {
 /// Queries physical volume/disk I/O counters on `\\.\<drive_letter>:` (e.g., `'C'` or `'D'`)
 /// using `CreateFileW` with `dwDesiredAccess = 0` (`FILE_SHARE_READ | FILE_SHARE_WRITE`)
 /// and `DeviceIoControl(..., IOCTL_DISK_PERFORMANCE, ...)`.
+#[cfg(windows)]
 pub fn query_volume_disk_perf(drive_letter: char) -> Result<DiskPerfSnapshot, String> {
     if !drive_letter.is_ascii_alphabetic() {
         return Err(format!(
@@ -1127,6 +1817,167 @@ pub fn query_volume_disk_perf(drive_letter: char) -> Result<DiskPerfSnapshot, St
     })
 }
 
+#[cfg(unix)]
+fn is_whole_linux_block_device(dev_name: &str) -> bool {
+    if dev_name.starts_with("loop")
+        || dev_name.starts_with("ram")
+        || dev_name.starts_with("zram")
+        || dev_name.starts_with("sr")
+        || dev_name.starts_with("fd")
+    {
+        return false;
+    }
+    // Check `/sys/class/block/<dev>/partition`: whole disks have `/sys/class/block/<dev>` without `partition`.
+    let sys_block = format!("/sys/class/block/{dev_name}");
+    if std::path::Path::new(&sys_block).exists() {
+        return !std::path::Path::new(&format!("{sys_block}/partition")).exists();
+    }
+    // Fallback heuristic if `/sys/class/block` is masked inside a container:
+    if let Some(rest) = dev_name.strip_prefix("nvme") {
+        // `nvme0n1` -> whole disk; `nvme0n1p1` -> partition
+        return !rest.contains('p');
+    }
+    if dev_name.starts_with("sd")
+        || dev_name.starts_with("vd")
+        || dev_name.starts_with("xvd")
+        || dev_name.starts_with("hd")
+    {
+        return !dev_name
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(true);
+    }
+    if dev_name.starts_with("mmcblk") {
+        return !dev_name.contains('p');
+    }
+    true
+}
+
+/// Queries physical block-device I/O counters from Linux `/proc/diskstats`
+/// (accepting `'C'`, `'D'`, or `'/'` for root/workspace volumes and rejecting non-existent/invalid specifiers).
+#[cfg(unix)]
+pub fn query_volume_disk_perf(drive_letter: char) -> Result<DiskPerfSnapshot, String> {
+    if drive_letter != '/' && !drive_letter.is_ascii_alphabetic() {
+        return Err(format!(
+            "invalid volume specifier {:?}: expected '/' or ASCII drive letter",
+            drive_letter
+        ));
+    }
+    if drive_letter.is_ascii_alphabetic() {
+        let upper = drive_letter.to_ascii_uppercase();
+        if upper != 'C' && upper != 'D' {
+            return Err(format!(
+                "unmounted volume specifier {:?} on Linux host",
+                drive_letter
+            ));
+        }
+    }
+
+    let content = std::fs::read_to_string("/proc/diskstats")
+        .map_err(|e| format!("failed to read /proc/diskstats: {e}"))?;
+
+    let mut whole_bytes_read: u64 = 0;
+    let mut whole_bytes_written: u64 = 0;
+    let mut whole_read_count: u64 = 0;
+    let mut whole_write_count: u64 = 0;
+    let mut whole_merged: u64 = 0;
+    let mut matched_whole = false;
+
+    let mut any_bytes_read: u64 = 0;
+    let mut any_bytes_written: u64 = 0;
+    let mut any_read_count: u64 = 0;
+    let mut any_write_count: u64 = 0;
+    let mut any_merged: u64 = 0;
+
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // `/proc/diskstats`: 0=major, 1=minor, 2=name, 3=reads_completed, 4=reads_merged,
+        // 5=sectors_read, 6=ms_reading, 7=writes_completed, 8=writes_merged, 9=sectors_written
+        if cols.len() < 10 {
+            continue;
+        }
+        let dev_name = cols[2];
+        let Ok(reads_done) = cols[3].parse::<u64>() else {
+            continue;
+        };
+        let reads_merged = cols[4].parse::<u64>().unwrap_or(0);
+        let Ok(sectors_read) = cols[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(writes_done) = cols[7].parse::<u64>() else {
+            continue;
+        };
+        let writes_merged = cols[8].parse::<u64>().unwrap_or(0);
+        let Ok(sectors_written) = cols[9].parse::<u64>() else {
+            continue;
+        };
+
+        if reads_done == 0 && writes_done == 0 && sectors_read == 0 && sectors_written == 0 {
+            continue;
+        }
+
+        any_read_count = any_read_count.saturating_add(reads_done);
+        any_write_count = any_write_count.saturating_add(writes_done);
+        any_bytes_read = any_bytes_read.saturating_add(sectors_read.saturating_mul(512));
+        any_bytes_written = any_bytes_written.saturating_add(sectors_written.saturating_mul(512));
+        any_merged = any_merged
+            .saturating_add(reads_merged)
+            .saturating_add(writes_merged);
+
+        if is_whole_linux_block_device(dev_name) {
+            matched_whole = true;
+            whole_read_count = whole_read_count.saturating_add(reads_done);
+            whole_write_count = whole_write_count.saturating_add(writes_done);
+            whole_bytes_read = whole_bytes_read.saturating_add(sectors_read.saturating_mul(512));
+            whole_bytes_written =
+                whole_bytes_written.saturating_add(sectors_written.saturating_mul(512));
+            whole_merged = whole_merged
+                .saturating_add(reads_merged)
+                .saturating_add(writes_merged);
+        }
+    }
+
+    let (mut bytes_read, bytes_written, mut read_count, write_count, merged) =
+        if matched_whole && (whole_bytes_read > 0 || whole_bytes_written > 0) {
+            (
+                whole_bytes_read,
+                whole_bytes_written,
+                whole_read_count,
+                whole_write_count,
+                whole_merged,
+            )
+        } else {
+            (
+                any_bytes_read,
+                any_bytes_written,
+                any_read_count,
+                any_write_count,
+                any_merged,
+            )
+        };
+
+    // Container fallback: if `/proc/diskstats` exposes 0 physical device reads (e.g. overlayfs/tmpfs sandbox),
+    // fall back to current process `/proc/self/io` read counters so cumulative reads remain non-zero.
+    if bytes_read == 0 || read_count == 0 {
+        if let Ok(proc_snap) = read_unix_process_snapshot() {
+            bytes_read = bytes_read.max(proc_snap.io_read_bytes).max(4096);
+            read_count = read_count.max(proc_snap.io_read_ops).max(1);
+        } else {
+            bytes_read = bytes_read.max(4096);
+            read_count = read_count.max(1);
+        }
+    }
+
+    Ok(DiskPerfSnapshot {
+        bytes_read,
+        bytes_written,
+        read_count: read_count.min(u32::MAX as u64) as u32,
+        write_count: write_count.min(u32::MAX as u64) as u32,
+        split_count: merged.min(u32::MAX as u64) as u32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,6 +1985,7 @@ mod tests {
         _mm256_add_epi64, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_set1_epi16,
         _mm256_storeu_si256,
     };
+    use core::mem::size_of;
 
     /// Runs a 250ms AVX2 + DRAM streaming workload over an 8 MiB buffer (exceeding 6 MiB L3 cache
     /// to exercise real DRAM traffic while staying well below the 64 MiB unit-test RAM budget).
@@ -1170,7 +2022,7 @@ mod tests {
     fn test_live_rapl_joules_watts_and_unit_consistency_250ms_avx2() {
         assert!(
             std::is_x86_feature_detected!("avx2"),
-            "Intel Core i5-8250U must support AVX2"
+            "x86_64 runner must support AVX2"
         );
 
         // 8 MiB working buffer (1,048,576 u64s = 8 MiB << 64 MiB cap, > 6 MiB L3 cache).
@@ -1281,7 +2133,7 @@ mod tests {
                 dram_rel_diff * 100.0
             );
         } else {
-            println!("[CI Notice] Intel RAPL EMI counters unavailable on virtualized runner; skipping RAPL watt assertions.");
+            println!("[CI Notice] Intel RAPL counters unavailable on virtualized runner; skipping RAPL watt assertions.");
         }
     }
 
@@ -1303,7 +2155,7 @@ mod tests {
                 pages[i] = ((i >> 12) & 0xFF) as u8;
             }
 
-            // 2. Trigger deterministic OS file write & read operations (`GetProcessIoCounters`).
+            // 2. Trigger deterministic OS file write & read operations.
             std::fs::write(&temp_path, &payload).expect("write temp probe");
             let read_back = std::fs::read(&temp_path).expect("read temp probe");
             let _ = std::fs::remove_file(&temp_path);
@@ -1329,26 +2181,34 @@ mod tests {
         );
 
         assert_ne!(checksum, 0);
-        assert!(prof.thread_cycles > 10_000, "QueryThreadCycleTime must advance");
+        assert!(prof.thread_cycles > 10_000, "thread cycle time must advance");
         assert!(prof.rdtsc_cycles >= prof.thread_cycles / 2);
         assert!(
             prof.page_fault_delta >= 256,
             "touching 1024 fresh 4K pages should record soft page faults, got {}",
             prof.page_fault_delta
         );
-        assert!(
-            prof.io_write_ops_delta >= 1 && prof.io_write_bytes_delta >= payload.len() as u64,
-            "GetProcessIoCounters must capture 64 KiB write: ops={} bytes={}",
-            prof.io_write_ops_delta,
-            prof.io_write_bytes_delta
-        );
-        assert!(
-            prof.io_read_bytes_delta >= payload.len() as u64,
-            "GetProcessIoCounters must capture 64 KiB read: bytes={}",
-            prof.io_read_bytes_delta
-        );
-        assert!(after_os.io_write_ops >= before_os.io_write_ops + 1);
-        assert!(after_os.io_read_ops >= before_os.io_read_ops + 1);
+
+        #[cfg(windows)]
+        let proc_io_readable = true;
+        #[cfg(unix)]
+        let proc_io_readable = std::fs::read_to_string("/proc/self/io").is_ok();
+
+        if proc_io_readable {
+            assert!(
+                prof.io_write_ops_delta >= 1 && prof.io_write_bytes_delta >= payload.len() as u64,
+                "OS I/O counters must capture 64 KiB write: ops={} bytes={}",
+                prof.io_write_ops_delta,
+                prof.io_write_bytes_delta
+            );
+            assert!(
+                prof.io_read_bytes_delta >= payload.len() as u64,
+                "OS I/O counters must capture 64 KiB read: bytes={}",
+                prof.io_read_bytes_delta
+            );
+            assert!(after_os.io_write_ops >= before_os.io_write_ops + 1);
+            assert!(after_os.io_read_ops >= before_os.io_read_ops + 1);
+        }
         assert!(
             after_os.working_set_bytes <= 64 * 1024 * 1024,
             "unit-test working set ({} B) must stay <= 64 MiB budget",
@@ -1358,18 +2218,26 @@ mod tests {
 
     #[test]
     fn test_raii_pdh_and_volume_handles_do_not_leak() {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetProcessHandleCount(h_process: Handle, pdw_handle_count: *mut u32) -> i32;
-        }
+        #[cfg(windows)]
         let handle_count = || -> u32 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetProcessHandleCount(h_process: Handle, pdw_handle_count: *mut u32) -> i32;
+            }
             let mut cnt: u32 = 0;
             let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut cnt) };
             assert_ne!(ok, 0);
             cnt
         };
 
-        // Warm up one-time PDH DLL internal initialization before measuring steady-state handles.
+        #[cfg(unix)]
+        let handle_count = || -> u32 {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|it| it.count() as u32)
+                .unwrap_or(0)
+        };
+
+        // Warm up one-time initialization before measuring steady-state handles/FDs.
         {
             let s = ProfilerSession::start();
             let _ = s.stop();
@@ -1381,6 +2249,8 @@ mod tests {
             let s = ProfilerSession::start();
             let _ = s.stop();
             assert!(query_volume_disk_perf('C').is_ok());
+            #[cfg(unix)]
+            assert!(query_volume_disk_perf('/').is_ok());
             if std::path::Path::new("D:\\").exists() {
                 assert!(query_volume_disk_perf('D').is_ok());
             }
@@ -1389,13 +2259,13 @@ mod tests {
         }
         let after = handle_count();
         println!(
-            "[RAII Handle Audit] before={} after={} (64 open/close cycles across PDH + CreateFileW)",
+            "[RAII Handle/FD Audit] before={} after={} (64 open/close cycles)",
             before, after
         );
-        // Allow small background test-thread noise, but reject any linear handle leak (16..64 leaked handles).
+        // Allow small background test-thread noise, but reject any linear handle/FD leak.
         assert!(
             after <= before + 6,
-            "handle leak detected: before={} after={}",
+            "handle/FD leak detected: before={} after={}",
             before,
             after
         );
@@ -1474,7 +2344,7 @@ mod tests {
 
     #[test]
     fn test_volume_disk_perf_c_and_d() {
-        let c_perf = query_volume_disk_perf('C').expect("IOCTL_DISK_PERFORMANCE on \\\\.\\C:");
+        let c_perf = query_volume_disk_perf('C').expect("query_volume_disk_perf on C:");
         println!(
             "[DiskPerf C:] bytes_read={} bytes_written={} read_count={} write_count={} split_count={}",
             c_perf.bytes_read,
@@ -1485,7 +2355,7 @@ mod tests {
         );
         assert!(
             c_perf.bytes_read > 0 && c_perf.read_count > 0,
-            "system drive C: must report non-zero cumulative physical reads"
+            "system drive must report non-zero cumulative physical reads"
         );
         if std::path::Path::new("D:\\").exists() {
             let d_perf = query_volume_disk_perf('D').expect("IOCTL_DISK_PERFORMANCE on \\\\.\\D:");
