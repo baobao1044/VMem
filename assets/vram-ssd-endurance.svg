@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 265" width="1100" height="265" role="img" aria-label="HyperVRAM 7.11x Context Expansion and FlashStream Zero-Wear SSD Shield">
+  <defs>
+    <linearGradient id="bg4" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <style>
+      .h1 { font: 800 16.5px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
+      .mono { font: 700 11.5px 'JetBrains Mono', Consolas, monospace; }
+      .sub { font: 500 11px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
+      .fill-ctx { animation: ctxFill 3.6s ease-in-out infinite; }
+      .blink-red { animation: blinkR 1.2s ease-in-out infinite; }
+      .stream-sb { stroke-dasharray: 12 6; animation: flowG 1.0s linear infinite; }
+      @keyframes ctxFill { 0% { width: 20px; } 65%, 100% { width: 440px; } }
+      @keyframes blinkR { 0%, 100% { fill: #7f1d1d; } 50% { fill: #ef4444; } }
+      @keyframes flowG { to { stroke-dashoffset: -36; } }
+    </style>
+  </defs>
+
+  <rect width="1100" height="265" rx="14" fill="url(#bg4)" stroke="#1f2937" stroke-width="2"/>
+
+  <!-- LEFT: HyperVRAM 2 GiB GPU Context Expansion -->
+  <rect x="20" y="20" width="520" height="225" rx="12" fill="#19140d" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="38" y="48" class="h1">Dual-GPU <tspan fill="#fbbf24">HyperVRAM</tspan> (AMD Radeon 520 2 GiB + UHD 620)</text>
+  <text x="38" y="68" class="sub">32-Layer GQA LLM KV-Cache capacity fitting inside 2.00 GiB dedicated GDDR5 VRAM:</text>
+
+  <text x="38" y="100" class="mono" fill="#fca5a5">Standard FP32 KV-Cache  →  OOM at 16,384 tokens</text>
+  <rect x="38" y="108" width="440" height="22" rx="5" fill="#1f2937"/>
+  <rect x="38" y="108" width="62" height="22" rx="5" fill="#ef4444"/>
+  <text x="110" y="123" class="mono" fill="#fca5a5">16,384 tok (1.0×)</text>
+
+  <text x="38" y="156" class="mono" fill="#fde68a">HyperVRAM Fused INT4 KV  →  7.11× Context + 2.16× Faster!</text>
+  <rect x="38" y="164" width="440" height="24" rx="5" fill="#1f2937"/>
+  <rect x="38" y="164" height="24" rx="5" fill="#f59e0b" class="fill-ctx"/>
+  <text x="48" y="180" class="mono" fill="#1c1917">116,457 tokens in 2 GiB VRAM • Cosine = 0.999986</text>
+
+  <text x="38" y="216" class="mono" fill="#34d399">Fused INT4 GEMV: 3.06× vs FP32 | 5.28× vs Unfused Dequant</text>
+  <text x="38" y="233" class="sub">Real OpenCL C 1.2 hardware profiling (clGetEventProfilingInfo)</text>
+
+  <!-- RIGHT: FlashStream Zero-Wear SSD Shield -->
+  <rect x="560" y="20" width="520" height="225" rx="12" fill="#091c18" stroke="#10b981" stroke-width="1.3"/>
+  <text x="578" y="48" class="h1"><tspan fill="#34d399">FlashStream</tspan> Zero-Wear SSD &amp; USB Accelerator</text>
+  <text x="578" y="68" class="sub">Real Samsung 870 EVO SATA (C:) &amp; JMicron USB (D:) + QLC WOM-v Physics:</text>
+
+  <!-- OS 4KB Random Thrashing -->
+  <text x="578" y="100" class="mono" fill="#fca5a5">OS 4 KB Random Swap / Copy  (WAF 1.54–62.1 • 275–919 Erases)</text>
+  <g transform="translate(578, 108)">
+    <rect x="0" width="22" height="20" rx="3" class="blink-red"/>
+    <rect x="28" width="22" height="20" rx="3" fill="#450a0a"/>
+    <rect x="56" width="22" height="20" rx="3" class="blink-red"/>
+    <rect x="84" width="22" height="20" rx="3" fill="#450a0a"/>
+    <rect x="112" width="22" height="20" rx="3" class="blink-red"/>
+    <rect x="140" width="22" height="20" rx="3" fill="#450a0a"/>
+    <text x="176" y="14" class="mono" fill="#f87171">C: 7.26s  |  D: 7.56s (16 MiB sync_all)</text>
+  </g>
+
+  <!-- FlashStream 2 MiB Superblocks -->
+  <text x="578" y="156" class="mono" fill="#6ee7b7">FlashStream 2 MiB Aligned Superblocks + MiDAS FDP + WOM-v</text>
+  <g transform="translate(578, 166)">
+    <line x1="0" y1="12" x2="210" y2="12" stroke="#10b981" stroke-width="14" stroke-linecap="round" class="stream-sb"/>
+    <text x="224" y="16" class="mono" fill="#34d399">C: 0.12s (63×)  |  D: 0.37s (20.4×)</text>
+  </g>
+
+  <text x="578" y="216" class="mono" fill="#34d399">WAF = 1.000 • 0 QLC Block Erases • 5.38× Less NAND Writes</text>
+  <text x="578" y="233" class="sub">VectorCDC AVX2 (4.35 GB/s) + Odess Delta + LeaFTL Learned Index</text>
+</svg>

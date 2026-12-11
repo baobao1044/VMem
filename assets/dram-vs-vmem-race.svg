@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 330" width="1100" height="330" role="img" aria-label="Traditional Decompression vs VMem In-Register Bandwidth Race">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <style>
+      .h1 { font: 800 18px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
+      .h2 { font: 700 13.5px system-ui, -apple-system, 'Segoe UI', sans-serif; }
+      .mono { font: 700 12px 'JetBrains Mono', Consolas, monospace; }
+      .small { font: 500 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
+      .bar-raw { animation: barRaw 4s ease-in-out infinite; }
+      .bar-vmem8 { animation: barV8 4s ease-in-out infinite; }
+      .bar-vmem4 { animation: barV4 4s ease-in-out infinite; }
+      .bus-red { stroke-dasharray: 8 6; animation: moveSlow 2.2s linear infinite; }
+      .bus-cyan { stroke-dasharray: 10 6; animation: moveFast 0.7s linear infinite; }
+      @keyframes moveSlow { to { stroke-dashoffset: -28; } }
+      @keyframes moveFast { to { stroke-dashoffset: -32; } }
+      @keyframes barRaw { 0% { width: 10px; } 65%, 100% { width: 88px; } }
+      @keyframes barV8 { 0% { width: 10px; } 65%, 100% { width: 375px; } }
+      @keyframes barV4 { 0% { width: 10px; } 65%, 100% { width: 690px; } }
+    </style>
+  </defs>
+
+  <rect width="1100" height="330" rx="14" fill="url(#bg2)" stroke="#1f2937" stroke-width="2"/>
+  <text x="28" y="34" class="h1">Why Traditional Compression Slows RAM Down — And How <tspan fill="#38bdf8">VMem</tspan> Beats Physical DDR4</text>
+
+  <!-- LANE 1: Traditional OS Compression -->
+  <rect x="28" y="52" width="1044" height="72" rx="10" fill="#1f1215" stroke="#ef4444" stroke-width="1.2"/>
+  <text x="44" y="74" class="h2" fill="#fca5a5">❌ Traditional OS / Unfused Compression  (DRAM → Unpack back to DRAM → CPU)</text>
+  <rect x="44" y="84" width="150" height="28" rx="6" fill="#2d161b" stroke="#f87171"/>
+  <text x="119" y="102" text-anchor="middle" class="mono" fill="#fecaca">Compressed DRAM</text>
+
+  <path d="M 198 98 L 328 98" stroke="#ef4444" stroke-width="3" class="bus-red"/>
+  <rect x="332" y="84" width="188" height="28" rx="6" fill="#450a0a" stroke="#ef4444"/>
+  <text x="426" y="102" text-anchor="middle" class="mono" fill="#fca5a5">Write Unpacked → DRAM!</text>
+
+  <path d="M 524 98 L 654 98" stroke="#ef4444" stroke-width="3" class="bus-red"/>
+  <rect x="658" y="84" width="140" height="28" rx="6" fill="#2d161b" stroke="#f87171"/>
+  <text x="728" y="102" text-anchor="middle" class="mono" fill="#fecaca">CPU Reads Again</text>
+
+  <text x="818" y="95" class="mono" fill="#f87171">Traffic = (1 + 1/CR)·N + RFO</text>
+  <text x="818" y="112" class="small">Slower than Raw RAM! (GPU Unfused: 5.28x slower)</text>
+
+  <!-- LANE 2: VMem In-Register Streaming -->
+  <rect x="28" y="134" width="1044" height="72" rx="10" fill="#0b1d2a" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="44" y="156" class="h2" fill="#7dd3fc">⚡ VMem In-Register AVX2 &amp; In-VGPR Streaming  (Packed DRAM → Straight into CPU YMM / GPU VGPR)</text>
+  <rect x="44" y="166" width="165" height="28" rx="6" fill="#0c2d48" stroke="#38bdf8"/>
+  <text x="126" y="184" text-anchor="middle" class="mono" fill="#e0f2fe">Tiny Packed Stream</text>
+
+  <path d="M 214 180 L 420 180" stroke="#38bdf8" stroke-width="4" class="bus-cyan"/>
+  <circle r="5" fill="#38bdf8"><animateMotion dur="0.75s" repeatCount="indefinite" path="M 214 180 L 420 180"/></circle>
+  <circle r="5" fill="#34d399"><animateMotion dur="0.75s" begin="0.37s" repeatCount="indefinite" path="M 214 180 L 420 180"/></circle>
+
+  <rect x="424" y="166" width="320" height="28" rx="6" fill="#064e3b" stroke="#34d399"/>
+  <text x="584" y="184" text-anchor="middle" class="mono" fill="#a7f3d0">YMM Registers: vpsadbw / vpmaddubsw (0 DRAM write)</text>
+
+  <text x="764" y="177" class="mono" fill="#34d399">Traffic = (1/CR)·N  (ZERO writeback!)</text>
+  <text x="764" y="194" class="small">2.51x GB/Joule sustained 60s on Intel RAPL</text>
+
+  <!-- LIVE ANIMATED BANDWIDTH RACE BARS (Real i5-8250U 128 MiB Out-of-L3) -->
+  <text x="28" y="232" class="h2" fill="#e2e8f0">Measured 8-Thread Bandwidth on Intel i5-8250U (128 MiB = 21.3× L3 Cache, DDR4-2400):</text>
+
+  <!-- Raw AVX2 -->
+  <text x="28" y="258" class="mono" fill="#94a3b8">Raw Vec&lt;u32&gt; AVX2</text>
+  <rect x="210" y="244" width="690" height="18" rx="5" fill="#1e293b"/>
+  <rect x="210" y="244" height="18" rx="5" fill="#64748b" class="bar-raw"/>
+  <text x="914" y="258" class="mono" fill="#cbd5e1">14.5 GB/s (Physical Ceiling)</text>
+
+  <!-- VMem 8-bit -->
+  <text x="28" y="284" class="mono" fill="#7dd3fc">VMem 8-bit AVX2</text>
+  <rect x="210" y="270" width="690" height="18" rx="5" fill="#1e293b"/>
+  <rect x="210" y="270" height="18" rx="5" fill="#0ea5e9" class="bar-vmem8"/>
+  <text x="914" y="284" class="mono" fill="#38bdf8">61.8 GB/s  (4.25× DDR4!)</text>
+
+  <!-- VMem 4-bit -->
+  <text x="28" y="310" class="mono" fill="#6ee7b7">VMem 4-bit AVX2</text>
+  <rect x="210" y="296" width="690" height="18" rx="5" fill="#1e293b"/>
+  <rect x="210" y="296" height="18" rx="5" fill="#10b981" class="bar-vmem4"/>
+  <text x="914" y="310" class="mono" fill="#34d399">129.5 GB/s (8.91× DDR4!)</text>
+</svg>

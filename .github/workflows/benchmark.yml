@@ -1,0 +1,102 @@
+name: VMem Live Cloud Benchmarks
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-benchmarks:
+    name: Windows x86_64 Cloud Benchmarks (Azure Runner)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout VMem repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Print runner hardware specs
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os  = Get-CimInstance Win32_OperatingSystem
+          Write-Host "CPU: $($cpu.Name) ($($cpu.NumberOfCores)C/$($cpu.NumberOfLogicalProcessors)T, L3=$($cpu.L3CacheSize) KiB)"
+          Write-Host "RAM: $([math]::Round($os.TotalVisibleMemorySize/1MB,2)) GiB Total / $([math]::Round($os.FreePhysicalMemory/1MB,2)) GiB Free"
+          "## VMem — Live Cloud Benchmark Report (GitHub Actions ``windows-latest``)" >> $env:GITHUB_STEP_SUMMARY
+          "- **CPU:** ``$($cpu.Name)`` ($($cpu.NumberOfCores)C / $($cpu.NumberOfLogicalProcessors)T, L3 = ``$($cpu.L3CacheSize) KiB``)" >> $env:GITHUB_STEP_SUMMARY
+          "- **RAM:** $([math]::Round($os.TotalVisibleMemorySize/1MB,2)) GiB Total" >> $env:GITHUB_STEP_SUMMARY
+          "- **Commit:** ``$($env:GITHUB_SHA.Substring(0,7))``" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build release benchmark binaries
+        shell: pwsh
+        run: |
+          cargo build --release -p hyperram-v3 -p flashstream-engine
+
+      - name: Run Bench 1 — VarWidthPFOR vs FastLanes / Vortex (Dist C)
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p hyperram-v3 -- bench-dist-c 2>&1 | Out-String
+          Write-Host $out
+          $out | Out-File -FilePath bench_dist_c.txt -Encoding utf8
+          "### 1. Adaptive Variable-Width PFOR vs FastLanes / Vortex (Dist C)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 2 — W^X AVX2 JIT Operator Fusion (Filter + GroupBy + Dot)
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p hyperram-v3 -- bench-jit-fusion 2>&1 | Out-String
+          Write-Host $out
+          $out | Out-File -FilePath bench_jit_fusion.txt -Encoding utf8
+          "### 2. W^X AVX2 JIT Operator Fusion (Filter + GroupBy + Dot)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 3 — ClickBench (4M Rows) & Server Telemetry
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p hyperram-v3 -- bench-clickbench 2>&1 | Out-String
+          Write-Host $out
+          $out | Out-File -FilePath bench_clickbench.txt -Encoding utf8
+          "### 3. ClickBench (4,000,000 Rows) & Server Telemetry" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 4 — Quantized Vector Search vs FAISS (Iso-Recall)
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p hyperram-v3 -- bench-faiss-duel 2>&1 | Out-String
+          Write-Host $out
+          $out | Out-File -FilePath bench_faiss_duel.txt -Encoding utf8
+          "### 4. Quantized Vector Search vs FAISS (Iso-Recall)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 5 — FlashStream 5-Layer SSD & USB Engine
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p flashstream-engine -- benchmark-all 2>&1 | Out-String
+          Write-Host $out
+          $out | Out-File -FilePath bench_flashstream.txt -Encoding utf8
+          "### 5. FlashStream 5-Layer SSD & USB Engine" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Raw Cloud Benchmark Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmem-cloud-benchmark-logs
+          path: bench_*.txt
+          retention-days: 30

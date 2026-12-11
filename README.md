@@ -1,3 +1,24 @@
+<p align="center">
+  <img src="assets/vmem-hero.svg" alt="VMem — Virtual Memory Unified 5-Tier Architecture" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/baobao1044/VMem/actions/workflows/ci.yml">
+    <img src="https://github.com/baobao1044/VMem/actions/workflows/ci.yml/badge.svg" alt="VMem CI" />
+  </a>
+  <a href="https://github.com/baobao1044/VMem/actions/workflows/benchmark.yml">
+    <img src="https://github.com/baobao1044/VMem/actions/workflows/benchmark.yml/badge.svg" alt="Live Cloud Benchmarks" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%2B%20Commercial-ef4444?style=flat" alt="Dual License" />
+  </a>
+  <a href="PAPER.md">
+    <img src="https://img.shields.io/badge/Paper-EN%20%2B%20VI%20(7%20Theorems)-38bdf8?style=flat" alt="Research Paper" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-23%20Pure%20std%20Crates%20%7C%200%20Deps-f97316?style=flat" alt="Pure std Rust 0 Dependencies" />
+  <img src="https://img.shields.io/badge/Hardware-AVX2%20%2B%20W%5EX%20JIT%20%2B%20Dual--GPU%20OpenCL-10b981?style=flat" alt="AVX2 + Dual-GPU OpenCL" />
+</p>
+
 # VMem — Virtual Memory
 
 ### *Unified Decompression-Free SIMD RAM, Dual-GPU VRAM & Zero-Wear Flash Storage Hierarchy*  
@@ -5,7 +26,7 @@
 
 **Author & Copyright Holder / Tác giả & Chủ sở hữu Bản quyền:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
 **Implementation:** **23 Pure-`std` Rust Crates** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Win64 `W^X` AVX2 JIT, Dynamic Dual-Vendor OpenCL 1.2, Hardware Intel RAPL)  
-**Flagship Scientific Papers / Công trình Khoa học Chính:** [**`PAPER.md` (English Research Paper)**](PAPER.md) | [**`PAPER_VI.md` (Chuyên khảo Tiếng Việt Đầy đủ)**](PAPER_VI.md)
+**Flagship Scientific Papers / Công trình Khoa học Chính:** [**`PAPER.md` (English Research Paper)**](PAPER.md) | [**`PAPER_VI.md` (Chuyên khảo Tiếng Việt Đầy đủ)**](PAPER_VI.md) | [**Live GitHub Actions Benchmarks**](https://github.com/baobao1044/VMem/actions/workflows/benchmark.yml)
 
 ---
 
@@ -26,12 +47,39 @@
 
 ## Navigation / Điều Hướng Nhanh
 
+- [Visual Guide in 30 Seconds / Hiểu VMem Qua Hình Động (Cho cả Dev & Vibe Coder!)](#0-how-vmem-works-in-30-seconds--hiểu-vmem-qua-hình-động-trong-30-giây)
 - [Scientific Papers & Mathematical Proofs / Bài Báo Khoa Học & Chứng Minh Toán Học](#1-scientific-papers--mathematical-proofs--bài-báo-khoa-học--chứng-minh-toán-học)
 - [Unifying Overview (EN + VI) / Tổng Quan Kiến Trúc Hợp Nhất](#2-unifying-overview--tổng-quan-kiến-trúc-hợp-nhất)
 - [Verified Hardware Results / Kết Quả Thực Nghiệm Phần Cứng Đã Kiểm Chứng](#3-headline-verified-hardware-results--kết-quả-thực-nghiệm-phần-cứng-tiêu-biểu)
 - [23-Crate Zero-Dependency Workspace Map / Bản Đồ 23 Crate Thuần `std`](#4-full-23-crate-zero-dependency-workspace-map--bản-đồ-23-crate)
 - [Quick-Start Build, Test & Benchmarks / Hướng Dẫn Chạy Nhanh](#5-one-command-quick-start--hướng-dẫn-biên-dịch-kiểm-thử--benchmark)
 - [Academic Citation (BibTeX) / Trích Dẫn Học Thuật](#6-academic-citation-bibtex--trích-dẫn-học-thuật)
+
+---
+
+## 0. How VMem Works in 30 Seconds / Hiểu VMem Qua Hình Động Trong 30 Giây
+
+> **TL;DR (Even for Vibe Coders / Nói dễ hiểu nhất):**  
+> Your CPU and GPU are **supercars stuck in a 1-lane RAM/VRAM/SSD traffic jam**. Normal compression tries to unpack data *back onto the road* (making the jam **worse**). **VMem** keeps data tightly packed across the narrow road and unpacks or computes **ONLY inside the engine cylinders (CPU AVX2 YMM / GPU VGPR registers)** — then pours cold data onto SSD in smooth `2 MiB` superblocks instead of hammering random `4 KB` cells!  
+> *(CPU/GPU như siêu xe bị kẹt trên con đường hẹp tên là bus RAM/VRAM/SSD. Nén thông thường bung dữ liệu ngược ra đường nên càng kẹt nặng hơn; **VMem** cho gói nén siêu nhỏ chạy xuyên qua đường hẹp rồi **chỉ bung ra ngay bên trong thanh ghi CPU/GPU**, còn dữ liệu lạnh xả xuống SSD thành từng luồng `2 MiB` êm ru thay vì băm nát ổ bằng lệnh `4 KB`!)*
+
+### A. Breaking Physical DDR4 Bandwidth (Vượt trần băng thông RAM vật lý)
+<p align="center">
+  <img src="assets/dram-vs-vmem-race.svg" alt="Traditional Compression vs VMem In-Register Bandwidth Race" width="100%" />
+</p>
+
+### B. Computing Without Decompression & Hiding Random Latency (Tính không giải nén + Giấu độ trễ `AMAC`)
+<p align="center">
+  <img src="assets/splitplane-jit-flow.svg" alt="Split-Plane Zero-Decompression Algebra and AMAC Prefetch Ring" width="100%" />
+</p>
+
+### C. Dual-GPU `HyperVRAM` (`7.11x` LLM Context) & `FlashStream` (`0`-Erase SSD Shield)
+<p align="center">
+  <img src="assets/vram-ssd-endurance.svg" alt="HyperVRAM 7.11x LLM Context and FlashStream Zero-Wear SSD Shield" width="100%" />
+</p>
+
+> **Verify Live on GitHub Cloud Hardware (Chạy Benchmark Thật Ngay Trên Cloud):**  
+> Every push to `main` automatically runs [**`VMem Live Cloud Benchmarks`**](https://github.com/baobao1044/VMem/actions/workflows/benchmark.yml) on Microsoft Azure `windows-latest` runners (`VarWidthPFOR`, `W^X AVX2 JIT`, `ClickBench 4M`, `FAISS Duel`, `FlashStream`) and publishes live tables straight into the **Actions Step Summary** + downloadable logs!
 
 ---
 

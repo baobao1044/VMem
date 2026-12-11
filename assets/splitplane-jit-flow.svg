@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 290" width="1100" height="290" role="img" aria-label="Split-Plane Algebra Early Pruning and AMAC Prefetch Animation">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <style>
+      .h1 { font: 800 17px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
+      .h2 { font: 700 13px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #e2e8f0; }
+      .mono { font: 700 11.5px 'JetBrains Mono', Consolas, monospace; }
+      .sub { font: 500 11px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
+      .scan { animation: scanX 3s linear infinite; }
+      .ring { stroke-dasharray: 12 8; animation: spinDash 1.4s linear infinite; }
+      @keyframes scanX { 0% { transform: translateX(0px); } 100% { transform: translateX(350px); } }
+      @keyframes spinDash { to { stroke-dashoffset: -40; } }
+    </style>
+  </defs>
+
+  <rect width="1100" height="290" rx="14" fill="url(#bg3)" stroke="#1f2937" stroke-width="2"/>
+
+  <!-- LEFT PANEL: Split-Plane Algebra (No Decompression!) -->
+  <rect x="20" y="20" width="535" height="250" rx="12" fill="#0b1526" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="38" y="48" class="h1">1. Zero-Decompression Algebra  <tspan fill="#38bdf8">x = B + 256·H + L</tspan></text>
+  <text x="38" y="68" class="sub">Query: WHERE x &gt;= T  →  Check tiny High-4b Plane FIRST, skip 90%+ Low-8b DRAM!</text>
+
+  <!-- High Plane -->
+  <text x="38" y="102" class="mono" fill="#38bdf8">High-4b Plane (0.5 B/elem)</text>
+  <g transform="translate(38, 110)">
+    <rect width="490" height="32" rx="6" fill="#0c2d48" stroke="#38bdf8"/>
+    <rect x="6" y="5" width="72" height="22" rx="4" fill="#065f46"/><text x="42" y="20" text-anchor="middle" class="mono" fill="#a7f3d0">H &lt; T_H</text>
+    <rect x="86" y="5" width="72" height="22" rx="4" fill="#065f46"/><text x="122" y="20" text-anchor="middle" class="mono" fill="#a7f3d0">H &lt; T_H</text>
+    <rect x="166" y="5" width="72" height="22" rx="4" fill="#78350f" stroke="#fbbf24"/><text x="202" y="20" text-anchor="middle" class="mono" fill="#fde68a">H == T_H</text>
+    <rect x="246" y="5" width="72" height="22" rx="4" fill="#065f46"/><text x="282" y="20" text-anchor="middle" class="mono" fill="#a7f3d0">H &gt; T_H</text>
+    <rect x="326" y="5" width="72" height="22" rx="4" fill="#065f46"/><text x="362" y="20" text-anchor="middle" class="mono" fill="#a7f3d0">H &lt; T_H</text>
+    <rect x="406" y="5" width="78" height="22" rx="4" fill="#065f46"/><text x="445" y="20" text-anchor="middle" class="mono" fill="#a7f3d0">H &lt; T_H</text>
+    <!-- Scanning cursor -->
+    <rect x="4" y="-2" width="130" height="36" rx="6" fill="#38bdf8" opacity="0.2" class="scan"/>
+  </g>
+
+  <!-- Arrow ONLY from H == T_H down to Low Plane -->
+  <path d="M 240 144 L 240 176" stroke="#fbbf24" stroke-width="3" fill="none"/>
+  <polygon points="234,173 246,173 240,182" fill="#fbbf24"/>
+  <text x="255" y="166" class="mono" fill="#fbbf24">Fetch Low-8b ONLY on boundary (~6-10%)</text>
+
+  <!-- Low Plane (Mostly dimmed/skipped!) -->
+  <text x="38" y="196" class="mono" fill="#64748b">Low-8b Plane (1.0 B/elem — Separated in DRAM to block spatial prefetcher)</text>
+  <g transform="translate(38, 204)">
+    <rect width="490" height="32" rx="6" fill="#111827" stroke="#334155" stroke-dasharray="5 4"/>
+    <text x="80" y="20" text-anchor="middle" class="mono" fill="#475569">SKIPPED</text>
+    <rect x="166" y="5" width="72" height="22" rx="4" fill="#78350f" stroke="#fbbf24"/><text x="202" y="20" text-anchor="middle" class="mono" fill="#fde68a">CHECK L</text>
+    <text x="370" y="20" text-anchor="middle" class="mono" fill="#475569">SKIPPED (0 DRAM BYTES READ)</text>
+  </g>
+  <text x="38" y="256" class="mono" fill="#34d399">ClickBench CB-Q1: 20.92× faster  |  FAISS Duel: 96.1% Low-Plane Pruned</text>
+
+  <!-- RIGHT PANEL: AMAC Auto-Tuned Prefetch Ring -->
+  <rect x="575" y="20" width="505" height="250" rx="12" fill="#141026" stroke="#c084fc" stroke-width="1.3"/>
+  <text x="593" y="48" class="h1">2. Auto-Tuned <tspan fill="#c084fc">AMAC</tspan> Dependent Pointer-Chasing</text>
+  <text x="593" y="68" class="sub">Interleaves G*=8 chains in 1 thread → hides 80 ns DRAM miss behind L1d BDI decode</text>
+
+  <!-- Animated 3-stage ring -->
+  <g transform="translate(715, 166)">
+    <circle r="66" fill="none" stroke="#8b5cf6" stroke-width="3.5" class="ring"/>
+    <circle r="24" fill="#1e1b4b" stroke="#c084fc" stroke-width="1.5"/>
+    <text x="0" y="4" text-anchor="middle" class="mono" fill="#e9d5ff">G*=8</text>
+
+    <!-- Stage 0 -->
+    <rect x="-56" y="-82" width="112" height="24" rx="6" fill="#3b0764" stroke="#c084fc"/>
+    <text x="0" y="-66" text-anchor="middle" class="mono" fill="#f3e8ff">S0: _mm_prefetch</text>
+    <!-- Stage 1 -->
+    <rect x="44" y="18" width="112" height="24" rx="6" fill="#1e1b4b" stroke="#818cf8"/>
+    <text x="100" y="34" text-anchor="middle" class="mono" fill="#c7d2fe">S1: BDI Header</text>
+    <!-- Stage 2 -->
+    <rect x="-156" y="18" width="112" height="24" rx="6" fill="#064e3b" stroke="#34d399"/>
+    <text x="-100" y="34" text-anchor="middle" class="mono" fill="#a7f3d0">S2: Decode 64B</text>
+  </g>
+
+  <!-- Metrics box right -->
+  <rect x="888" y="96" width="174" height="148" rx="10" fill="#1e1b4b" stroke="#6366f1"/>
+  <text x="902" y="120" class="mono" fill="#94a3b8">Serial BDI (G=1):</text>
+  <text x="902" y="138" class="mono" fill="#f87171">P50 = 268.3 ns</text>
+  <text x="902" y="168" class="mono" fill="#94a3b8">Auto-AMAC (G*=8):</text>
+  <text x="902" y="188" font-family="'JetBrains Mono',monospace" font-weight="800" font-size="16" fill="#34d399">36.7 ns</text>
+  <text x="902" y="210" class="mono" fill="#c084fc">7.12× MLP Speedup</text>
+  <text x="902" y="229" class="sub">Auto-tuned in 3.97 ms</text>
+</svg>

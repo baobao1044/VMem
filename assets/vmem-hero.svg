@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 360" width="1100" height="360" role="img" aria-label="VMem Unified 5-Tier Animated Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .title { font: 800 28px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; letter-spacing: 0.5px; }
+      .sub { font: 500 13.5px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
+      .tier-title { font: 700 14px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
+      .tier-metric { font: 800 17px 'JetBrains Mono', Consolas, monospace; }
+      .tier-desc { font: 500 11px system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #cbd5e1; }
+      .badge { font: 700 10.5px 'JetBrains Mono', Consolas, monospace; fill: #e2e8f0; }
+      .flow-line { stroke-dasharray: 10 8; animation: dash 1.2s linear infinite; }
+      .flow-line-rev { stroke-dasharray: 8 8; animation: dashRev 1.6s linear infinite; }
+      .pulse { animation: pulseAnim 2.4s ease-in-out infinite; }
+      @keyframes dash { to { stroke-dashoffset: -36; } }
+      @keyframes dashRev { to { stroke-dashoffset: 32; } }
+      @keyframes pulseAnim { 0%, 100% { opacity: 0.85; } 50% { opacity: 1; } }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1100" height="360" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Subtle grid -->
+  <g stroke="#1e293b" stroke-width="0.6" opacity="0.45">
+    <line x1="0" y1="90" x2="1100" y2="90"/>
+    <line x1="0" y1="180" x2="1100" y2="180"/>
+    <line x1="0" y1="270" x2="1100" y2="270"/>
+    <line x1="275" y1="0" x2="275" y2="360"/>
+    <line x1="550" y1="0" x2="550" y2="360"/>
+    <line x1="825" y1="0" x2="825" y2="360"/>
+  </g>
+
+  <!-- Header -->
+  <text x="36" y="46" class="title">VMem <tspan fill="#38bdf8">— Virtual Memory</tspan></text>
+  <text x="36" y="68" class="sub">Zero-Decompression SIMD RAM • Dual-GPU HyperVRAM • Zero-Wear FlashStream  |  23 Pure std Rust Crates • 0 Dependencies</text>
+
+  <!-- Author pill -->
+  <rect x="858" y="24" width="206" height="30" rx="15" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
+  <text x="961" y="43" text-anchor="middle" class="badge">by Bui Gia Bao (@baobao1044)</text>
+
+  <!-- Animated connecting bus lines -->
+  <path d="M 244 185 L 296 185" stroke="#38bdf8" stroke-width="3.5" fill="none" class="flow-line"/>
+  <path d="M 504 185 L 556 185" stroke="#c084fc" stroke-width="3.5" fill="none" class="flow-line"/>
+  <path d="M 764 185 L 816 185" stroke="#34d399" stroke-width="3.5" fill="none" class="flow-line"/>
+
+  <!-- Moving glowing packets across tiers -->
+  <circle r="4.5" fill="#38bdf8" filter="url(#glowCyan)">
+    <animateMotion dur="1.4s" repeatCount="indefinite" path="M 244 185 L 296 185"/>
+  </circle>
+  <circle r="4.5" fill="#c084fc" filter="url(#glowCyan)">
+    <animateMotion dur="1.6s" repeatCount="indefinite" path="M 504 185 L 556 185"/>
+  </circle>
+  <circle r="4.5" fill="#34d399" filter="url(#glowCyan)">
+    <animateMotion dur="1.8s" repeatCount="indefinite" path="M 764 185 L 816 185"/>
+  </circle>
+
+  <!-- TIER 1: CPU L0/L1 AVX2 + W^X JIT -->
+  <g transform="translate(34, 102)">
+    <rect width="210" height="170" rx="12" fill="#0f1b33" stroke="#06b6d4" stroke-width="1.8" class="pulse"/>
+    <rect width="210" height="28" rx="12" fill="url(#cyanGrad)"/>
+    <rect y="14" width="210" height="14" fill="url(#cyanGrad)"/>
+    <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#082f49">L0 • IN-REGISTER AVX2 &amp; JIT</text>
+    <text x="16" y="54" class="tier-title">No DRAM Decompression</text>
+    <text x="16" y="84" class="tier-metric" fill="#38bdf8">129.5 GB/s</text>
+    <text x="16" y="104" class="tier-desc">• 8.9x over raw DDR4-2400</text>
+    <text x="16" y="121" class="tier-desc">• VarWidthPFOR 6.22x (Dist C)</text>
+    <text x="16" y="138" class="tier-desc">• W^X x64 JIT Filter+Group+Dot</text>
+    <text x="16" y="155" class="tier-desc">• 2.51x GB/Joule (60s RAPL)</text>
+  </g>
+
+  <!-- TIER 2: Virtual RAM Pool + AMAC -->
+  <g transform="translate(294, 102)">
+    <rect width="210" height="170" rx="12" fill="#171330" stroke="#8b5cf6" stroke-width="1.8" class="pulse"/>
+    <rect width="210" height="28" rx="12" fill="url(#violetGrad)"/>
+    <rect y="14" width="210" height="14" fill="url(#violetGrad)"/>
+    <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#2e1065">L1 • BDI/CoW POOL + AMAC</text>
+    <text x="16" y="54" class="tier-title">4KB Virtual RAM Expander</text>
+    <text x="16" y="84" class="tier-metric" fill="#c084fc">4.25x RAM</text>
+    <text x="16" y="104" class="tier-desc">• O(1) 64B cache-line decode</text>
+    <text x="16" y="121" class="tier-desc">• Auto-AMAC: 36.7 ns (7.12x)</text>
+    <text x="16" y="138" class="tier-desc">• Ski-Rental EDP Scheduler</text>
+    <text x="16" y="155" class="tier-desc">• Beats FAISS 18.6x @ R@10≥0.99</text>
+  </g>
+
+  <!-- TIER 3: Dual-GPU HyperVRAM -->
+  <g transform="translate(554, 102)">
+    <rect width="210" height="170" rx="12" fill="#1c1917" stroke="#f59e0b" stroke-width="1.8" class="pulse"/>
+    <rect width="210" height="28" rx="12" fill="url(#amberGrad)"/>
+    <rect y="14" width="210" height="14" fill="url(#amberGrad)"/>
+    <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#451a03">L2 • DUAL-GPU HYPERVRAM</text>
+    <text x="16" y="54" class="tier-title">Fused INT4 GEMV &amp; KV-Cache</text>
+    <text x="16" y="84" class="tier-metric" fill="#fbbf24">7.11x Context</text>
+    <text x="16" y="104" class="tier-desc">• Radeon 520 + Intel UHD 620</text>
+    <text x="16" y="121" class="tier-desc">• 3.06x GEMV / 2.16x KV speed</text>
+    <text x="16" y="138" class="tier-desc">• 116,457 tokens in 2 GiB VRAM</text>
+    <text x="16" y="155" class="tier-desc">• Cosine ≥ 0.99978 vs FP32</text>
+  </g>
+
+  <!-- TIER 4: FlashStream Zero-Wear SSD -->
+  <g transform="translate(814, 102)">
+    <rect width="252" height="170" rx="12" fill="#0a201b" stroke="#10b981" stroke-width="1.8" class="pulse"/>
+    <rect width="252" height="28" rx="12" fill="url(#emeraldGrad)"/>
+    <rect y="14" width="252" height="14" fill="url(#emeraldGrad)"/>
+    <text x="126" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#022c22">L3 • FLASHSTREAM ZERO-WEAR SSD</text>
+    <text x="16" y="54" class="tier-title">2 MiB Superblocks + QLC WOM-v</text>
+    <text x="16" y="84" class="tier-metric" fill="#34d399">WAF 1.000 • 0 Erases</text>
+    <text x="16" y="104" class="tier-desc">• VectorCDC AVX2 (4.35 GB/s) + Odess</text>
+    <text x="16" y="121" class="tier-desc">• MiDAS 4-Stream FDP + LeaFTL Index</text>
+    <text x="16" y="138" class="tier-desc">• 63.0x faster SATA / 20.4x USB sync</text>
+    <text x="16" y="155" class="tier-desc">• Replaces 4 KB random pagefile.sys</text>
+  </g>
+
+  <!-- Bottom unified bar -->
+  <rect x="34" y="294" width="1032" height="44" rx="10" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="550" y="314" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="700" font-size="12.5" fill="#e2e8f0">
+    UNIFIED PRINCIPLE: Never materialize decompressed buffers in DRAM, VRAM, or unaligned 4 KB Flash blocks.
+  </text>
+  <text x="550" y="331" text-anchor="middle" font-family="'JetBrains Mono',Consolas,monospace" font-size="11" fill="#38bdf8">
+    Free for Personal / Students / Non-Profit Research (Credit Required)  •  Commercial / Enterprise Use Requires Paid License
+  </text>
+</svg>
