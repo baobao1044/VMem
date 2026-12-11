@@ -15,7 +15,7 @@
   <a href="PAPER.md">
     <img src="https://img.shields.io/badge/Paper-EN%20%2B%20VI%20(7%20Theorems)-38bdf8?style=flat" alt="Research Paper" />
   </a>
-  <img src="https://img.shields.io/badge/Rust-23%20Pure%20std%20Crates%20%7C%200%20Deps-f97316?style=flat" alt="Pure std Rust 0 Dependencies" />
+  <img src="https://img.shields.io/badge/Rust-24%20Pure%20std%20Crates%20%7C%200%20Deps-f97316?style=flat" alt="Pure std Rust 0 Dependencies" />
   <img src="https://img.shields.io/badge/OS-Windows%20%2B%20Ubuntu%20Linux%20x86__64-0ea5e9?style=flat" alt="Windows + Ubuntu Linux x86_64" />
   <img src="https://img.shields.io/badge/GPUs-NVIDIA%20Tesla%20T4%20%2B%20AMD%20%2B%20Intel%20OpenCL-10b981?style=flat" alt="NVIDIA Tesla T4 + AMD + Intel OpenCL" />
 </p>
@@ -26,7 +26,7 @@
 ### *Hệ Phân Cấp Bộ Nhớ SIMD Không Giải Nén, VRAM Song GPU & Lưu Trữ Flash Không Hao Mòn*
 
 **Author & Copyright Holder / Tác giả & Chủ sở hữu Bản quyền:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
-**Implementation:** **23 Pure-`std` Rust Crates** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Win64 `W^X` AVX2 JIT, Dynamic Dual-Vendor OpenCL 1.2, Hardware Intel RAPL)  
+**Implementation:** **24 Pure-`std` Rust Crates** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Win64 & Linux `W^X` AVX2 JIT, Zero-CUDA Multi-Vendor OpenCL 1.2 + Native `.gguf` & `EngramAccelerator`, Hardware Intel RAPL)  
 **Flagship Scientific Papers / Công trình Khoa học Chính:** [**`PAPER.md` (English Research Paper)**](PAPER.md) | [**`PAPER_VI.md` (Chuyên khảo Tiếng Việt Đầy đủ)**](PAPER_VI.md) | [**Live GitHub Actions Benchmarks**](https://github.com/baobao1044/VMem/actions/workflows/benchmark.yml)
 
 ---
@@ -168,9 +168,13 @@ flowchart TD
 | **Config 1: `UD-IQ2_S`** (`2.5 bpw`, Max Speed) | **`23.78 GiB`** (`13.06` + `10.73 GiB`) | `41/41` MoE+Attn + `q4_0` KV in T4 VRAM (`ncmoe=0`) + `10.73 GiB` Engram lazy-mmap SSD | **`108.25 ± 0.29 tok/s`** | **`34.01 ± 0.84 tok/s`** (`35.0` live) | **`13,179 / 15,360 MiB`** (`85.8%`) | **`2,296 MiB`** (`11.6 GiB` cache) | **`0%` OOM (`0B` Swap)** |
 | **Config 2: `UD-IQ4_XS`** (`4.25 bpw`, **Exceeds `26 GiB` VRAM+RAM!**) | **`29.83 GiB`** (`19.11` + `10.73 GiB`) | `26/41` MoE+Attn + `q4_0` KV in T4 VRAM + `15/41` MoE (`6.13 GiB`) `CPU_Mapped` RAM (`-ncmoe 15`) + `10.73 GiB` Engram lazy SSD | **`25.08 ± 18.95 tok/s`** | **`11.09 ± 2.83 tok/s`** | **`12,945 / 15,360 MiB`** (`84.3%`) | **`2,060 MiB`** (`11.6 GiB` cache) | **`0%` OOM (`0B` Swap)** |
 
+3. **`crates/vmem-gguf` — Native Zero-CUDA `.gguf` Engine & `EngramAccelerator` on Real `29.83 GiB` `Qwen4-35B-A3B` (`Tesla T4` + `Radeon 520` + `UHD 620`)**:
+   - **Breaking the `10.73 GiB` Cold-SSD Engram Wall (`per_layer_token_embd.weight` `IQ4_NL` `[128 x 160,003,584]`, `512` tokens = `8,192` head lookups, fair `posix_fadvise(POSIX_FADV_DONTNEED)` flush)**: Naive serial `QD=1` `pread` takes `1,256.90 ms` (`407.4 tok/s`, `8,192` syscalls) $\to$ **`VMem EngramAccelerator` (N-Gram Dedup + LBA-Coalesced `QD=8` + AVX2 `vpshufb` `IQ4_NL`) finishes in `46.82 ms` (`10,936.2 tok/s` = `26.85x` Cold-SSD speedup, `0.000000` error)**, and **`1.161 ms` (`440,891.3 tok/s` = `1,082.34x` Warm `AMAC` + `VirtualRamPool` speedup, `0` disk I/O!)**.
+   - **Zero-CUDA Real `Qwen4` Weight Matrix & 4-Vendor Token-Identical OpenCL Generation**: Streaming `Qwen4-35B-A3B`'s `96.00 MiB` (`12,288 x 2,048` `Q5_K` $\to$ `13.59 MiB` `INT4`) `blk.0.attn_qkv_gate.weight` directly into **Tesla T4 OpenCL** hits **`192.62 GB/s` logical (`0.5229 ms`, `12.41x` vs. CPU AVX2, `Cosine = 0.995953`)**, while `vmem-gguf demo-opencl` produces **100% identical 12-token autoregressive sequences (`[41, 5, 44, 9, 28, 27, 5, 5, 5, 23, 5, 54]`)** across **`NVIDIA Tesla T4` + `AMD Radeon 520` + `Intel UHD 620` + `CPU AVX2`** with zero CUDA SDK!
+
 ---
 
-## 4. Full 23-Crate Zero-Dependency Workspace Map / Bản Đồ 23 Crate
+## 4. Full 24-Crate Zero-Dependency Workspace Map / Bản Đồ 24 Crate
 
 Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`) with **zero external dependencies**:
 
@@ -199,6 +203,7 @@ Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`)
 | | [`crates/hyperram-faiss-duel`](crates/hyperram-faiss-duel) | AVX2 `FaissFlatFp32`, `Sq8`, `Sq4`, `PqAdc` (`16x256` ADC), `IvfSq8` vs. unbiased `HyperVectorV3` |
 | | [`crates/hyperram-vram`](crates/hyperram-vram) | Dynamic zero-link `OpenCL.dll` Dual-GPU Fused `INT4` GEMV & Compressed `INT4` `KV-Cache` Flash-Decoding |
 | | [`crates/hyperram-v3`](crates/hyperram-v3) | Unified 7-suite low-commit (`<= 140 MiB` `SuiteMemGuard`) CPU + RAPL + Dual-GPU verification CLI |
+| **Zero-CUDA GGUF & Engram LLM (1)** | [`crates/vmem-gguf`](crates/vmem-gguf) | Zero-RAM GGUF v2/v3 multi-shard parser, 10 bit-exact `ggml` codecs (`IQ4_NL`/`IQ4_XS`/`Q4_K`..`Q6_K`), `26.85x` Cold-SSD / `1,082x` Warm-`AMAC` `EngramAccelerator`, and Zero-CUDA Multi-Vendor OpenCL Sparse-MoE + PLE LLM engine |
 
 ---
 
@@ -268,6 +273,20 @@ cargo run --release -j 2 -p flashstream-engine -- sync "D:\my_project_v2" "E:\ba
 ```powershell
 # Run full v2 verification (includes real 60-second continuous 8T RAPL thermal test + C:/D: SSD sync_all duel):
 cargo run --release -j 2 -p hyperram-v2 -- run-all
+```
+
+### F. Zero-CUDA GGUF v3 Sparse-MoE + `AMAC` Engram Accelerator (`vmem-gguf`)
+
+```powershell
+# Self-contained Zero-CUDA OpenCL (NVIDIA / AMD / Intel + CPU AVX2) GGUF v3 Sparse-MoE + PLE Engram demo:
+cargo run --release -j 2 -p vmem-gguf -- demo-opencl
+
+# Inspect any real single/multi-shard .gguf (e.g. Qwen4-35B-A3B) & solve exact 3-tier -ncmoe placement:
+cargo run --release -j 2 -p vmem-gguf -- inspect path/to/model-00001-of-00002.gguf 14912 11000
+
+# Benchmark VMem EngramAccelerator vs serial lazy pread & run real GGUF tensors on OpenCL VRAM:
+cargo run --release -j 2 -p vmem-gguf -- bench-engram path/to/model-00001-of-00002.gguf 512 8
+cargo run --release -j 2 -p vmem-gguf -- bench-tensor path/to/model-00001-of-00002.gguf attn_qkv_gate 20
 ```
 
 ---
