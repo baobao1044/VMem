@@ -9,6 +9,7 @@ pub mod dequant;
 pub mod engram;
 pub mod gguf;
 pub mod opencl_llm;
+pub mod qwen4_driver;
 
 pub use dequant::{
     bf16_to_f32, decode_iq4_nl_slice, decode_iq4_nl_slice_scalar, dequantize_gguf_bytes,
@@ -24,6 +25,11 @@ pub use opencl_llm::{
     bench_real_gguf_tensor_opencl, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
     GenerationReport, MoELlmConfig, OpenClLlmRuntime, OpenClMoELlm, RealGgufTensorBenchReport,
     TieredLinearInt4,
+};
+pub use qwen4_driver::{
+    classify_shard1_tier_ranges, fadvise_dontneed_range, parse_llama_cli_tps,
+    prewarm_cpu_resident_spans, reclaim_gpu_only_pagecache, run_qwen4_with_vmem,
+    Qwen4VmemRunReport, TierByteRanges,
 };
 
 #[cfg(test)]
@@ -187,5 +193,44 @@ mod tests {
             assert!(cos_gpu > 0.990, "GPU `{}` logit cosine {cos_gpu} <= 0.990", gpu.device_name);
             assert!(parity_gpu_vs_avx2 > 0.9999, "GPU vs CPU AVX2 parity {parity_gpu_vs_avx2}");
         }
+    }
+
+    #[test]
+    fn test_04_exact_qwen4_ple_hash_and_tier_range_classifier() {
+        let ple = PleConfig {
+            embd_dim: 128,
+            total_rows: 160_003_584,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            eos_token_id: 248_044,
+            multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            head_offsets: vec![0, 10_000_019, 20_000_098, 30_000_201],
+            head_vocab_sizes: vec![10_000_019, 10_000_079, 10_000_103, 10_000_121],
+            exact_qwen4_hash: true,
+        };
+        let toks = [100u32, 248_044, 500];
+        let mut rows = [0u64; 4];
+        // At pos=2 (tok=500), prev is EOS (248044) -> window cuts so ctx = [500, 248044, 248044]!
+        ple.hash_token_heads(&toks, 2, &mut rows);
+        let m2 = 500u64.wrapping_mul(ple.multipliers[0]) ^ 248_044u64.wrapping_mul(ple.multipliers[1]);
+        let m3 = m2 ^ 248_044u64.wrapping_mul(ple.multipliers[2]);
+        assert_eq!(rows[0], (m2 % 10_000_019) + 0);
+        assert_eq!(rows[1], (m2 % 10_000_079) + 10_000_019);
+        assert_eq!(rows[2], (m3 % 10_000_103) + 20_000_098);
+        assert_eq!(rows[3], (m3 % 10_000_121) + 30_000_201);
+
+        // Verify TierByteRanges page-boundary safety & tps parser
+        let guard = temp_gguf_path("tier_cls");
+        synthesize_demo_moe_engram_gguf(&guard.0, 256, 2, 4, 4096).unwrap();
+        let gguf = GgufFile::open(&guard.0).unwrap();
+        let tr = classify_shard1_tier_ranges(&gguf, 1);
+        assert!(tr.cpu_resident_total_bytes > 0);
+        for &(gs, glen) in &tr.gpu_only_spans {
+            assert_eq!(gs % 4096, 0);
+            assert_eq!(glen % 4096, 0);
+        }
+        let (pt, gt) = parse_llama_cli_tps("[ Prompt: 34.7 t/s | Generation: 35.0 t/s ]");
+        assert_eq!(pt, Some(34.7));
+        assert_eq!(gt, Some(35.0));
     }
 }

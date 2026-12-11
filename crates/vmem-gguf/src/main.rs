@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
 use vmem_gguf::{
-    bench_real_gguf_tensor_opencl, open_gguf_shards, solve_three_tier_split,
+    bench_real_gguf_tensor_opencl, open_gguf_shards, run_qwen4_with_vmem, solve_three_tier_split,
     synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm, EngramAccelerator, GgufFile,
     OpenClMoELlm,
 };
@@ -21,6 +21,7 @@ fn print_usage() {
     println!("  vmem-gguf bench-tensor <model.gguf> [tensor_name_substr] [iters=16]");
     println!("  vmem-gguf demo-opencl");
     println!("  vmem-gguf run-opencl <model.gguf> [gen_tokens=16] [ncmoe=0]");
+    println!("  vmem-gguf run-qwen4 <model_00001.gguf> <llama_bin_dir> <prompt> [n_predict=220] [vram_mib=14912] [ram_mib=11000]");
 }
 
 fn cmd_inspect(path: &str, vram_mib: f64, ram_mib: f64) {
@@ -401,6 +402,41 @@ fn main() {
             let gen = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
             let ncmoe = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
             cmd_run_opencl(&PathBuf::from(&args[2]), gen, ncmoe);
+        }
+        "run-qwen4" => {
+            if args.len() < 5 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let model_p = PathBuf::from(&args[2]);
+            let bin_p = PathBuf::from(&args[3]);
+            let prompt = &args[4];
+            let n_pred = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(220);
+            let vram = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(14_912.0);
+            let ram = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(11_000.0);
+
+            let rep = run_qwen4_with_vmem(&model_p, &bin_p, prompt, n_pred, vram, ram)
+                .expect("VMem 3-Tier Qwen4 execution failed");
+            println!("================================================================================");
+            println!("  VMem 3-Tier Surgical PageCache + EngramAccelerator `Qwen4-35B-A3B` Report");
+            println!("================================================================================");
+            println!(
+                "  * Auto-Solved `-ncmoe` Split      : -ncmoe {} (CPU-Pinned = {:.2} GiB | GPU-Reclaimed = {:.2} GiB)",
+                rep.recommended_ncmoe, rep.cpu_pinned_gib, rep.gpu_reclaimed_gib
+            );
+            println!(
+                "  * Multi-Queue Pre-Warm Latency    : CPU-MoE (QD=8) = {:.1} ms | PLE Engram (QD=16, {} rows) = {:.1} ms",
+                rep.cpu_moe_prewarm_ms, rep.engram_prefetched_rows, rep.engram_prewarm_ms
+            );
+            println!(
+                "  * Live Tesla T4 Peak VRAM         : {} MiB | Total E2E Wall Time: {:.2} s",
+                rep.peak_vram_mib, rep.total_wall_sec
+            );
+            println!(
+                "  * Throughput (`llama-cli`)        : Prompt = {:?} tok/s | Generation = {:?} tok/s",
+                rep.llama_cli_prompt_tps, rep.llama_cli_gen_tps
+            );
+            println!("\n--- Generated Output ---\n{}", rep.generated_text);
         }
         _ => {
             print_usage();

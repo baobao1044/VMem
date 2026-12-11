@@ -142,3 +142,11 @@ version = "0.1.0"
 [[package]]
 name = "vector_cdc"
 version = "0.1.0"
+
+[[package]]
+name = "vmem-gguf"
+version = "0.1.0"
+dependencies = [
+ "hyperram_pool",
+ "hyperram_vram",
+]

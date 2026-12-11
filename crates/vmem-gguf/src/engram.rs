@@ -33,9 +33,12 @@ pub struct PleConfig {
     pub total_rows: u64,
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
+    pub eos_token_id: u32,
     pub multipliers: Vec<u64>,
     pub head_offsets: Vec<u64>,
     pub head_vocab_sizes: Vec<u64>,
+    /// True when exact `qwen4exp.ple.head_offsets` metadata was loaded from `.gguf`.
+    pub exact_qwen4_hash: bool,
 }
 
 impl PleConfig {
@@ -74,6 +77,7 @@ impl PleConfig {
 
         let ngram_size = find_u64(".ple.ngram_size").unwrap_or(3).max(2) as usize;
         let heads_per_ngram = find_u64(".ple.heads_per_ngram").unwrap_or(8).max(1) as usize;
+        let eos_token_id = find_u64(".ple.eos_token_id").unwrap_or(248_044) as u32;
         let total_heads = (ngram_size - 1) * heads_per_ngram;
 
         let mut multipliers = find_arr(".ple.layer_multipliers")
@@ -85,7 +89,7 @@ impl PleConfig {
             );
         }
 
-        let (head_offsets, head_vocab_sizes) = match (
+        let (head_offsets, head_vocab_sizes, exact_qwen4_hash) = match (
             find_arr(".ple.head_offsets"),
             find_arr(".ple.head_vocab_sizes"),
         ) {
@@ -94,7 +98,7 @@ impl PleConfig {
                     && !offs.is_empty()
                     && offs.last().unwrap() + vocs.last().unwrap() <= total_rows =>
             {
-                (offs, vocs)
+                (offs, vocs, true)
             }
             _ => {
                 // Partition `total_rows` evenly into `total_heads` disjoint coprime-odd slices
@@ -108,7 +112,6 @@ impl PleConfig {
                     } else {
                         base_slice
                     };
-                    // Pick an odd modulus `<= max_len` (varying slightly per head so heads are independent!)
                     let sub = ((h as u64) * 2).min(max_len.saturating_sub(1));
                     let mut v = max_len - sub;
                     if v > 2 && v % 2 == 0 {
@@ -117,7 +120,7 @@ impl PleConfig {
                     offs.push(start);
                     vocs.push(v.max(1));
                 }
-                (offs, vocs)
+                (offs, vocs, false)
             }
         };
 
@@ -126,9 +129,11 @@ impl PleConfig {
             total_rows,
             ngram_size,
             heads_per_ngram,
+            eos_token_id,
             multipliers,
             head_offsets,
             head_vocab_sizes,
+            exact_qwen4_hash,
         }
     }
 
@@ -138,46 +143,56 @@ impl PleConfig {
     }
 
     /// Computes all `num_heads()` target row indices inside `per_layer_token_embd.weight`
-    /// for token position `pos` of `tokens` (`2-gram`..`ngram_size-gram` prime-modulo hashing).
+    /// matching `llm_graph_input_qwen4exp_ple::set_input` (`src/models/qwen4exp.cpp` `L1465-L1486`)
+    /// bit-for-bit (`eos_token_id` window boundary + `XOR-MUL` prime-modulo head lookup).
     #[inline]
     pub fn hash_token_heads(&self, tokens: &[u32], pos: usize, out_rows: &mut [u64]) {
         let nh = self.num_heads();
         debug_assert_eq!(out_rows.len(), nh);
 
-        let t0 = tokens[pos] as u64;
-        let t1 = if pos >= 1 { tokens[pos - 1] as u64 } else { 0 };
-        let base_2gram = t0
-            .wrapping_mul(self.multipliers[0])
-            ^ t1.wrapping_mul(self.multipliers[1]);
+        let eos = self.eos_token_id;
+        let ng = self.ngram_size.clamp(2, 8);
+        let mut ctx = [eos as u64; 8];
+        ctx[0] = tokens[pos] as u64;
+        let mut cut = false;
+        for s in 1..ng {
+            if cut || pos < s {
+                cut = true;
+                ctx[s] = eos as u64;
+            } else {
+                let prev_tok = tokens[pos - s];
+                if prev_tok == eos {
+                    cut = true;
+                    ctx[s] = eos as u64;
+                } else {
+                    ctx[s] = prev_tok as u64;
+                }
+            }
+        }
 
         let mut h_idx = 0usize;
-        let mut rolling_hash = base_2gram;
-        let orders = self.ngram_size.saturating_sub(1).max(1);
-
-        for order_idx in 0..orders {
-            if order_idx >= 1 {
-                let prev_k = order_idx + 1;
-                let tk = if pos >= prev_k {
-                    tokens[pos - prev_k] as u64
-                } else {
-                    0
-                };
-                rolling_hash ^= tk.wrapping_mul(self.multipliers[prev_k]);
+        for n in 2..=ng {
+            let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(self.multipliers[j]);
             }
             for sub_h in 0..self.heads_per_ngram {
                 if h_idx >= nh {
                     break;
                 }
-                // Distinct splitmix64 finalizer per head + prime-modulo into disjoint head slice
-                let mixed = splitmix64(rolling_hash ^ ((sub_h as u64) * 0x9E37_79B9_7F4A_7C15));
+                let h_val = if self.exact_qwen4_hash {
+                    // Exact verbatim `qwen4exp.cpp` L1484: `mixed % head_vocab_sizes[h_i] + head_offsets[h_i]`
+                    mixed
+                } else {
+                    splitmix64(mixed ^ ((sub_h as u64) * 0x9E37_79B9_7F4A_7C15))
+                };
                 let vocab = self.head_vocab_sizes[h_idx].max(1);
-                out_rows[h_idx] = self.head_offsets[h_idx] + (mixed % vocab);
+                out_rows[h_idx] = self.head_offsets[h_idx] + (h_val % vocab);
                 h_idx += 1;
             }
         }
         while h_idx < nh {
-            let vocab = self.head_vocab_sizes[h_idx].max(1);
-            out_rows[h_idx] = self.head_offsets[h_idx] + (splitmix64(rolling_hash) % vocab);
+            out_rows[h_idx] = self.head_offsets[h_idx];
             h_idx += 1;
         }
     }
