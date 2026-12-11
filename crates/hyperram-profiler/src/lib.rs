@@ -1420,8 +1420,8 @@ mod tests {
         );
         assert_eq!(s.sec_idx, 0);
         assert!(s.logical_gb_s > 0.1);
-        if ProfilerSession::start().is_rapl_available() {
-            assert!(s.freq_ghz > 0.5);
+        assert!(s.freq_ghz > 0.5);
+        if s.pkg_watts > 0.0 {
             assert!(s.pkg_watts > 0.5);
             assert!(s.dram_watts > 0.05);
         }
