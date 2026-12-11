@@ -28,16 +28,16 @@ use crate::quant::{
 /// Strict portable OpenCL C 1.2 source for FP32 GEMV, Unfused INT4->FP32 Dequant, and
 /// HyperVRAM Fused In-Register INT4 GEMV (zero OpenCL 2.0+ subgroup extensions).
 pub const GEMV_OPENCL_SOURCE: &str = r#"
-inline float dot_u32_q4(uint u, __local const float* xp) {
+inline float dot_u32_q4_f4(uint u, float4 lo, float4 hi) {
     float s = 0.0f;
-    s = mad((float)( u        & 0xFu), xp[0], s);
-    s = mad((float)((u >>  4) & 0xFu), xp[1], s);
-    s = mad((float)((u >>  8) & 0xFu), xp[2], s);
-    s = mad((float)((u >> 12) & 0xFu), xp[3], s);
-    s = mad((float)((u >> 16) & 0xFu), xp[4], s);
-    s = mad((float)((u >> 20) & 0xFu), xp[5], s);
-    s = mad((float)((u >> 24) & 0xFu), xp[6], s);
-    s = mad((float)( u >> 28        ), xp[7], s);
+    s = mad((float)( u        & 0xFu), lo.x, s);
+    s = mad((float)((u >>  4) & 0xFu), lo.y, s);
+    s = mad((float)((u >>  8) & 0xFu), lo.z, s);
+    s = mad((float)((u >> 12) & 0xFu), lo.w, s);
+    s = mad((float)((u >> 16) & 0xFu), hi.x, s);
+    s = mad((float)((u >> 20) & 0xFu), hi.y, s);
+    s = mad((float)((u >> 24) & 0xFu), hi.z, s);
+    s = mad((float)( u >> 28        ), hi.w, s);
     return s;
 }
 
@@ -129,9 +129,10 @@ __kernel void dequant_int4_to_fp32_kernel(
 }
 
 // HyperVRAM Fused INT4 In-Register GEMV:
-// 128 threads/workgroup = 4 rows x 32 lanes (each lane processes one 32-weight group per tile).
-// Caches 1024-element x tiles + 32 group sums in __local memory across all 4 rows,
-// dequantizes & multiplies inside registers, and writes only M output f32 values.
+// 128 threads/workgroup = 4 rows x 32 lanes (each lane streams coalesced 16B uint4 Group-32 weights).
+// Reads L1-cached float4 x vectors directly into registers (zero inner barriers, zero 32-way
+// shared-memory bank conflicts on NVIDIA Turing/Ampere/Ada & AMD GCN/RDNA), dequantizes & multiplies
+// inside registers, and writes only M output f32 values.
 __kernel void gemv_int4_fused_kernel(
     __global const uint4* restrict packed_q4_u4,
     __global const uint* restrict packed_meta,
@@ -147,63 +148,45 @@ __kernel void gemv_int4_fused_kernel(
     const uint lane = lid & 31u;
     const uint row = grp * 4u + sub_row;
 
-    __local float x_tile[1024];
-    __local float x_gsum[32];
     __local float scratch[128];
 
-    float row_smin = 0.0f;
-    float row_step = 0.0f;
-    float row_scale_step = 0.0f;
-    if (row < m) {
-        float2 sp = super_params[row];
-        row_smin = sp.x;
-        row_step = sp.y;
-        row_scale_step = sp.y * (1.0f / 15.0f);
-    }
-
     float acc = 0.0f;
+    if (row < m) {
+        const float2 sp = super_params[row];
+        const float row_smin = sp.x;
+        const float row_step = sp.y;
+        const float row_scale_step = sp.y * (1.0f / 15.0f);
+        const uint row_g_base = row * groups_per_row;
 
-    for (uint g_base = 0u; g_base < groups_per_row; g_base += 32u) {
-        const uint rem = groups_per_row - g_base;
-        const uint tile_groups = (rem < 32u) ? rem : 32u;
-        const uint tile_f4 = tile_groups * 8u;
-
-        for (uint idx4 = lid; idx4 < tile_f4; idx4 += 128u) {
-            float4 xv = x4[g_base * 8u + idx4];
-            uint dst = idx4 * 4u;
-            x_tile[dst + 0u] = xv.x;
-            x_tile[dst + 1u] = xv.y;
-            x_tile[dst + 2u] = xv.z;
-            x_tile[dst + 3u] = xv.w;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (lid < tile_groups) {
-            uint xb = lid * 32u;
-            float gs = 0.0f;
-            for (uint j = 0u; j < 32u; ++j) {
-                gs += x_tile[xb + j];
-            }
-            x_gsum[lid] = gs;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (row < m && lane < tile_groups) {
-            const uint g = row * groups_per_row + (g_base + lane);
+        for (uint gc = lane; gc < groups_per_row; gc += 32u) {
+            const uint g = row_g_base + gc;
             const uint4 qw = packed_q4_u4[g];
             const uint pair = packed_meta[g >> 1];
             const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
             const float g_scale = (float)(pm & 0xFFu) * row_scale_step;
             const float g_min = mad((float)(pm >> 8), row_step, row_smin);
 
-            __local const float* xp = &x_tile[lane * 32u];
-            const float sum_qx = dot_u32_q4(qw.x, xp)
-                               + dot_u32_q4(qw.y, xp + 8)
-                               + dot_u32_q4(qw.z, xp + 16)
-                               + dot_u32_q4(qw.w, xp + 24);
-            acc = mad(g_scale, sum_qx, mad(g_min, x_gsum[lane], acc));
+            const uint xb = gc * 8u;
+            const float4 x0 = x4[xb + 0u];
+            const float4 x1 = x4[xb + 1u];
+            const float4 x2 = x4[xb + 2u];
+            const float4 x3 = x4[xb + 3u];
+            const float4 x4v = x4[xb + 4u];
+            const float4 x5 = x4[xb + 5u];
+            const float4 x6 = x4[xb + 6u];
+            const float4 x7 = x4[xb + 7u];
+
+            const float sum_x = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
+                              + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
+                              + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
+                              + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+
+            const float sum_qx = dot_u32_q4_f4(qw.x, x0, x1)
+                               + dot_u32_q4_f4(qw.y, x2, x3)
+                               + dot_u32_q4_f4(qw.z, x4v, x5)
+                               + dot_u32_q4_f4(qw.w, x6, x7);
+            acc = mad(g_scale, sum_qx, mad(g_min, sum_x, acc));
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     scratch[lid] = acc;

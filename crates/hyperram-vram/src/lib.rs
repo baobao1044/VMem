@@ -97,8 +97,16 @@ pub fn format_kv_attention_report(rep: &KvAttentionSuiteReport) -> String {
         rep.kv_compression_ratio
     ));
     let cap = &rep.radeon_520_2gib_capacity;
+    let cap_gpu_name = rep
+        .gpu_reports
+        .iter()
+        .find(|r| r.gpu.is_discrete)
+        .or_else(|| rep.gpu_reports.first())
+        .map(|r| r.gpu.device_name.as_str())
+        .unwrap_or("Discrete GPU");
     s.push_str(&format!(
-        "Radeon 520 ({:.2} GiB VRAM) Max Context: 1-Layer FP32 = {} tok vs INT4 = {} tok | {}-Layer LLM FP32 = {} tok vs INT4 = {} tok ({:.2}x)\n",
+        "{} ({:.2} GiB VRAM) Max Context: 1-Layer FP32 = {} tok vs INT4 = {} tok | {}-Layer LLM FP32 = {} tok vs INT4 = {} tok ({:.2}x)\n",
+        cap_gpu_name,
         cap.vram_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         cap.max_context_single_layer_fp32,
         cap.max_context_single_layer_int4,

@@ -194,19 +194,19 @@ __kernel void flash_decode_kv_int4_kernel(
     const uint groups_per_tok = head_dim >> 5;
     const uint words_per_tok = head_dim >> 3;
 
-    __local float q_local[256];
+    __local float q_local[264];
     __local float q_gsum[8];
     __local float scores[1024];
-    __local float scratch[128];
+    __local float scratch[256];
 
     for (uint d = lid; d < head_dim; d += 128u) {
-        q_local[d] = q[q_h * head_dim + d];
+        q_local[(d >> 5) * 33u + (d & 31u)] = q[q_h * head_dim + d];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (lid < groups_per_tok) {
         float gs = 0.0f;
-        uint base = lid * 32u;
+        uint base = lid * 33u;
         for (uint j = 0u; j < 32u; ++j) {
             gs += q_local[base + j];
         }
@@ -223,14 +223,16 @@ __kernel void flash_decode_kv_int4_kernel(
         const uint rem = seq_len - t_base;
         const uint tile_len = (rem < 1024u) ? rem : 1024u;
 
-        // Pass 1: In-register K_q4 dequantization & dot product with Q_h
+        // Pass 1: Bank-conflict-free (stride-33) in-register K_q4 dequantization & dot product with Q_h
         if (groups_per_tok == 4u) {
             // Fast unit-stride uint4 coalesced path for head_dim == 128 (32 tokens x 4 groups = 128 lanes)
             const uint tok_lane = lid >> 2;
             const uint grp_lane = lid & 3u;
+            __local const float* qp = &q_local[grp_lane * 33u];
+            const float qg_val = q_gsum[grp_lane];
             for (uint i_base = 0u; i_base < tile_len; i_base += 32u) {
                 const uint i = i_base + tok_lane;
-                // Since page_shift >= 5 (256 >= 32) and t_base % 1024 == 0, all 32 tokens share the same page!
+                const uint s_off = ((i_base >> 5) & 1u) * 128u;
                 const float2 sp = k_super[kv_h * pages_per_head + ((t_base + i_base) >> page_shift)];
                 const float k_scale_step = sp.y * (1.0f / 15.0f);
                 float part = 0.0f;
@@ -243,20 +245,20 @@ __kernel void flash_decode_kv_int4_kernel(
                     const float g_scale = (float)(pm & 0xFFu) * k_scale_step;
                     const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
 
-                    __local const float* qp = &q_local[grp_lane * 32u];
                     const float sum_qk = kv_dot_u32_q4(kw.x, qp)
                                        + kv_dot_u32_q4(kw.y, qp + 8)
                                        + kv_dot_u32_q4(kw.z, qp + 16)
                                        + kv_dot_u32_q4(kw.w, qp + 24);
-                    part = mad(g_scale, sum_qk, g_min * q_gsum[grp_lane]);
+                    part = mad(g_scale, sum_qk, g_min * qg_val);
                 }
-                scratch[lid] = part;
+                scratch[s_off + lid] = part;
                 barrier(CLK_LOCAL_MEM_FENCE);
                 if (grp_lane == 0u && i < tile_len) {
-                    scores[i] = (scratch[lid] + scratch[lid + 1u] + scratch[lid + 2u] + scratch[lid + 3u]) * inv_sqrt_d;
+                    const uint sb = s_off + lid;
+                    scores[i] = (scratch[sb] + scratch[sb + 1u] + scratch[sb + 2u] + scratch[sb + 3u]) * inv_sqrt_d;
                 }
-                barrier(CLK_LOCAL_MEM_FENCE);
             }
+            barrier(CLK_LOCAL_MEM_FENCE);
         } else {
             for (uint i = lid; i < tile_len; i += 128u) {
                 const uint tok = t_base + i;
@@ -271,7 +273,7 @@ __kernel void flash_decode_kv_int4_kernel(
                     const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
                     const float g_scale = (float)(pm & 0xFFu) * scale_step;
                     const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
-                    __local const float* qp = &q_local[cg * 32u];
+                    __local const float* qp = &q_local[cg * 33u];
                     const float sum_qk = kv_dot_u32_q4(kw.x, qp)
                                        + kv_dot_u32_q4(kw.y, qp + 8)
                                        + kv_dot_u32_q4(kw.z, qp + 16)
