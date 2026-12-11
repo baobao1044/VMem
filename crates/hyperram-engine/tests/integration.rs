@@ -16,14 +16,14 @@ fn test_live_status_and_dry_run_optimizer() {
     let status = collect_live_status(15).expect("collect_live_status must succeed on Windows 11");
     assert!(status.ram.total_phys_bytes > 0);
     assert!(status.ram.avail_phys_bytes > 0);
-    assert_eq!(status.caches.l3_total_kb, 6144);
+    assert!(status.caches.l3_total_kb > 0);
     assert!(!status.top_processes.is_empty());
     assert!(status.top_processes.len() <= 15);
 
     let rendered = render_status_report(&status);
     assert!(rendered.contains("HyperRAM Engine"));
     assert!(rendered.contains("Flex-Mode"));
-    assert!(rendered.contains("L3=6144 KiB"));
+    assert!(rendered.contains(&format!("L3={} KiB", status.caches.l3_total_kb)));
 
     let opt = execute_optimize(OptimizeConfig {
         apply: false,

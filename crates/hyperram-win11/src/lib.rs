@@ -832,10 +832,9 @@ mod tests {
         assert!(caches.logical_cpus >= caches.physical_cores);
         assert!(caches.l1d_total_kb > 0);
         assert!(caches.l2_total_kb > 0);
-        // Hardware verification on Intel Core i5-8250U (6 MB = 6144 KB shared L3 cache).
-        assert_eq!(
-            caches.l3_total_kb, 6144,
-            "Expected 6144 KB L3 cache on Intel Core i5-8250U"
+        assert!(
+            caches.l3_total_kb > 0,
+            "Expected non-zero L3 cache reported by Windows"
         );
     }
 
