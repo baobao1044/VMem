@@ -885,55 +885,73 @@ pub fn serve_qwen4_with_vmem(
         "  * Context = {} tok (KV Headroom = {:.0} MiB) -> Solved `-ncmoe {}` (VRAM = {:.2} GiB | Locked THP RAM = {:.2} GiB)",
         ctx_tokens, kv_headroom_mib, ncmoe, plan.predicted_vram_weights_gib, plan.predicted_cpu_moe_ram_gib
     );
-    println!(
-        "  * Spawning resident backend on `{}` (Rust THP+Engram Shield = {})...",
-        backend_addr,
-        shield_so.is_some()
-    );
-
-    let t_boot = Instant::now();
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed spawning llama-server: {e}"))?;
-    let _guard = ChildKillGuard(child);
-
-    // Background Shard-1 Zero-Pollution Shepherd while resident server boots
-    let stop_shepherd = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop_shepherd);
-    let shard1_path = shards[0].path.clone();
-    let shepherd = std::thread::spawn(move || {
-        if let Ok(f1) = File::open(&shard1_path) {
-            while !stop_bg.load(Ordering::Relaxed) {
-                for &(off, len) in &shard1_reclaim_spans {
-                    fadvise_dontneed_range(&f1, off, len);
-                }
-                std::thread::sleep(Duration::from_millis(400));
-            }
-            for &(off, len) in &shard1_reclaim_spans {
-                fadvise_dontneed_range(&f1, off, len);
-            }
-        }
-    });
-
-    // Poll `/health` until resident model is 100% loaded into VRAM + Locked THP Host RAM
-    loop {
-        if let Ok(mut s) = TcpStream::connect(&backend_addr) {
+    let backend_already_live = TcpStream::connect(&backend_addr)
+        .ok()
+        .and_then(|mut s| {
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
-                break;
+            Some(resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"))
+        })
+        .unwrap_or(false);
+
+    let t_boot = Instant::now();
+    let _guard = if backend_already_live {
+        println!("  * Attaching to already-resident backend on `{backend_addr}` (`0.00s` reload)...");
+        None
+    } else {
+        println!(
+            "  * Spawning resident backend on `{}` (Rust THP+Engram Shield = {})...",
+            backend_addr,
+            shield_so.is_some()
+        );
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed spawning llama-server: {e}"))?;
+        let guard = ChildKillGuard(child);
+
+        // Background Shard-1 Zero-Pollution Shepherd while resident server boots
+        let stop_shepherd = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_shepherd);
+        let shard1_path = shards[0].path.clone();
+        let shepherd = std::thread::spawn(move || {
+            if let Ok(f1) = File::open(&shard1_path) {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    for &(off, len) in &shard1_reclaim_spans {
+                        fadvise_dontneed_range(&f1, off, len);
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                for &(off, len) in &shard1_reclaim_spans {
+                    fadvise_dontneed_range(&f1, off, len);
+                }
             }
+        });
+
+        // Poll `/health` until resident model is 100% loaded into VRAM + Locked THP Host RAM
+        loop {
+            if let Ok(mut s) = TcpStream::connect(&backend_addr) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.write_all(
+                    b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                );
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+                    break;
+                }
+            }
+            if t_boot.elapsed() > Duration::from_secs(600) {
+                stop_shepherd.store(true, Ordering::Relaxed);
+                return Err("Timed out waiting for resident llama-server /health".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
-        if t_boot.elapsed() > Duration::from_secs(600) {
-            stop_shepherd.store(true, Ordering::Relaxed);
-            return Err("Timed out waiting for resident llama-server /health".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    stop_shepherd.store(true, Ordering::Relaxed);
-    let _ = shepherd.join();
+        stop_shepherd.store(true, Ordering::Relaxed);
+        let _ = shepherd.join();
+        Some(guard)
+    };
 
     println!(
         "  * Resident Model READY in {:.2}s (VRAM = {:?} MiB | Used RAM = {:?} MiB)!",
@@ -972,20 +990,58 @@ pub fn serve_qwen4_with_vmem(
         let shards_cl = Arc::clone(&shards);
         let acc_cl = acc_mutex.as_ref().map(|(si, m)| (*si, Arc::clone(m)));
         let backend_cl = backend_addr.clone();
-        let bin_cl = llama_bin_dir.to_path_buf();
-        let model_cl = model_shard1.to_path_buf();
         std::thread::spawn(move || {
-            let _ = proxy_http_with_engram_prestage(
-                client,
-                &backend_cl,
-                &shards_cl,
-                acc_cl,
-                &bin_cl,
-                &model_cl,
-            );
+            let _ = proxy_http_with_engram_prestage(client, &backend_cl, &shards_cl, acc_cl);
         });
     }
     Ok(())
+}
+
+/// Tokenizes `text` in `~1 ms` via the already-resident `llama-server` HTTP `/tokenize` endpoint
+/// (`0` process spawn, `0` disk I/O, `0` extra RAM/VRAM).
+fn tokenize_via_backend_http(backend_addr: &str, text: &str) -> Vec<u32> {
+    let mut escaped = String::with_capacity(text.len() + 32);
+    for ch in text.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => escaped.push(c),
+        }
+    }
+    let body = format!("{{\"content\":\"{escaped}\"}}");
+    let req = format!(
+        "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let Ok(mut s) = TcpStream::connect(backend_addr) else {
+        return fallback_byte_tokens(text);
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    if s.write_all(req.as_bytes()).is_err() {
+        return fallback_byte_tokens(text);
+    }
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    if let Some(idx) = resp.find("\"tokens\"") {
+        let tail = &resp[idx..];
+        if let (Some(lb), Some(rb)) = (tail.find('['), tail.find(']')) {
+            if lb < rb {
+                let ids: Vec<u32> = tail[lb + 1..rb]
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|t| t.trim().parse::<u32>().ok())
+                    .collect();
+                if !ids.is_empty() {
+                    return ids;
+                }
+            }
+        }
+    }
+    fallback_byte_tokens(text)
 }
 
 fn proxy_http_with_engram_prestage(
@@ -993,8 +1049,6 @@ fn proxy_http_with_engram_prestage(
     backend_addr: &str,
     shards: &[GgufFile],
     acc_opt: Option<(usize, Arc<Mutex<EngramAccelerator>>)>,
-    llama_bin_dir: &Path,
-    model_shard1: &Path,
 ) -> Result<(), String> {
     let mut raw_req = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -1041,7 +1095,7 @@ fn proxy_http_with_engram_prestage(
                 let chatml = format!(
                     "<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n<|thought|>\n\n<|end_thought|>\n\n"
                 );
-                let toks = tokenize_prompt_via_llama(llama_bin_dir, model_shard1, &chatml);
+                let toks = tokenize_via_backend_http(backend_addr, &chatml);
                 if let Ok(mut acc) = acc_arc.lock() {
                     let _ = acc.lookup_batch_accelerated(&shards[si], &toks, 16);
                 }
