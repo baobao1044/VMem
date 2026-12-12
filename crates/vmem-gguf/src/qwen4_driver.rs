@@ -491,6 +491,118 @@ fn non_engram_page_spans(shard: &GgufFile) -> Vec<(u64, u64)> {
     out
 }
 
+/// Returns `true` if `ggml-cpu` supports in-place SIMD `CPU_REPACK` into Anonymous Heap RAM for `ty`.
+fn is_cpu_repack_supported(ty: crate::gguf::GgmlType) -> bool {
+    use crate::gguf::GgmlType;
+    matches!(
+        ty,
+        GgmlType::Q4_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q8_0
+            | GgmlType::Q2K
+            | GgmlType::Iq4Nl
+            | GgmlType::Mxfp4
+    )
+}
+
+/// Builds an Anti-Belady `-ot` regex override (`^blk\.(0|1|...)\..*_exps\.=CPU_REPACK`) for
+/// `> (VRAM + RAM)` 3-tier Overcommit models (`80B–122B+`) when `Swap = 0B` / `RLIMIT_MEMLOCK` is restricted.
+///
+/// Locks the first `k_pin` spilled CPU-MoE blocks (`<= 72%` of `ram_budget_mib`) into non-evictable
+/// Anonymous Heap RAM with AVX2/AVX-512 tile repacking (`0` Belady cyclic LRU thrashing, `0` disk faults!),
+/// leaving only the tail blocks `k_pin..ncmoe` on `POSIX_FADV_RANDOM` lazy `mmap` SSD.
+/// Returns `(Some((regex_override, pinned_bytes)), k_pin)` when supported, or `None` for non-repackable quants (`IQ2_XXS`).
+pub fn build_anti_belady_repack_override(
+    shard1: &GgufFile,
+    ncmoe: usize,
+    ram_budget_mib: f64,
+) -> Option<(String, u64, usize)> {
+    if ncmoe == 0 || ram_budget_mib <= 0.0 {
+        return None;
+    }
+    let mut block_bytes = vec![0u64; ncmoe];
+    let mut saw_any = false;
+    for t in &shard1.tensors {
+        if t.byte_len == 0 || !t.name.starts_with("blk.") || !t.name.contains("_exps.") {
+            continue;
+        }
+        let Some(bid) = t.name.split('.').nth(1).and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        if bid < ncmoe {
+            if !is_cpu_repack_supported(t.ggml_type) {
+                return None;
+            }
+            block_bytes[bid] += t.byte_len;
+            saw_any = true;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let cap_bytes = (ram_budget_mib * 0.72 * 1024.0 * 1024.0) as u64;
+    let mut used = 0u64;
+    let mut pinned_ids = Vec::new();
+    for (bid, &sz) in block_bytes.iter().enumerate() {
+        if sz == 0 {
+            continue;
+        }
+        if used + sz <= cap_bytes {
+            used += sz;
+            pinned_ids.push(bid.to_string());
+        } else {
+            break;
+        }
+    }
+    if pinned_ids.is_empty() {
+        return None;
+    }
+    let k_pin = pinned_ids.len();
+    let regex = format!("^blk\\.({})\\..*_exps\\.=CPU_REPACK", pinned_ids.join("|"));
+    Some((regex, used, k_pin))
+}
+
+/// Probes `<exe> --help` (`< 25 ms`) to auto-enable Zero-VRAM N-Gram Speculative Decoding
+/// (`--spec-type ngram-mod` / `ngram-simple --draft-max 16 --draft-min 2`) on supported `llama.cpp` builds.
+pub fn detect_supported_speculative_args(exe: &Path, bin_dir: &Path) -> Vec<String> {
+    if !exe.exists() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("--help");
+    append_ld_library_path(&mut cmd, bin_dir);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !help.contains("--spec-type") {
+        return Vec::new();
+    }
+    let mode = if help.contains("ngram-mod") {
+        "ngram-mod"
+    } else if help.contains("ngram-simple") {
+        "ngram-simple"
+    } else {
+        return Vec::new();
+    };
+    let mut args = vec!["--spec-type".to_string(), mode.to_string()];
+    if help.contains("--draft-max") {
+        args.push("--draft-max".to_string());
+        args.push("16".to_string());
+    }
+    if help.contains("--draft-min") {
+        args.push("--draft-min".to_string());
+        args.push("2".to_string());
+    }
+    args
+}
+
 #[cfg(target_os = "linux")]
 fn query_linux_used_ram_mib() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -566,7 +678,12 @@ pub fn run_qwen4_with_vmem(
     for &(off, len) in &shard1_reclaim_spans {
         fadvise_dontneed_range(&shards[0].file, off, len);
     }
-    if overcommit_ssd_moe {
+    let repack_override = if overcommit_ssd_moe {
+        build_anti_belady_repack_override(&shards[0], ncmoe, ram_budget_mib)
+    } else {
+        None
+    };
+    if overcommit_ssd_moe && repack_override.is_none() {
         let mut pin_budget = (ram_budget_mib * 0.80 * 1024.0 * 1024.0) as u64;
         for &(off, len) in &ranges.cpu_resident_spans {
             if pin_budget == 0 {
@@ -696,6 +813,13 @@ pub fn run_qwen4_with_vmem(
         "-p",
         prompt,
     ]);
+    if let Some((ref repack_ot, _, _)) = repack_override {
+        cmd.args(["-ot", repack_ot]);
+    }
+    let spec_args = detect_supported_speculative_args(&cli_exe, llama_bin_dir);
+    if !spec_args.is_empty() {
+        cmd.args(&spec_args);
+    }
     append_ld_library_path(&mut cmd, llama_bin_dir);
     if overcommit_ssd_moe {
         cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
@@ -738,7 +862,11 @@ pub fn run_qwen4_with_vmem(
         peak_vram_mib,
         peak_used_ram_mib,
         load_mode_used: if overcommit_ssd_moe {
-            "overcommit-3tier-mmap+fadv_random".to_string()
+            if let Some((_, _, k_pin)) = repack_override {
+                format!("overcommit-3tier-repack_pin({k_pin})+mmap+fadv_random")
+            } else {
+                "overcommit-3tier-mmap+fadv_random".to_string()
+            }
         } else {
             "dio+lazy_engram".to_string()
         },
@@ -846,6 +974,11 @@ pub fn serve_qwen4_with_vmem(
     for &(off, len) in &shard1_reclaim_spans {
         fadvise_dontneed_range(&shards[0].file, off, len);
     }
+    let repack_override = if overcommit_ssd_moe {
+        build_anti_belady_repack_override(&shards[0], ncmoe, ram_budget_mib)
+    } else {
+        None
+    };
 
     let shield_so = ensure_linux_engram_shield_so();
     let srv_exe = if cfg!(windows) {
@@ -896,6 +1029,8 @@ pub fn serve_qwen4_with_vmem(
         "on",
         "-ot",
         "per_layer_token_embd=CPU",
+        "-np",
+        "1",
         "-c",
         &ctx_tokens.to_string(),
         "-b",
@@ -907,6 +1042,13 @@ pub fn serve_qwen4_with_vmem(
         "--reasoning",
         "off",
     ]);
+    if let Some((ref repack_ot, _, _)) = repack_override {
+        cmd.args(["-ot", repack_ot]);
+    }
+    let spec_args = detect_supported_speculative_args(&srv_exe, llama_bin_dir);
+    if !spec_args.is_empty() {
+        cmd.args(&spec_args);
+    }
     append_ld_library_path(&mut cmd, llama_bin_dir);
     if overcommit_ssd_moe {
         cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
@@ -987,7 +1129,7 @@ pub fn serve_qwen4_with_vmem(
         }
         stop_shepherd.store(true, Ordering::Relaxed);
         let _ = shepherd.join();
-        if overcommit_ssd_moe {
+        if overcommit_ssd_moe && repack_override.is_none() {
             // Now that all GPU-only pages (`~14 GiB`) are evicted from Host PageCache, pin `82%` of
             // `ram_budget_mib` worth of `cpu_resident_spans` into clean Tier-2 Host RAM!
             let mut pin_budget = (ram_budget_mib * 0.82 * 1024.0 * 1024.0) as u64;

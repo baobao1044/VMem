@@ -275,7 +275,105 @@ __kernel void gemv_int4_fused_kernel(
         if (row0 + 3u < m) y[row0 + 3u] = res.w;
     }
 }
+
+// ============================================================================
+// Mode (d): HyperVRAM Fused In-VGPR Multi-Token Batched INT4 GEMM (`1 <= B <= 8`)
+// Reads compressed `INT4` weights ONCE from VRAM to verify/prefill `B` tokens!
+// 128 work-items = 4 sub-warps of 32 lanes (4 rows/workgroup x up to 8 tokens).
+// ============================================================================
+__kernel void gemm_int4_batch_fused_kernel(
+    __global const uint4* restrict packed_q4_u4,
+    __global const uint*  restrict packed_meta,
+    __global const float2* restrict super_params,
+    __global const float4* restrict x4_batch,
+    __global float* restrict y_batch,
+    const uint m,
+    const uint groups_per_row,
+    const uint batch_b
+) {
+    const uint lid = get_local_id(0);
+    const uint sub_row = lid >> 5;
+    const uint lane = lid & 31u;
+    const uint row = (get_group_id(0) << 2) + sub_row;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    if (row < m) {
+        const float2 sp = super_params[row];
+        const float scale_step = sp.y * (1.0f / 15.0f);
+        const uint row_g_base = row * groups_per_row;
+        const uint x4_stride = groups_per_row * 8u;
+
+        for (uint gc = lane; gc < groups_per_row; gc += 32u) {
+            const uint g = row_g_base + gc;
+            const uint4 qw = packed_q4_u4[g];
+            const uint pair = packed_meta[g >> 1];
+            const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+            const float g_scale = (float)(pm & 0xFFu) * scale_step;
+            const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
+            const uint xb0 = gc * 8u;
+
+            for (uint b = 0u; b < batch_b; ++b) {
+                const uint xb = b * x4_stride + xb0;
+                const float4 a0 = x4_batch[xb + 0u];
+                const float4 a1 = x4_batch[xb + 1u];
+                const float4 a2 = x4_batch[xb + 2u];
+                const float4 a3 = x4_batch[xb + 3u];
+                const float4 b0 = x4_batch[xb + 4u];
+                const float4 b1 = x4_batch[xb + 5u];
+                const float4 b2 = x4_batch[xb + 6u];
+                const float4 b3 = x4_batch[xb + 7u];
+                const float4 sx = ((a0 + a1) + (a2 + a3)) + ((b0 + b1) + (b2 + b3));
+                const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+                const float p = (dot_u32_q4_f4(qw.x, a0, a1) + dot_u32_q4_f4(qw.y, a2, a3))
+                              + (dot_u32_q4_f4(qw.z, b0, b1) + dot_u32_q4_f4(qw.w, b2, b3));
+                if (b == 0u) acc0 = mad(g_scale, p, mad(g_min, sum_x, acc0));
+                else if (b == 1u) acc1 = mad(g_scale, p, mad(g_min, sum_x, acc1));
+                else if (b == 2u) acc2 = mad(g_scale, p, mad(g_min, sum_x, acc2));
+                else if (b == 3u) acc3 = mad(g_scale, p, mad(g_min, sum_x, acc3));
+                else if (b == 4u) acc4 = mad(g_scale, p, mad(g_min, sum_x, acc4));
+                else if (b == 5u) acc5 = mad(g_scale, p, mad(g_min, sum_x, acc5));
+                else if (b == 6u) acc6 = mad(g_scale, p, mad(g_min, sum_x, acc6));
+                else acc7 = mad(g_scale, p, mad(g_min, sum_x, acc7));
+            }
+        }
+    }
+
+    __local float4 sb_lo[128];
+    __local float4 sb_hi[128];
+    sb_lo[lid] = (float4)(acc0, acc1, acc2, acc3);
+    sb_hi[lid] = (float4)(acc4, acc5, acc6, acc7);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane < 16u) { sb_lo[lid] += sb_lo[lid + 16u]; sb_hi[lid] += sb_hi[lid + 16u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8u)  { sb_lo[lid] += sb_lo[lid + 8u];  sb_hi[lid] += sb_hi[lid + 8u];  }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4u)  { sb_lo[lid] += sb_lo[lid + 4u];  sb_hi[lid] += sb_hi[lid + 4u];  }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2u)  { sb_lo[lid] += sb_lo[lid + 2u];  sb_hi[lid] += sb_hi[lid + 2u];  }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane == 0u && row < m) {
+        const float4 rlo = sb_lo[lid] + sb_lo[lid + 1u];
+        const float4 rhi = sb_hi[lid] + sb_hi[lid + 1u];
+        if (batch_b > 0u) y_batch[0u * m + row] = rlo.x;
+        if (batch_b > 1u) y_batch[1u * m + row] = rlo.y;
+        if (batch_b > 2u) y_batch[2u * m + row] = rlo.z;
+        if (batch_b > 3u) y_batch[3u * m + row] = rlo.w;
+        if (batch_b > 4u) y_batch[4u * m + row] = rhi.x;
+        if (batch_b > 5u) y_batch[5u * m + row] = rhi.y;
+        if (batch_b > 6u) y_batch[6u * m + row] = rhi.z;
+        if (batch_b > 7u) y_batch[7u * m + row] = rhi.w;
+    }
+}
 "#;
+
+/// Maximum tokens per single `gemm_int4_batch_fused_kernel` launch (`B <= 8`).
+pub const GEMM_INT4_BATCH_MAX_B: usize = 8;
+/// Number of matrix rows computed per 128-thread workgroup in `gemm_int4_batch_fused_kernel`.
+pub const GEMM_INT4_BATCH_ROWS_PER_WORKGROUP: usize = 4;
 
 ///Exact FP32 ground-truth GEMV (`y = W * x`, `W` row-major `[m, k]`) with FP64 inner accumulation.
 pub fn cpu_gemv_fp32_reference(w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> {
@@ -345,26 +443,32 @@ pub fn cpu_gemv_int4_scalar(w_q4: &Group32Int4Tensor, x: &[f32], m: usize, k: us
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn cpu_gemv_int4_avx2_impl(
-    w_q4: &Group32Int4Tensor,
-    x: &[f32],
-    m: usize,
-    k: usize,
-    y: &mut [f32],
-) {
+unsafe fn precompute_x_group_sums_avx2(x: &[f32], groups_per_row: usize, out: &mut [f32]) {
     use core::arch::x86_64::*;
-
-    let groups_per_row = k / GROUP_SIZE;
-    let mut x_group_sums = vec![0.0f32; groups_per_row];
+    let xp_base = x.as_ptr();
     for cg in 0..groups_per_row {
-        let xp = x.as_ptr().add(cg * GROUP_SIZE);
+        let xp = xp_base.add(cg * GROUP_SIZE);
         let v0 = _mm256_loadu_ps(xp);
         let v1 = _mm256_loadu_ps(xp.add(8));
         let v2 = _mm256_loadu_ps(xp.add(16));
         let v3 = _mm256_loadu_ps(xp.add(24));
         let sum256 = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
-        x_group_sums[cg] = hsum256_ps(sum256);
+        *out.get_unchecked_mut(cg) = hsum256_ps(sum256);
     }
+}
+
+/// 4-row register-tiled + deferred-horizontal-sum AVX2+FMA3 kernel over `row_start..row_start + y_slice.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cpu_gemv_int4_avx2_rows(
+    w_q4: &Group32Int4Tensor,
+    x: &[f32],
+    x_group_sums: &[f32],
+    groups_per_row: usize,
+    row_start: usize,
+    y_slice: &mut [f32],
+) {
+    use core::arch::x86_64::*;
 
     let shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     let mask_0f = _mm256_set1_epi32(0x0F);
@@ -375,12 +479,113 @@ unsafe fn cpu_gemv_int4_avx2_impl(
     let x_ptr = x.as_ptr();
     let xg_ptr = x_group_sums.as_ptr();
 
-    for row in 0..m {
+    let n_rows = y_slice.len();
+    let mut local_r = 0usize;
+
+    // 4-Row Register-Tiled Fast Path: loads `x0..x3` ONCE for 4 rows and defers `hsum256_ps` to row end!
+    while local_r + 4 <= n_rows {
+        let r0 = row_start + local_r;
+        let r1 = r0 + 1;
+        let r2 = r0 + 2;
+        let r3 = r0 + 3;
+
+        let sm0 = *sp_ptr.add(r0 * 2);
+        let st0 = *sp_ptr.add(r0 * 2 + 1);
+        let ss0 = st0 * (1.0 / 15.0);
+
+        let sm1 = *sp_ptr.add(r1 * 2);
+        let st1 = *sp_ptr.add(r1 * 2 + 1);
+        let ss1 = st1 * (1.0 / 15.0);
+
+        let sm2 = *sp_ptr.add(r2 * 2);
+        let st2 = *sp_ptr.add(r2 * 2 + 1);
+        let ss2 = st2 * (1.0 / 15.0);
+
+        let sm3 = *sp_ptr.add(r3 * 2);
+        let st3 = *sp_ptr.add(r3 * 2 + 1);
+        let ss3 = st3 * (1.0 / 15.0);
+
+        let mut vacc0 = _mm256_setzero_ps();
+        let mut vacc1 = _mm256_setzero_ps();
+        let mut vacc2 = _mm256_setzero_ps();
+        let mut vacc3 = _mm256_setzero_ps();
+        let mut macc0 = 0.0f32;
+        let mut macc1 = 0.0f32;
+        let mut macc2 = 0.0f32;
+        let mut macc3 = 0.0f32;
+
+        let gb0 = r0 * groups_per_row;
+        let gb1 = r1 * groups_per_row;
+        let gb2 = r2 * groups_per_row;
+        let gb3 = r3 * groups_per_row;
+
+        for cg in 0..groups_per_row {
+            let xp = x_ptr.add(cg * 32);
+            let x0 = _mm256_loadu_ps(xp);
+            let x1 = _mm256_loadu_ps(xp.add(8));
+            let x2 = _mm256_loadu_ps(xp.add(16));
+            let x3 = _mm256_loadu_ps(xp.add(24));
+            let sum_x = *xg_ptr.add(cg);
+
+            macro_rules! accum_row {
+                ($gb:expr, $sm:expr, $st:expr, $ss:expr, $vacc:ident, $macc:ident) => {{
+                    let g = $gb + cg;
+                    let pair = *meta_ptr.add(g >> 1);
+                    let pm = if (g & 1) == 0 {
+                        pair & 0xFFFF
+                    } else {
+                        pair >> 16
+                    };
+                    let g_scale = ((pm & 0xFF) as f32) * $ss;
+                    let g_min = ((pm >> 8) as f32).mul_add($st, $sm);
+                    $macc = g_min.mul_add(sum_x, $macc);
+
+                    let wp = q4_ptr.add(g * 4);
+                    let q0 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*wp as i32), shifts),
+                        mask_0f,
+                    ));
+                    let q1 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(1) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let q2 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(2) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let q3 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(3) as i32), shifts),
+                        mask_0f,
+                    ));
+
+                    let p01 = _mm256_fmadd_ps(q1, x1, _mm256_mul_ps(q0, x0));
+                    let p23 = _mm256_fmadd_ps(q3, x3, _mm256_mul_ps(q2, x2));
+                    let grp_v = _mm256_add_ps(p01, p23);
+                    $vacc = _mm256_fmadd_ps(_mm256_set1_ps(g_scale), grp_v, $vacc);
+                }};
+            }
+
+            accum_row!(gb0, sm0, st0, ss0, vacc0, macc0);
+            accum_row!(gb1, sm1, st1, ss1, vacc1, macc1);
+            accum_row!(gb2, sm2, st2, ss2, vacc2, macc2);
+            accum_row!(gb3, sm3, st3, ss3, vacc3, macc3);
+        }
+
+        *y_slice.get_unchecked_mut(local_r) = hsum256_ps(vacc0) + macc0;
+        *y_slice.get_unchecked_mut(local_r + 1) = hsum256_ps(vacc1) + macc1;
+        *y_slice.get_unchecked_mut(local_r + 2) = hsum256_ps(vacc2) + macc2;
+        *y_slice.get_unchecked_mut(local_r + 3) = hsum256_ps(vacc3) + macc3;
+        local_r += 4;
+    }
+
+    // Tail rows (`m % 4`)
+    while local_r < n_rows {
+        let row = row_start + local_r;
         let s_min = *sp_ptr.add(row * 2);
         let step = *sp_ptr.add(row * 2 + 1);
         let scale_step = step * (1.0 / 15.0);
-
-        let mut row_acc = 0.0f32;
+        let mut vacc = _mm256_setzero_ps();
+        let mut macc = 0.0f32;
         let row_g_base = row * groups_per_row;
 
         for cg in 0..groups_per_row {
@@ -393,36 +598,34 @@ unsafe fn cpu_gemv_int4_avx2_impl(
             };
             let g_scale = ((pm & 0xFF) as f32) * scale_step;
             let g_min = ((pm >> 8) as f32).mul_add(step, s_min);
+            macc = g_min.mul_add(*xg_ptr.add(cg), macc);
 
             let wp = q4_ptr.add(g * 4);
             let xp = x_ptr.add(cg * 32);
+            let q0 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp as i32), shifts),
+                mask_0f,
+            ));
+            let q1 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(1) as i32), shifts),
+                mask_0f,
+            ));
+            let q2 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(2) as i32), shifts),
+                mask_0f,
+            ));
+            let q3 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(3) as i32), shifts),
+                mask_0f,
+            ));
 
-            let u0 = _mm256_set1_epi32(*wp as i32);
-            let u1 = _mm256_set1_epi32(*wp.add(1) as i32);
-            let u2 = _mm256_set1_epi32(*wp.add(2) as i32);
-            let u3 = _mm256_set1_epi32(*wp.add(3) as i32);
-
-            let q0 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(u0, shifts), mask_0f));
-            let q1 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(u1, shifts), mask_0f));
-            let q2 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(u2, shifts), mask_0f));
-            let q3 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(u3, shifts), mask_0f));
-
-            let x0 = _mm256_loadu_ps(xp);
-            let x1 = _mm256_loadu_ps(xp.add(8));
-            let x2 = _mm256_loadu_ps(xp.add(16));
-            let x3 = _mm256_loadu_ps(xp.add(24));
-
-            let mut acc_v = _mm256_mul_ps(q0, x0);
-            acc_v = _mm256_fmadd_ps(q1, x1, acc_v);
-            acc_v = _mm256_fmadd_ps(q2, x2, acc_v);
-            acc_v = _mm256_fmadd_ps(q3, x3, acc_v);
-
-            let sum_qx = hsum256_ps(acc_v);
-            let sum_x = *xg_ptr.add(cg);
-            row_acc = g_scale.mul_add(sum_qx, g_min.mul_add(sum_x, row_acc));
+            let p01 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xp.add(8)), _mm256_mul_ps(q0, _mm256_loadu_ps(xp)));
+            let p23 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xp.add(24)), _mm256_mul_ps(q2, _mm256_loadu_ps(xp.add(16))));
+            vacc = _mm256_fmadd_ps(_mm256_set1_ps(g_scale), _mm256_add_ps(p01, p23), vacc);
         }
 
-        *y.get_unchecked_mut(row) = row_acc;
+        *y_slice.get_unchecked_mut(local_r) = hsum256_ps(vacc) + macc;
+        local_r += 1;
     }
 }
 
@@ -441,7 +644,116 @@ pub(crate) unsafe fn hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(sums2)
 }
 
-/// CPU AVX2 + FMA3 Fused INT4 GEMV (`y = dequant_reg(W_q4) * x`) with runtime feature detection.
+#[derive(Clone, Copy)]
+struct GemvJob {
+    gen: u64,
+    w_q4_addr: usize,
+    x_addr: usize,
+    x_len: usize,
+    x_sums_addr: usize,
+    x_sums_len: usize,
+    groups_per_row: usize,
+    y_addr: usize,
+    m: usize,
+    rows_per: usize,
+    active_workers: usize,
+}
+
+struct GemvPool {
+    call_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<(GemvJob, usize)>, // (current_job, pending_helpers)
+    work_cvar: std::sync::Condvar,
+    done_cvar: std::sync::Condvar,
+    num_threads: usize,
+}
+
+impl GemvPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<&'static GemvPool> = std::sync::OnceLock::new();
+        *POOL.get_or_init(|| {
+            let num_threads = std::thread::available_parallelism()
+                .map(|p| p.get().clamp(1, 8))
+                .unwrap_or(1);
+            let empty = GemvJob {
+                gen: 0,
+                w_q4_addr: 0,
+                x_addr: 0,
+                x_len: 0,
+                x_sums_addr: 0,
+                x_sums_len: 0,
+                groups_per_row: 0,
+                y_addr: 0,
+                m: 0,
+                rows_per: 0,
+                active_workers: 0,
+            };
+            let pool = Box::leak(Box::new(GemvPool {
+                call_lock: std::sync::Mutex::new(()),
+                state: std::sync::Mutex::new((empty, 0)),
+                work_cvar: std::sync::Condvar::new(),
+                done_cvar: std::sync::Condvar::new(),
+                num_threads,
+            }));
+            for tid in 1..num_threads {
+                let p_ref: &'static GemvPool = pool;
+                let _ = std::thread::Builder::new()
+                    .name(format!("vmem-gemv-{tid}"))
+                    .spawn(move || {
+                        let mut seen_gen = 0u64;
+                        loop {
+                            let job = {
+                                let mut guard = p_ref.state.lock().unwrap();
+                                while guard.0.gen == seen_gen {
+                                    guard = p_ref.work_cvar.wait(guard).unwrap();
+                                }
+                                seen_gen = guard.0.gen;
+                                guard.0
+                            };
+                            if tid < job.active_workers {
+                                let r_start = tid * job.rows_per;
+                                if r_start < job.m {
+                                    let take = (job.m - r_start).min(job.rows_per);
+                                    unsafe {
+                                        let w_ref = &*(job.w_q4_addr as *const Group32Int4Tensor);
+                                        let x_sl = core::slice::from_raw_parts(
+                                            job.x_addr as *const f32,
+                                            job.x_len,
+                                        );
+                                        let xs_sl = core::slice::from_raw_parts(
+                                            job.x_sums_addr as *const f32,
+                                            job.x_sums_len,
+                                        );
+                                        let y_sl = core::slice::from_raw_parts_mut(
+                                            (job.y_addr as *mut f32).add(r_start),
+                                            take,
+                                        );
+                                        #[cfg(target_arch = "x86_64")]
+                                        cpu_gemv_int4_avx2_rows(
+                                            w_ref,
+                                            x_sl,
+                                            xs_sl,
+                                            job.groups_per_row,
+                                            r_start,
+                                            y_sl,
+                                        );
+                                    }
+                                }
+                                let mut guard = p_ref.state.lock().unwrap();
+                                guard.1 -= 1;
+                                if guard.1 == 0 {
+                                    p_ref.done_cvar.notify_one();
+                                }
+                            }
+                        }
+                    });
+            }
+            pool
+        })
+    }
+}
+
+/// CPU AVX2 + FMA3 Fused INT4 GEMV (`y = dequant_reg(W_q4) * x`) with 4-row register tiling
+/// and zero-spawn persistent multi-core row partitioning for large LLM projections (`>= 1 MiB` FP32 equiv).
 pub fn cpu_gemv_int4_avx2(w_q4: &Group32Int4Tensor, x: &[f32], m: usize, k: usize, y: &mut [f32]) {
     assert_eq!(w_q4.num_elements, m * k);
     assert_eq!(x.len(), k);
@@ -451,11 +763,239 @@ pub fn cpu_gemv_int4_avx2(w_q4: &Group32Int4Tensor, x: &[f32], m: usize, k: usiz
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            unsafe { cpu_gemv_int4_avx2_impl(w_q4, x, m, k, y) };
+            let groups_per_row = k / GROUP_SIZE;
+            let mut x_sums_stack = [0.0f32; 256];
+            let mut x_sums_heap;
+            let x_group_sums: &mut [f32] = if groups_per_row <= 256 {
+                &mut x_sums_stack[..groups_per_row]
+            } else {
+                x_sums_heap = vec![0.0f32; groups_per_row];
+                &mut x_sums_heap
+            };
+            unsafe { precompute_x_group_sums_avx2(x, groups_per_row, x_group_sums) };
+
+            if m * k >= 262_144 && m >= 64 {
+                let pool = GemvPool::global();
+                let workers = pool.num_threads.min(m / 16);
+                if workers > 1 {
+                    if let Ok(_serial) = pool.call_lock.try_lock() {
+                        let mut rows_per = m.div_ceil(workers);
+                        let rem4 = rows_per % 4;
+                        if rem4 != 0 {
+                            rows_per += 4 - rem4;
+                        }
+                        let active_workers = m.div_ceil(rows_per).max(1);
+                        if active_workers > 1 {
+                            {
+                                let mut st = pool.state.lock().unwrap();
+                                let next_gen = st.0.gen + 1;
+                                st.0 = GemvJob {
+                                    gen: next_gen,
+                                    w_q4_addr: w_q4 as *const Group32Int4Tensor as usize,
+                                    x_addr: x.as_ptr() as usize,
+                                    x_len: x.len(),
+                                    x_sums_addr: x_group_sums.as_ptr() as usize,
+                                    x_sums_len: x_group_sums.len(),
+                                    groups_per_row,
+                                    y_addr: y.as_mut_ptr() as usize,
+                                    m,
+                                    rows_per,
+                                    active_workers,
+                                };
+                                st.1 = active_workers - 1;
+                                pool.work_cvar.notify_all();
+                            }
+                            let take0 = m.min(rows_per);
+                            unsafe {
+                                cpu_gemv_int4_avx2_rows(
+                                    w_q4,
+                                    x,
+                                    x_group_sums,
+                                    groups_per_row,
+                                    0,
+                                    &mut y[..take0],
+                                );
+                            }
+                            let mut st = pool.state.lock().unwrap();
+                            while st.1 > 0 {
+                                st = pool.done_cvar.wait(st).unwrap();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                cpu_gemv_int4_avx2_rows(w_q4, x, x_group_sums, groups_per_row, 0, y);
+            }
             return;
         }
     }
     cpu_gemv_int4_scalar(w_q4, x, m, k, y);
+}
+
+/// Scalar reference / fallback for Multi-Token Batched Fused INT4 GEMM (`y_batch[b, m] = W_q4[m, k] * x_batch[b, k]`).
+pub fn cpu_gemm_int4_batch_scalar(
+    w_q4: &Group32Int4Tensor,
+    x_batch: &[f32],
+    batch_b: usize,
+    m: usize,
+    k: usize,
+    y_batch: &mut [f32],
+) {
+    assert_eq!(x_batch.len(), batch_b * k);
+    assert_eq!(y_batch.len(), batch_b * m);
+    for b in 0..batch_b {
+        cpu_gemv_int4_scalar(
+            w_q4,
+            &x_batch[b * k..(b + 1) * k],
+            m,
+            k,
+            &mut y_batch[b * m..(b + 1) * m],
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cpu_gemm_int4_batch_chunk_avx2(
+    w_q4: &Group32Int4Tensor,
+    x_chunk: &[f32],
+    x_chunk_sums: &[f32],
+    b_cnt: usize,
+    m: usize,
+    k: usize,
+    y_chunk: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+
+    let groups_per_row = k / GROUP_SIZE;
+    let shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    let mask_0f = _mm256_set1_epi32(0x0F);
+
+    let q4_ptr = w_q4.packed_q4.as_ptr();
+    let meta_ptr = w_q4.packed_meta.as_ptr();
+    let sp_ptr = w_q4.super_params.as_ptr();
+    let x_base = x_chunk.as_ptr();
+
+    for row in 0..m {
+        let s_min = *sp_ptr.add(row * 2);
+        let step = *sp_ptr.add(row * 2 + 1);
+        let scale_step = step * (1.0 / 15.0);
+        let row_g_base = row * groups_per_row;
+
+        let mut vaccs = [_mm256_setzero_ps(); GEMM_INT4_BATCH_MAX_B];
+        let mut maccs = [0.0f32; GEMM_INT4_BATCH_MAX_B];
+
+        // Unpack `W_q4` ONCE in YMM registers and dot against all `b_cnt <= 8` token vectors!
+        for cg in 0..groups_per_row {
+            let g = row_g_base + cg;
+            let pair = *meta_ptr.add(g >> 1);
+            let pm = if (g & 1) == 0 {
+                pair & 0xFFFF
+            } else {
+                pair >> 16
+            };
+            let g_scale_v = _mm256_set1_ps(((pm & 0xFF) as f32) * scale_step);
+            let g_min = ((pm >> 8) as f32).mul_add(step, s_min);
+
+            let wp = q4_ptr.add(g * 4);
+            let q0 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp as i32), shifts),
+                mask_0f,
+            ));
+            let q1 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(1) as i32), shifts),
+                mask_0f,
+            ));
+            let q2 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(2) as i32), shifts),
+                mask_0f,
+            ));
+            let q3 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(*wp.add(3) as i32), shifts),
+                mask_0f,
+            ));
+
+            let col_off = cg * 32;
+            for bi in 0..b_cnt {
+                let xp = x_base.add(bi * k + col_off);
+                let p01 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xp.add(8)), _mm256_mul_ps(q0, _mm256_loadu_ps(xp)));
+                let p23 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xp.add(24)), _mm256_mul_ps(q2, _mm256_loadu_ps(xp.add(16))));
+                vaccs[bi] = _mm256_fmadd_ps(g_scale_v, _mm256_add_ps(p01, p23), vaccs[bi]);
+                maccs[bi] = g_min.mul_add(*x_chunk_sums.get_unchecked(bi * groups_per_row + cg), maccs[bi]);
+            }
+        }
+
+        for bi in 0..b_cnt {
+            *y_chunk.get_unchecked_mut(bi * m + row) = hsum256_ps(vaccs[bi]) + maccs[bi];
+        }
+    }
+}
+
+/// Multi-Token Batched CPU AVX2+FMA3 Fused INT4 GEMM (`y_batch[b, m] = dequant_reg(W_q4)[m, k] * x_batch[b, k]`).
+/// Reads `W_q4` from DRAM once per 8-token slice instead of `B` separate GEMV sweeps!
+pub fn cpu_gemm_int4_batch_avx2(
+    w_q4: &Group32Int4Tensor,
+    x_batch: &[f32],
+    batch_b: usize,
+    m: usize,
+    k: usize,
+    y_batch: &mut [f32],
+) {
+    assert_eq!(w_q4.num_elements, m * k);
+    assert_eq!(x_batch.len(), batch_b * k);
+    assert_eq!(y_batch.len(), batch_b * m);
+    assert_eq!(k % GROUP_SIZE, 0);
+    if batch_b == 0 {
+        return;
+    }
+    if batch_b == 1 {
+        cpu_gemv_int4_avx2(w_q4, x_batch, m, k, y_batch);
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let gpr = k / GROUP_SIZE;
+            let mut sums_stack = [0.0f32; GEMM_INT4_BATCH_MAX_B * 128];
+            let mut sums_heap;
+            let sums: &mut [f32] = if gpr <= 128 {
+                &mut sums_stack[..GEMM_INT4_BATCH_MAX_B * gpr]
+            } else {
+                sums_heap = vec![0.0f32; GEMM_INT4_BATCH_MAX_B * gpr];
+                &mut sums_heap
+            };
+            let mut b0 = 0usize;
+            while b0 < batch_b {
+                let b_cnt = (batch_b - b0).min(GEMM_INT4_BATCH_MAX_B);
+                for bi in 0..b_cnt {
+                    unsafe {
+                        precompute_x_group_sums_avx2(
+                            &x_batch[(b0 + bi) * k..(b0 + bi + 1) * k],
+                            gpr,
+                            &mut sums[bi * gpr..(bi + 1) * gpr],
+                        );
+                    }
+                }
+                unsafe {
+                    cpu_gemm_int4_batch_chunk_avx2(
+                        w_q4,
+                        &x_batch[b0 * k..(b0 + b_cnt) * k],
+                        &sums[..b_cnt * gpr],
+                        b_cnt,
+                        m,
+                        k,
+                        &mut y_batch[b0 * m..(b0 + b_cnt) * m],
+                    );
+                }
+                b0 += b_cnt;
+            }
+            return;
+        }
+    }
+    cpu_gemm_int4_batch_scalar(w_q4, x_batch, batch_b, m, k, y_batch);
 }
 
 /// Measured telemetry for a single GEMV kernel execution mode.

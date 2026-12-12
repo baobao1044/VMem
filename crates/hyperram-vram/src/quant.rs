@@ -183,6 +183,175 @@ impl Group32Int4Tensor {
         }
     }
 
+    /// Zero-loss row concatenation of `[m_0, k], [m_1, k], ...` `Group32Int4Tensor` matrices
+    /// (`groups_per_super == k / 32`) into a single fused `[sum(m_i), k]` matrix (e.g. `W_qkv`, `W_gate_up`).
+    pub fn concat_rows(parts: &[&Self], k: usize) -> Self {
+        assert!(!parts.is_empty());
+        assert_eq!(k % GROUP_SIZE, 0);
+        let gpr = k / GROUP_SIZE;
+        let total_elems: usize = parts.iter().map(|p| p.num_elements).sum();
+        let total_groups = total_elems / GROUP_SIZE;
+
+        let mut packed_q4 = Vec::with_capacity(total_groups * U32_PER_GROUP);
+        let mut super_params = Vec::with_capacity((total_elems / k) * 2);
+        let mut packed_meta = vec![0u32; total_groups.div_ceil(2)];
+
+        let mut dst_g = 0usize;
+        for p in parts {
+            assert_eq!(p.groups_per_super, gpr);
+            packed_q4.extend_from_slice(&p.packed_q4);
+            super_params.extend_from_slice(&p.super_params);
+            if gpr % 2 == 0 && dst_g % 2 == 0 {
+                let word_start = dst_g >> 1;
+                let word_cnt = p.num_groups >> 1;
+                packed_meta[word_start..word_start + word_cnt]
+                    .copy_from_slice(&p.packed_meta[..word_cnt]);
+                dst_g += p.num_groups;
+            } else {
+                for lg in 0..p.num_groups {
+                    let pair = p.packed_meta[lg >> 1];
+                    let pm = if (lg & 1) == 0 {
+                        pair & 0xFFFF
+                    } else {
+                        pair >> 16
+                    };
+                    if (dst_g & 1) == 0 {
+                        packed_meta[dst_g >> 1] |= pm;
+                    } else {
+                        packed_meta[dst_g >> 1] |= pm << 16;
+                    }
+                    dst_g += 1;
+                }
+            }
+        }
+
+        Self {
+            num_elements: total_elems,
+            num_groups: total_groups,
+            packed_q4,
+            packed_meta,
+            super_params,
+            groups_per_super: gpr,
+        }
+    }
+
+    /// Zero-allocation in-place variant of [`Self::quantize_kv_heads`] that reuses existing buffer capacities.
+    pub fn quantize_kv_heads_into(
+        &mut self,
+        data: &[f32],
+        num_kv_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        page_tokens: usize,
+    ) -> usize {
+        assert_eq!(data.len(), num_kv_heads * seq_len * head_dim);
+        assert!(head_dim >= GROUP_SIZE && head_dim % GROUP_SIZE == 0);
+        assert!(page_tokens >= 1);
+
+        let num_elements = data.len();
+        let num_groups = num_elements / GROUP_SIZE;
+        let groups_per_tok = head_dim / GROUP_SIZE;
+        let pages_per_head = seq_len.div_ceil(page_tokens);
+
+        self.num_elements = num_elements;
+        self.num_groups = num_groups;
+        self.groups_per_super = page_tokens * groups_per_tok;
+
+        self.packed_q4.clear();
+        self.packed_q4.resize(num_groups * U32_PER_GROUP, 0u32);
+        self.packed_meta.clear();
+        self.packed_meta.resize(num_groups.div_ceil(2), 0u32);
+        self.super_params.clear();
+        self.super_params.reserve(num_kv_heads * pages_per_head * 2);
+
+        for h in 0..num_kv_heads {
+            let head_elem_base = h * seq_len * head_dim;
+            let head_grp_base = h * seq_len * groups_per_tok;
+
+            for p in 0..pages_per_head {
+                let tok_start = p * page_tokens;
+                let tok_end = (tok_start + page_tokens).min(seq_len);
+                let slice = &data
+                    [head_elem_base + tok_start * head_dim..head_elem_base + tok_end * head_dim];
+
+                let mut s_min = f32::INFINITY;
+                let mut s_max = f32::NEG_INFINITY;
+                for &v in slice {
+                    if v < s_min {
+                        s_min = v;
+                    }
+                    if v > s_max {
+                        s_max = v;
+                    }
+                }
+                if !s_min.is_finite() || !s_max.is_finite() {
+                    s_min = 0.0;
+                    s_max = 0.0;
+                }
+                let s_span = (s_max - s_min).max(0.0);
+                let step = if s_span > 1e-30 { s_span / 254.0 } else { 0.0 };
+                self.super_params.push(s_min);
+                self.super_params.push(step);
+
+                let g_start = head_grp_base + tok_start * groups_per_tok;
+                let g_end = head_grp_base + tok_end * groups_per_tok;
+                for g in g_start..g_end {
+                    let grp = &data[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
+                    let mut g_min = f32::INFINITY;
+                    let mut g_max = f32::NEG_INFINITY;
+                    for &v in grp {
+                        if v < g_min {
+                            g_min = v;
+                        }
+                        if v > g_max {
+                            g_max = v;
+                        }
+                    }
+
+                    let (q_scale_u8, q_min_u8, g_min_hat, g_scale_hat) = if step == 0.0 {
+                        (0u8, 0u8, s_min, 0.0f32)
+                    } else {
+                        let q_min = (((g_min - s_min) / step).floor().clamp(0.0, 254.0)) as u8;
+                        let min_hat = s_min + (q_min as f32) * step;
+                        let needed_span = (g_max - min_hat).max(0.0);
+                        let q_scale = ((needed_span / step).ceil().clamp(0.0, 255.0)) as u8;
+                        let scale_hat = (q_scale as f32) * (step * (1.0 / 15.0));
+                        (q_scale, q_min, min_hat, scale_hat)
+                    };
+
+                    let meta_u16 = (q_scale_u8 as u32) | ((q_min_u8 as u32) << 8);
+                    if (g & 1) == 0 {
+                        self.packed_meta[g >> 1] |= meta_u16;
+                    } else {
+                        self.packed_meta[g >> 1] |= meta_u16 << 16;
+                    }
+
+                    let inv_scale = if g_scale_hat > 1e-30 {
+                        1.0 / g_scale_hat
+                    } else {
+                        0.0
+                    };
+
+                    for w_idx in 0..U32_PER_GROUP {
+                        let mut word = 0u32;
+                        let base = w_idx * 8;
+                        for lane in 0..8 {
+                            let v = grp[base + lane];
+                            let q = if inv_scale == 0.0 {
+                                0u32
+                            } else {
+                                ((v - g_min_hat) * inv_scale).round().clamp(0.0, 15.0) as u32
+                            };
+                            word |= q << (lane * 4);
+                        }
+                        self.packed_q4[g * U32_PER_GROUP + w_idx] = word;
+                    }
+                }
+            }
+        }
+        pages_per_head
+    }
+
     /// Quantizes `[num_heads, seq_len, head_dim]` KV-Cache tensor with per-(head, `page_tokens`)
     /// super-parameters so each head's pages remain contiguous even when `seq_len % page_tokens != 0`.
     pub fn quantize_kv_heads(

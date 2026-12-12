@@ -839,6 +839,74 @@ impl GpuContext {
             raw: raw_event,
         })
     }
+
+    /// Enqueues a 1D NDRange kernel on the in-order queue with zero `cl_event` allocation/profiling overhead.
+    pub fn enqueue_1d_fast(
+        &self,
+        kernel: &ClKernelGuard,
+        global_work_size: usize,
+        local_work_size: usize,
+    ) -> Result<(), String> {
+        let st = unsafe {
+            (self.api.enqueue_nd_range_kernel)(
+                self.queue,
+                kernel.raw,
+                1,
+                null(),
+                &global_work_size,
+                &local_work_size,
+                0,
+                null(),
+                null_mut(),
+            )
+        };
+        if st != 0 {
+            let _ = self.finish();
+        }
+        check_cl(st, "clEnqueueNDRangeKernel(fast)")
+    }
+
+    /// Non-blocking (`CL_FALSE`) host-to-VRAM sub-buffer write pipelined onto this in-order command queue.
+    ///
+    /// # Safety
+    /// Caller must ensure `data` remains valid and unmodified until a subsequent blocking `read_buffer`
+    /// or `finish()` completes on this in-order `GpuContext`.
+    pub unsafe fn write_buffer_offset_async<T: Copy>(
+        &self,
+        buf: &ClBuffer<T>,
+        elem_offset: usize,
+        data: &[T],
+    ) -> Result<(), String> {
+        if elem_offset.saturating_add(data.len()) > buf.len {
+            let _ = self.finish();
+            return Err(format!(
+                "write_buffer_offset_async range {}..{} exceeds buffer capacity {}",
+                elem_offset,
+                elem_offset + data.len(),
+                buf.len
+            ));
+        }
+        let bytes = data.len() * size_of::<T>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let byte_offset = elem_offset * size_of::<T>();
+        let st = (self.api.enqueue_write_buffer)(
+            self.queue,
+            buf.raw,
+            0, // CL_FALSE: pipelined into in-order command buffer without WDDM round-trip stall!
+            byte_offset,
+            bytes,
+            data.as_ptr() as *const c_void,
+            0,
+            null(),
+            null_mut(),
+        );
+        if st != 0 {
+            let _ = self.finish();
+        }
+        check_cl(st, "clEnqueueWriteBuffer(async)")
+    }
 }
 
 impl Drop for GpuContext {

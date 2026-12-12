@@ -24,12 +24,14 @@ pub mod opencl;
 pub mod quant;
 
 pub use gemv::{
-    cpu_gemv_fp32_reference, cpu_gemv_int4_avx2, cpu_gemv_int4_scalar, run_gemv_suite,
-    run_gpu_gemv_comparison, GemvModeMetrics, GemvSuiteReport, GpuGemvReport,
-    GEMV_INT4_ROWS_PER_WORKGROUP, GEMV_OPENCL_SOURCE,
+    cpu_gemm_int4_batch_avx2, cpu_gemm_int4_batch_scalar, cpu_gemv_fp32_reference,
+    cpu_gemv_int4_avx2, cpu_gemv_int4_scalar, run_gemv_suite, run_gpu_gemv_comparison,
+    GemvModeMetrics, GemvSuiteReport, GpuGemvReport, GEMM_INT4_BATCH_MAX_B,
+    GEMM_INT4_BATCH_ROWS_PER_WORKGROUP, GEMV_INT4_ROWS_PER_WORKGROUP, GEMV_OPENCL_SOURCE,
 };
 pub use kv_cache::{
-    cpu_attention_fp32_reference, cpu_attention_kv_int4_avx2, cpu_attention_kv_int4_scalar,
+    cpu_attention_fp32_reference, cpu_attention_kv_int4_avx2,
+    cpu_attention_kv_int4_causal_batch_avx2, cpu_attention_kv_int4_scalar,
     run_gpu_kv_attention_comparison, run_kv_attention_suite, GpuKvAttentionReport,
     KvAttentionModeMetrics, KvAttentionSuiteReport, KvContextCapacity,
     KV_ATTENTION_OPENCL_SOURCE, KV_PAGE_SHIFT, KV_PAGE_TOKENS,
@@ -421,6 +423,85 @@ mod tests {
             for g in &edge_rep.gpu_reports {
                 assert!(g.gpu_fp32_kv.cosine_sim_vs_fp32 > 0.99999);
                 assert!(g.gpu_hypervram_int4_kv.cosine_sim_vs_fp32 > 0.998);
+            }
+        }
+    }
+
+    #[test]
+    fn test_05_batched_int4_gemm_and_concat_rows_parity() {
+        let m = 256usize;
+        let k = 512usize;
+        let w = generate_llm_tensor(m * k, 0x2026_B47C_0001, 0.25);
+        let q_top = Group32Int4Tensor::quantize(&w[..128 * k], k);
+        let q_bot = Group32Int4Tensor::quantize(&w[128 * k..], k);
+        let q_cat = Group32Int4Tensor::concat_rows(&[&q_top, &q_bot], k);
+
+        for b_sz in [1usize, 3, 8] {
+            let x_batch = generate_llm_tensor(b_sz * k, 0x2026_B47C_0010 + b_sz as u64, 0.5);
+            let mut ref_out = vec![0.0f32; b_sz * m];
+            for bi in 0..b_sz {
+                let x = &x_batch[bi * k..(bi + 1) * k];
+                cpu_gemv_int4_avx2(&q_top, x, 128, k, &mut ref_out[bi * m..bi * m + 128]);
+                cpu_gemv_int4_avx2(&q_bot, x, 128, k, &mut ref_out[bi * m + 128..(bi + 1) * m]);
+            }
+
+            let mut avx_batch = vec![0.0f32; b_sz * m];
+            cpu_gemm_int4_batch_avx2(&q_cat, &x_batch, b_sz, m, k, &mut avx_batch);
+            assert!(
+                max_abs_error(&ref_out, &avx_batch) < 1e-4,
+                "AVX2 batched GEMM mismatch at B={b_sz}"
+            );
+
+            let mut sc_batch = vec![0.0f32; b_sz * m];
+            cpu_gemm_int4_batch_scalar(&q_cat, &x_batch, b_sz, m, k, &mut sc_batch);
+            assert!(
+                max_abs_error(&ref_out, &sc_batch) < 1e-4,
+                "Scalar batched GEMM mismatch at B={b_sz}"
+            );
+
+            for gpu in &list_opencl_gpus() {
+                let ctx = GpuContext::new(gpu).unwrap();
+                let prog = ctx.build_program(GEMV_OPENCL_SOURCE, "-cl-mad-enable").unwrap();
+                let kern = prog.create_kernel("gemm_int4_batch_fused_kernel").unwrap();
+                let d_q4 = ctx
+                    .upload_slice(opencl::CL_MEM_READ_ONLY, &q_cat.packed_q4)
+                    .unwrap();
+                let d_m = ctx
+                    .upload_slice(opencl::CL_MEM_READ_ONLY, &q_cat.packed_meta)
+                    .unwrap();
+                let d_s = ctx
+                    .upload_slice(opencl::CL_MEM_READ_ONLY, &q_cat.super_params)
+                    .unwrap();
+                let d_x = ctx
+                    .upload_slice(opencl::CL_MEM_READ_ONLY, &x_batch)
+                    .unwrap();
+                let d_y = ctx
+                    .alloc_buffer::<f32>(opencl::CL_MEM_WRITE_ONLY, b_sz * m)
+                    .unwrap();
+                let groups_per_row = (k / GROUP_SIZE) as u32;
+                let m_u32 = m as u32;
+                let b_u32 = b_sz as u32;
+                kern.set_arg_buffer(0, &d_q4).unwrap();
+                kern.set_arg_buffer(1, &d_m).unwrap();
+                kern.set_arg_buffer(2, &d_s).unwrap();
+                kern.set_arg_buffer(3, &d_x).unwrap();
+                kern.set_arg_buffer(4, &d_y).unwrap();
+                kern.set_arg_val(5, m_u32).unwrap();
+                kern.set_arg_val(6, groups_per_row).unwrap();
+                kern.set_arg_val(7, b_u32).unwrap();
+                let local_ws = 128usize;
+                let rows_per_wg = GEMM_INT4_BATCH_ROWS_PER_WORKGROUP;
+                let global_ws = m.div_ceil(rows_per_wg) * local_ws;
+                let ev = ctx.enqueue_1d(&kern, global_ws, local_ws).unwrap();
+                ev.wait().unwrap();
+                let mut gpu_out = vec![0.0f32; b_sz * m];
+                ctx.read_buffer(&d_y, &mut gpu_out).unwrap();
+                let err = max_abs_error(&ref_out, &gpu_out);
+                assert!(
+                    err < 1e-3,
+                    "GPU `{}` batched INT4 GEMM mismatch at B={b_sz}: {err}",
+                    gpu.device_name
+                );
             }
         }
     }

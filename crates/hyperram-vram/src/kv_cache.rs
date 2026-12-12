@@ -414,6 +414,208 @@ __kernel void flash_decode_kv_int4_kernel(
         out[q_h * head_dim + lid + 128u] = acc1 * inv_l;
     }
 }
+
+// Batched Causal Multi-Query Append-Only INT4 KV-Cache Flash-Decoding (`b_len >= 1` tokens in 1 launch!).
+// Workgroup `wg = bi * num_q_heads + q_h` evaluates query `(bi, q_h)` over causal prefix `0 .. base_pos + bi + 1`
+// with fixed head stride `kv_cap` and per-token-head super-parameters (`100.000%` future-token causal invariance!).
+__kernel void flash_decode_kv_int4_causal_batch_kernel(
+    __global const float* restrict q_batch,
+    __global const uint4* restrict k_q4_u4,
+    __global const uint* restrict k_meta,
+    __global const float2* restrict k_super,
+    __global const uint* restrict v_q4_u32,
+    __global const uint* restrict v_meta,
+    __global const float2* restrict v_super,
+    __global float* restrict out_batch,
+    const uint base_pos,
+    const uint kv_cap,
+    const uint num_q_heads,
+    const uint head_dim,
+    const uint gqa_ratio,
+    const float inv_sqrt_d
+) {
+    const uint lid = (uint)get_local_id(0);
+    const uint wg = (uint)get_group_id(0);
+    const uint bi = wg / num_q_heads;
+    const uint q_h = wg - bi * num_q_heads;
+    const uint kv_h = q_h / gqa_ratio;
+    const uint seq_len = base_pos + bi + 1u;
+    const uint groups_per_tok = head_dim >> 5;
+    const uint words_per_tok = head_dim >> 3;
+
+    __local float q_local[264];
+    __local float q_gsum[8];
+    __local float scores[1024];
+    __local float scratch[256];
+
+    for (uint d = lid; d < head_dim; d += 128u) {
+        q_local[(d >> 5) * 33u + (d & 31u)] = q_batch[wg * head_dim + d];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < groups_per_tok) {
+        float gs = 0.0f;
+        uint base = lid * 33u;
+        for (uint j = 0u; j < 32u; ++j) {
+            gs += q_local[base + j];
+        }
+        q_gsum[lid] = gs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float m_prev = -1.0e30f;
+    float l_prev = 0.0f;
+    const uint kv_head_base = kv_h * kv_cap;
+
+    for (uint t_base = 0u; t_base < seq_len; t_base += 1024u) {
+        const uint rem = seq_len - t_base;
+        const uint tile_len = (rem < 1024u) ? rem : 1024u;
+
+        if (groups_per_tok == 4u) {
+            const uint tok_lane = lid >> 2;
+            const uint grp_lane = lid & 3u;
+            __local const float* qp = &q_local[grp_lane * 33u];
+            const float qg_val = q_gsum[grp_lane];
+            for (uint i_base = 0u; i_base < tile_len; i_base += 32u) {
+                const uint i = i_base + tok_lane;
+                const uint s_off = ((i_base >> 5) & 1u) * 128u;
+                float part = 0.0f;
+                if (i < tile_len) {
+                    const uint tok_slot = kv_head_base + t_base + i;
+                    const float2 sp = k_super[tok_slot];
+                    const uint g = tok_slot * 4u + grp_lane;
+                    const uint4 kw = k_q4_u4[g];
+                    const uint pair = k_meta[g >> 1];
+                    const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                    const float g_scale = (float)(pm & 0xFFu) * (sp.y * (1.0f / 15.0f));
+                    const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
+                    const float sum_qk = kv_dot_u32_q4(kw.x, qp)
+                                       + kv_dot_u32_q4(kw.y, qp + 8)
+                                       + kv_dot_u32_q4(kw.z, qp + 16)
+                                       + kv_dot_u32_q4(kw.w, qp + 24);
+                    part = mad(g_scale, sum_qk, g_min * qg_val);
+                }
+                scratch[s_off + lid] = part;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (grp_lane == 0u && i < tile_len) {
+                    const uint sb = s_off + lid;
+                    scores[i] = (scratch[sb] + scratch[sb + 1u] + scratch[sb + 2u] + scratch[sb + 3u]) * inv_sqrt_d;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        } else {
+            for (uint i = lid; i < tile_len; i += 128u) {
+                const uint tok_slot = kv_head_base + t_base + i;
+                const float2 sp = k_super[tok_slot];
+                const float scale_step = sp.y * (1.0f / 15.0f);
+                const uint g_tok = tok_slot * groups_per_tok;
+                float dot_acc = 0.0f;
+                for (uint cg = 0u; cg < groups_per_tok; ++cg) {
+                    const uint g = g_tok + cg;
+                    const uint4 kw = k_q4_u4[g];
+                    const uint pair = k_meta[g >> 1];
+                    const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                    const float g_scale = (float)(pm & 0xFFu) * scale_step;
+                    const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
+                    __local const float* qp = &q_local[cg * 33u];
+                    const float sum_qk = kv_dot_u32_q4(kw.x, qp)
+                                       + kv_dot_u32_q4(kw.y, qp + 8)
+                                       + kv_dot_u32_q4(kw.z, qp + 16)
+                                       + kv_dot_u32_q4(kw.w, qp + 24);
+                    dot_acc = mad(g_scale, sum_qk, mad(g_min, q_gsum[cg], dot_acc));
+                }
+                scores[i] = dot_acc * inv_sqrt_d;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float local_max = -1.0e30f;
+        for (uint i = lid; i < tile_len; i += 128u) {
+            local_max = fmax(local_max, scores[i]);
+        }
+        scratch[lid] = local_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                scratch[lid] = fmax(scratch[lid], scratch[lid + s]);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const float m_tile = scratch[0];
+        const float m_new = fmax(m_prev, m_tile);
+        const float alpha = (l_prev == 0.0f) ? 0.0f : exp(m_prev - m_new);
+
+        float local_sum = 0.0f;
+        for (uint i = lid; i < tile_len; i += 128u) {
+            float p = exp(scores[i] - m_new);
+            scores[i] = p;
+            local_sum += p;
+        }
+        scratch[lid] = local_sum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                scratch[lid] += scratch[lid + s];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const float l_tile = scratch[0];
+        const float l_new = mad(l_prev, alpha, l_tile);
+
+        acc0 *= alpha;
+        acc1 *= alpha;
+
+        if (lid < head_dim) {
+            const uint grp_d = lid >> 5;
+            const uint word_d = lid >> 3;
+            const uint shift_d = (lid & 7u) * 4u;
+            for (uint i = 0u; i < tile_len; ++i) {
+                const float prob = scores[i];
+                const uint tok_slot = kv_head_base + t_base + i;
+                const float2 vsp = v_super[tok_slot];
+                const uint g = tok_slot * groups_per_tok + grp_d;
+                const uint pair = v_meta[g >> 1];
+                const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                const float v_scale = (float)(pm & 0xFFu) * (vsp.y * (1.0f / 15.0f));
+                const float v_min = mad((float)(pm >> 8), vsp.y, vsp.x);
+                const uint nib = (v_q4_u32[tok_slot * words_per_tok + word_d] >> shift_d) & 0xFu;
+                acc0 = mad(prob, mad((float)nib, v_scale, v_min), acc0);
+            }
+        }
+        if (lid + 128u < head_dim) {
+            const uint d_hi = lid + 128u;
+            const uint grp_d = d_hi >> 5;
+            const uint word_d = d_hi >> 3;
+            const uint shift_d = (d_hi & 7u) * 4u;
+            for (uint i = 0u; i < tile_len; ++i) {
+                const float prob = scores[i];
+                const uint tok_slot = kv_head_base + t_base + i;
+                const float2 vsp = v_super[tok_slot];
+                const uint g = tok_slot * groups_per_tok + grp_d;
+                const uint pair = v_meta[g >> 1];
+                const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                const float v_scale = (float)(pm & 0xFFu) * (vsp.y * (1.0f / 15.0f));
+                const float v_min = mad((float)(pm >> 8), vsp.y, vsp.x);
+                const uint nib = (v_q4_u32[tok_slot * words_per_tok + word_d] >> shift_d) & 0xFu;
+                acc1 = mad(prob, mad((float)nib, v_scale, v_min), acc1);
+            }
+        }
+
+        m_prev = m_new;
+        l_prev = l_new;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+    if (lid < head_dim) {
+        out_batch[wg * head_dim + lid] = acc0 * inv_l;
+    }
+    if (lid + 128u < head_dim) {
+        out_batch[wg * head_dim + lid + 128u] = acc1 * inv_l;
+    }
+}
 "#;
 
 /// Exact FP32 ground-truth Multi-Head / Grouped-Query Attention (`Q`: `[num_q_heads, head_dim]`,
@@ -784,6 +986,311 @@ pub fn cpu_attention_kv_int4_avx2(
         head_dim,
         out,
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cpu_attention_kv_int4_causal_batch_avx2_impl(
+    q_batch: &[f32],
+    k_q4: &[u32],
+    k_meta: &[u32],
+    k_super: &[f32],
+    v_q4: &[u32],
+    v_meta: &[u32],
+    v_super: &[f32],
+    base_pos: usize,
+    b_len: usize,
+    kv_cap: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    out_batch: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let groups_per_tok = head_dim / GROUP_SIZE;
+    let q_dim = num_q_heads * head_dim;
+    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+    let max_seq = base_pos + b_len;
+
+    let shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    let mask_0f = _mm256_set1_epi32(0x0F);
+
+    let mut scores_stack = [0.0f32; 512];
+    let mut scores_heap;
+    let scores: &mut [f32] = if max_seq <= 512 {
+        &mut scores_stack[..max_seq]
+    } else {
+        scores_heap = vec![0.0f32; max_seq];
+        &mut scores_heap
+    };
+    let mut q_gsum = [0.0f32; 8];
+
+    let k_q4_ptr = k_q4.as_ptr();
+    let k_meta_ptr = k_meta.as_ptr();
+    let k_sp_ptr = k_super.as_ptr();
+    let v_q4_ptr = v_q4.as_ptr();
+    let v_meta_ptr = v_meta.as_ptr();
+    let v_sp_ptr = v_super.as_ptr();
+
+    for bi in 0..b_len {
+        let seq_len = base_pos + bi + 1;
+        let q_row = q_batch.as_ptr().add(bi * q_dim);
+        let out_row = out_batch.as_mut_ptr().add(bi * q_dim);
+
+        for q_h in 0..num_q_heads {
+            let kv_h = q_h / gqa_ratio;
+            let kv_head_base = kv_h * kv_cap;
+            let q_ptr = q_row.add(q_h * head_dim);
+
+            for cg in 0..groups_per_tok {
+                let qp = q_ptr.add(cg * 32);
+                let s256 = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_loadu_ps(qp), _mm256_loadu_ps(qp.add(8))),
+                    _mm256_add_ps(_mm256_loadu_ps(qp.add(16)), _mm256_loadu_ps(qp.add(24))),
+                );
+                q_gsum[cg] = hsum256_ps(s256);
+            }
+
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                let tok_slot = kv_head_base + t;
+                let s_min = *k_sp_ptr.add(tok_slot * 2);
+                let step = *k_sp_ptr.add(tok_slot * 2 + 1);
+                let scale_step = step * (1.0 / 15.0);
+                let g_tok = tok_slot * groups_per_tok;
+
+                let mut dot_v = _mm256_setzero_ps();
+                let mut m_dot = 0.0f32;
+                for cg in 0..groups_per_tok {
+                    let g = g_tok + cg;
+                    let pair = *k_meta_ptr.add(g >> 1);
+                    let pm = if (g & 1) == 0 {
+                        pair & 0xFFFF
+                    } else {
+                        pair >> 16
+                    };
+                    let g_scale = ((pm & 0xFF) as f32) * scale_step;
+                    let g_min = ((pm >> 8) as f32).mul_add(step, s_min);
+                    m_dot = g_min.mul_add(q_gsum[cg], m_dot);
+
+                    let kw = k_q4_ptr.add(g * 4);
+                    let qp = q_ptr.add(cg * 32);
+                    let n0 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*kw as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n1 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*kw.add(1) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n2 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*kw.add(2) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n3 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*kw.add(3) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let p01 = _mm256_fmadd_ps(n1, _mm256_loadu_ps(qp.add(8)), _mm256_mul_ps(n0, _mm256_loadu_ps(qp)));
+                    let p23 = _mm256_fmadd_ps(n3, _mm256_loadu_ps(qp.add(24)), _mm256_mul_ps(n2, _mm256_loadu_ps(qp.add(16))));
+                    dot_v = _mm256_fmadd_ps(_mm256_set1_ps(g_scale), _mm256_add_ps(p01, p23), dot_v);
+                }
+
+                let s = (hsum256_ps(dot_v) + m_dot) * inv_sqrt_d;
+                *scores.get_unchecked_mut(t) = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+
+            let mut sum_exp = 0.0f32;
+            for t in 0..seq_len {
+                let p = (*scores.get_unchecked(t) - max_s).exp();
+                *scores.get_unchecked_mut(t) = p;
+                sum_exp += p;
+            }
+            let inv_sum_v = _mm256_set1_ps(if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 });
+
+            let out_ptr = out_row.add(q_h * head_dim);
+            // Accumulate each 32-dim group entirely in 4 YMM registers (`0` intermediate stores across `seq_len`!)
+            // and normalize once at the end (`o * inv_sum_v`), matching GPU Flash-Decoding online softmax!
+            for cg in 0..groups_per_tok {
+                let mut o0 = _mm256_setzero_ps();
+                let mut o1 = _mm256_setzero_ps();
+                let mut o2 = _mm256_setzero_ps();
+                let mut o3 = _mm256_setzero_ps();
+
+                for t in 0..seq_len {
+                    let prob_v = _mm256_set1_ps(*scores.get_unchecked(t));
+                    let tok_slot = kv_head_base + t;
+                    let s_min = *v_sp_ptr.add(tok_slot * 2);
+                    let step = *v_sp_ptr.add(tok_slot * 2 + 1);
+                    let g = tok_slot * groups_per_tok + cg;
+                    let pair = *v_meta_ptr.add(g >> 1);
+                    let pm = if (g & 1) == 0 {
+                        pair & 0xFFFF
+                    } else {
+                        pair >> 16
+                    };
+                    let v_scale = _mm256_set1_ps(((pm & 0xFF) as f32) * (step * (1.0 / 15.0)));
+                    let v_min = _mm256_set1_ps(((pm >> 8) as f32).mul_add(step, s_min));
+
+                    let vw = v_q4_ptr.add(g * 4);
+                    let n0 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*vw as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n1 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*vw.add(1) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n2 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*vw.add(2) as i32), shifts),
+                        mask_0f,
+                    ));
+                    let n3 = _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(*vw.add(3) as i32), shifts),
+                        mask_0f,
+                    ));
+
+                    o0 = _mm256_fmadd_ps(prob_v, _mm256_fmadd_ps(n0, v_scale, v_min), o0);
+                    o1 = _mm256_fmadd_ps(prob_v, _mm256_fmadd_ps(n1, v_scale, v_min), o1);
+                    o2 = _mm256_fmadd_ps(prob_v, _mm256_fmadd_ps(n2, v_scale, v_min), o2);
+                    o3 = _mm256_fmadd_ps(prob_v, _mm256_fmadd_ps(n3, v_scale, v_min), o3);
+                }
+
+                let op = out_ptr.add(cg * 32);
+                _mm256_storeu_ps(op, _mm256_mul_ps(o0, inv_sum_v));
+                _mm256_storeu_ps(op.add(8), _mm256_mul_ps(o1, inv_sum_v));
+                _mm256_storeu_ps(op.add(16), _mm256_mul_ps(o2, inv_sum_v));
+                _mm256_storeu_ps(op.add(24), _mm256_mul_ps(o3, inv_sum_v));
+            }
+        }
+    }
+}
+
+/// Batched Causal Multi-Query Append-Only INT4 KV-Cache Attention (`0` past-token re-quantization, `0` heap allocs).
+pub fn cpu_attention_kv_int4_causal_batch_avx2(
+    q_batch: &[f32],
+    k_q4: &[u32],
+    k_meta: &[u32],
+    k_super: &[f32],
+    v_q4: &[u32],
+    v_meta: &[u32],
+    v_super: &[f32],
+    base_pos: usize,
+    b_len: usize,
+    kv_cap: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    out_batch: &mut [f32],
+) {
+    let q_dim = num_q_heads * head_dim;
+    assert_eq!(q_batch.len(), b_len * q_dim);
+    assert_eq!(out_batch.len(), b_len * q_dim);
+    assert!(base_pos + b_len <= kv_cap);
+    assert!(head_dim >= GROUP_SIZE && head_dim % GROUP_SIZE == 0 && head_dim <= 256);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe {
+                cpu_attention_kv_int4_causal_batch_avx2_impl(
+                    q_batch,
+                    k_q4,
+                    k_meta,
+                    k_super,
+                    v_q4,
+                    v_meta,
+                    v_super,
+                    base_pos,
+                    b_len,
+                    kv_cap,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    out_batch,
+                );
+            }
+            return;
+        }
+    }
+
+    // Scalar fallback
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let groups_per_tok = head_dim / GROUP_SIZE;
+    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+    let mut scores = vec![0.0f32; base_pos + b_len];
+    for bi in 0..b_len {
+        let seq_len = base_pos + bi + 1;
+        for q_h in 0..num_q_heads {
+            let kv_h = q_h / gqa_ratio;
+            let q_h_slice = &q_batch[bi * q_dim + q_h * head_dim..bi * q_dim + (q_h + 1) * head_dim];
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                let tok_slot = kv_h * kv_cap + t;
+                let s_min = k_super[tok_slot * 2];
+                let step = k_super[tok_slot * 2 + 1];
+                let g_tok = tok_slot * groups_per_tok;
+                let mut dot = 0.0f32;
+                for cg in 0..groups_per_tok {
+                    let g = g_tok + cg;
+                    let pair = k_meta[g >> 1];
+                    let pm = if (g & 1) == 0 { pair & 0xFFFF } else { pair >> 16 };
+                    let g_scale = ((pm & 0xFF) as f32) * (step * (1.0 / 15.0));
+                    let g_min = ((pm >> 8) as f32).mul_add(step, s_min);
+                    for w_idx in 0..U32_PER_GROUP {
+                        let word = k_q4[g * U32_PER_GROUP + w_idx];
+                        for lane in 0..8 {
+                            let nib = ((word >> (lane * 4)) & 0xF) as f32;
+                            let kval = nib.mul_add(g_scale, g_min);
+                            dot = kval.mul_add(q_h_slice[cg * 32 + w_idx * 8 + lane], dot);
+                        }
+                    }
+                }
+                let s = dot * inv_sqrt_d;
+                scores[t] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for t in 0..seq_len {
+                let p = (scores[t] - max_s).exp();
+                scores[t] = p;
+                sum_exp += p;
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+            let out_h = &mut out_batch[bi * q_dim + q_h * head_dim..bi * q_dim + (q_h + 1) * head_dim];
+            out_h.fill(0.0);
+            for t in 0..seq_len {
+                let prob = scores[t] * inv_sum;
+                let tok_slot = kv_h * kv_cap + t;
+                let s_min = v_super[tok_slot * 2];
+                let step = v_super[tok_slot * 2 + 1];
+                let g_tok = tok_slot * groups_per_tok;
+                for cg in 0..groups_per_tok {
+                    let g = g_tok + cg;
+                    let pair = v_meta[g >> 1];
+                    let pm = if (g & 1) == 0 { pair & 0xFFFF } else { pair >> 16 };
+                    let v_scale = ((pm & 0xFF) as f32) * (step * (1.0 / 15.0));
+                    let v_min = ((pm >> 8) as f32).mul_add(step, s_min);
+                    for w_idx in 0..U32_PER_GROUP {
+                        let word = v_q4[g * U32_PER_GROUP + w_idx];
+                        for lane in 0..8 {
+                            let nib = ((word >> (lane * 4)) & 0xF) as f32;
+                            let vval = nib.mul_add(v_scale, v_min);
+                            let dst = &mut out_h[cg * 32 + w_idx * 8 + lane];
+                            *dst = prob.mul_add(vval, *dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Context-window capacity projections for `AMD Radeon (TM) 520` `2.0 GiB` VRAM (or target budget).

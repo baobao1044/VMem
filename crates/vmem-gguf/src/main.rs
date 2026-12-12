@@ -304,25 +304,37 @@ fn cmd_run_opencl(path: &PathBuf, gen_len: usize, ncmoe: usize) {
 
     let gpus = list_opencl_gpus();
     println!(
-        "Discovered OpenCL 1.2 GPUs: {} (ncmoe = {})",
+        "Discovered OpenCL 1.2 GPUs: {} (ncmoe = {}, prompt = {} tok, gen = {} tok)",
         gpus.len(),
-        ncmoe
+        ncmoe,
+        prompt.len(),
+        gen_len
     );
-    println!("| Backend Device | VRAM Weights (KiB) | CPU MoE RAM (KiB) | Prefill (tok/s) | Decode (tok/s) | Logit Cosine vs FP32 | Generated Token IDs |");
-    println!("|---|---:|---:|---:|---:|---:|---|");
+    println!("| Backend Device | VRAM (KiB) | CPU MoE (KiB) | Batched Prefill (tok/s) | Fused Decode (tok/s) | Lossless Spec-Decode (tok/s) | Logit Cosine | Generated Token IDs |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---|");
 
     for g in &gpus {
         let mut llm = OpenClMoELlm::load(&gguf, Some(g), ncmoe).expect("OpenCL LLM load failed");
         let p_only = llm.generate_greedy(&gguf, &prompt, 0).unwrap();
         let cos = cosine_similarity(&p_only.last_logits, &ref_logits);
         let rep = llm.generate_greedy(&gguf, &prompt, gen_len).unwrap();
+        let rep_spec = llm
+            .generate_greedy_speculative(&gguf, &prompt, gen_len, 6)
+            .unwrap();
+        assert_eq!(
+            rep_spec.generated_tokens, rep.generated_tokens,
+            "Lossless speculative decoding token mismatch on `{}`",
+            rep.device_name
+        );
         println!(
-            "| {} | {} | {} | {:.1} | {:.1} | {:.6} | {:?} |",
+            "| {} | {} | {} | {:.1} | {:.1} | {:.1} (`+{} drafts`) | {:.6} | {:?} |",
             rep.device_name,
             rep.vram_weights_bytes / 1024,
             rep.cpu_moe_ram_bytes / 1024,
             rep.prefill_tok_per_sec,
             rep.decode_tok_per_sec,
+            rep_spec.decode_tok_per_sec,
+            rep_spec.speculative_accepted_drafts,
             cos,
             rep.generated_tokens
         );
@@ -332,13 +344,22 @@ fn cmd_run_opencl(path: &PathBuf, gen_len: usize, ncmoe: usize) {
     let p_cpu = cpu_llm.generate_greedy(&gguf, &prompt, 0).unwrap();
     let cos_cpu = cosine_similarity(&p_cpu.last_logits, &ref_logits);
     let rep_cpu = cpu_llm.generate_greedy(&gguf, &prompt, gen_len).unwrap();
+    let rep_cpu_spec = cpu_llm
+        .generate_greedy_speculative(&gguf, &prompt, gen_len, 6)
+        .unwrap();
+    assert_eq!(
+        rep_cpu_spec.generated_tokens, rep_cpu.generated_tokens,
+        "Lossless speculative decoding token mismatch on CPU AVX2"
+    );
     println!(
-        "| {} | {} | {} | {:.1} | {:.1} | {:.6} | {:?} |",
+        "| {} | {} | {} | {:.1} | {:.1} | {:.1} (`+{} drafts`) | {:.6} | {:?} |",
         rep_cpu.device_name,
         rep_cpu.vram_weights_bytes / 1024,
         rep_cpu.cpu_moe_ram_bytes / 1024,
         rep_cpu.prefill_tok_per_sec,
         rep_cpu.decode_tok_per_sec,
+        rep_cpu_spec.decode_tok_per_sec,
+        rep_cpu_spec.speculative_accepted_drafts,
         cos_cpu,
         rep_cpu.generated_tokens
     );
@@ -357,7 +378,7 @@ fn cmd_demo_opencl() {
     println!();
     cmd_bench_engram(&s, 512, 4);
     println!();
-    cmd_run_opencl(&tmp, 12, 1); // ncmoe=1 proves 3-tier VRAM + CPU RAM MoE + SSD Engram split!
+    cmd_run_opencl(&tmp, 24, 1); // ncmoe=1 proves 3-tier VRAM + CPU RAM MoE + SSD Engram split!
     let _ = std::fs::remove_file(&tmp);
 }
 

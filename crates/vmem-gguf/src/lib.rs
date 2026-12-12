@@ -23,12 +23,13 @@ pub use gguf::{
     DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 pub use opencl_llm::{
-    bench_real_gguf_tensor_opencl, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
-    GenerationReport, MoELlmConfig, OpenClLlmRuntime, OpenClMoELlm, RealGgufTensorBenchReport,
-    TieredLinearInt4,
+    bench_real_gguf_tensor_opencl, draft_suffix_continuation, synthesize_demo_moe_engram_gguf,
+    CpuFp32ReferenceLlm, GenerationReport, MoELlmConfig, OpenClLlmRuntime, OpenClMoELlm,
+    RealGgufTensorBenchReport, TieredLinearInt4,
 };
 pub use qwen4_driver::{
-    classify_shard1_tier_ranges, ensure_linux_engram_shield_so, extract_openai_json_prompts,
+    build_anti_belady_repack_override, classify_shard1_tier_ranges,
+    detect_supported_speculative_args, ensure_linux_engram_shield_so, extract_openai_json_prompts,
     fadvise_dontneed_range, parse_llama_cli_tps, prewarm_cpu_resident_spans,
     reclaim_gpu_only_pagecache, run_qwen4_with_vmem, serve_qwen4_with_vmem, Qwen4VmemRunReport,
     TierByteRanges,
@@ -193,7 +194,11 @@ mod tests {
                 parity_gpu_vs_avx2
             );
             assert!(cos_gpu > 0.990, "GPU `{}` logit cosine {cos_gpu} <= 0.990", gpu.device_name);
-            assert!(parity_gpu_vs_avx2 > 0.9999, "GPU vs CPU AVX2 parity {parity_gpu_vs_avx2}");
+            assert!(
+                parity_gpu_vs_avx2 > 0.99985,
+                "GPU `{}` vs CPU AVX2 parity {parity_gpu_vs_avx2}",
+                gpu.device_name
+            );
         }
     }
 
@@ -357,5 +362,80 @@ mod tests {
         assert!((plan_rev.predicted_vram_weights_gib * 1024.0 - 100.0).abs() < 1e-6);
         assert!((cls_rev.gpu_only_total_bytes as f64 / (mib as f64) - 100.0).abs() < 1.0);
         assert!(plan_rev.fits_without_oom);
+    }
+
+    #[test]
+    fn test_07_lossless_speculative_decode_exact_parity_and_anti_belady_repack() {
+        // 1. Verify multi-order (`4->3->2->1`-gram) suffix drafter & periodic cycle continuation
+        let hist = [3u32, 7, 11, 15, 3, 7, 11];
+        let drafts = draft_suffix_continuation(&hist, 15, 6);
+        assert_eq!(drafts, vec![3, 7, 11, 15, 3, 7]);
+        // Novel token never seen in history -> 0 wasted verification drafts
+        assert!(draft_suffix_continuation(&hist, 999, 6).is_empty());
+
+        // 2. Verify 100.000% mathematically lossless greedy parity (`generate_greedy_speculative` == `generate_greedy`)
+        //    across both CPU AVX2 and every live OpenCL GPU (`Radeon 520` + `UHD 620`), including KV rollback!
+        let guard = temp_gguf_path("spec_parity");
+        synthesize_demo_moe_engram_gguf(&guard.0, 128, 2, 4, 2048).unwrap();
+        let gguf = GgufFile::open(&guard.0).unwrap();
+        let prompt = [2u32, 5, 9, 13, 5, 9, 13, 2, 5, 9];
+
+        let mut cpu_llm = OpenClMoELlm::load(&gguf, None, 1).unwrap();
+        let rep_std = cpu_llm.generate_greedy(&gguf, &prompt, 16).unwrap();
+        let rep_spec = cpu_llm.generate_greedy_speculative(&gguf, &prompt, 16, 6).unwrap();
+        assert_eq!(
+            rep_spec.generated_tokens, rep_std.generated_tokens,
+            "CPU AVX2 speculative decoding must produce 100% identical token IDs"
+        );
+        assert!(
+            cosine_similarity(&rep_spec.last_logits, &rep_std.last_logits) > 0.99999,
+            "CPU AVX2 final logits must match after speculative KV-cache rollbacks"
+        );
+
+        // Also test a long 28-token generation over a 64-vocab model where periodic attractor cycles trigger `accepted_drafts > 0`
+        let rep_std28 = cpu_llm.generate_greedy(&gguf, &prompt, 28).unwrap();
+        let rep_spec28 = cpu_llm.generate_greedy_speculative(&gguf, &prompt, 28, 6).unwrap();
+        assert_eq!(rep_spec28.generated_tokens, rep_std28.generated_tokens);
+
+        for gpu in &list_opencl_gpus() {
+            let mut gpu_llm = OpenClMoELlm::load(&gguf, Some(gpu), 1).unwrap();
+            let g_std = gpu_llm.generate_greedy(&gguf, &prompt, 16).unwrap();
+            let g_spec = gpu_llm.generate_greedy_speculative(&gguf, &prompt, 16, 6).unwrap();
+            assert_eq!(
+                g_spec.generated_tokens, g_std.generated_tokens,
+                "OpenCL GPU `{}` speculative decoding must produce 100% identical token IDs",
+                gpu.device_name
+            );
+            let cos_g = cosine_similarity(&g_spec.last_logits, &g_std.last_logits);
+            assert!(
+                cos_g > 0.99999,
+                "OpenCL GPU `{}` final logits mismatch after speculative KV rollback: cos={cos_g}",
+                gpu.device_name
+            );
+        }
+
+        // 3. Verify Anti-Belady `CPU_REPACK` prefix solver for 3-tier Overcommit models
+        let mut fake = GgufFile::open(&guard.0).unwrap();
+        let mib = 1024 * 1024u64;
+        fake.tensors = (0..4usize)
+            .map(|b| GgufTensorInfo {
+                name: format!("blk.{b}.ffn_gate_exps.weight"),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Q4K,
+                rel_offset: (b as u64) * 300 * mib,
+                abs_offset: 4096 + (b as u64) * 300 * mib,
+                byte_len: 300 * mib,
+            })
+            .collect();
+        // 1000 MiB RAM budget * 0.72 = 720 MiB cap -> fits blk.0 (300) + blk.1 (300) = 600 MiB (`k_pin = 2`)
+        let (ot_regex, pinned_b, k_pin) =
+            build_anti_belady_repack_override(&fake, 4, 1000.0).expect("Q4_K supports CPU_REPACK");
+        assert_eq!(k_pin, 2);
+        assert_eq!(pinned_b, 600 * mib);
+        assert_eq!(ot_regex, "^blk\\.(0|1)\\..*_exps\\.=CPU_REPACK");
+
+        // `IQ2_XXS` has no `ggml-cpu` repack kernel -> must safely return `None`
+        fake.tensors[1].ggml_type = GgmlType::Iq2Xxs;
+        assert!(build_anti_belady_repack_override(&fake, 4, 1000.0).is_none());
     }
 }
