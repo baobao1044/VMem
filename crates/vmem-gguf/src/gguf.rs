@@ -19,15 +19,29 @@ pub enum GgmlType {
     F32,
     F16,
     Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
     Q8_0,
+    Q2K,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
-    Iq2S,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
     Iq4Nl,
+    Iq3S,
+    Iq2S,
     Iq4Xs,
-    Bf16,
     I32,
+    Iq1M,
+    Bf16,
+    Tq1_0,
+    Tq2_0,
+    Mxfp4,
     Unknown(u32),
 }
 
@@ -37,15 +51,29 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            3 => Self::Q4_1,
+            6 => Self::Q5_0,
+            7 => Self::Q5_1,
             8 => Self::Q8_0,
+            10 => Self::Q2K,
+            11 => Self::Q3K,
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
+            16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
+            18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
             20 => Self::Iq4Nl,
+            21 => Self::Iq3S,
             22 => Self::Iq2S,
             23 => Self::Iq4Xs,
             26 => Self::I32,
+            29 => Self::Iq1M,
             30 => Self::Bf16,
+            34 => Self::Tq1_0,
+            35 => Self::Tq2_0,
+            39 => Self::Mxfp4,
             other => Self::Unknown(other),
         }
     }
@@ -55,15 +83,29 @@ impl GgmlType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
             Self::Q8_0 => 8,
+            Self::Q2K => 10,
+            Self::Q3K => 11,
             Self::Q4K => 12,
             Self::Q5K => 13,
             Self::Q6K => 14,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
             Self::Iq4Nl => 20,
+            Self::Iq3S => 21,
             Self::Iq2S => 22,
             Self::Iq4Xs => 23,
             Self::I32 => 26,
+            Self::Iq1M => 29,
             Self::Bf16 => 30,
+            Self::Tq1_0 => 34,
+            Self::Tq2_0 => 35,
+            Self::Mxfp4 => 39,
             Self::Unknown(v) => v,
         }
     }
@@ -73,15 +115,29 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
             Self::Q8_0 => "Q8_0",
+            Self::Q2K => "Q2_K",
+            Self::Q3K => "Q3_K",
             Self::Q4K => "Q4_K",
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
-            Self::Iq2S => "IQ2_S",
+            Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq1S => "IQ1_S",
             Self::Iq4Nl => "IQ4_NL",
+            Self::Iq3S => "IQ3_S",
+            Self::Iq2S => "IQ2_S",
             Self::Iq4Xs => "IQ4_XS",
             Self::I32 => "I32",
+            Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
+            Self::Tq1_0 => "TQ1_0",
+            Self::Tq2_0 => "TQ2_0",
+            Self::Mxfp4 => "MXFP4",
             Self::Unknown(_) => "UNKNOWN",
         }
     }
@@ -91,13 +147,25 @@ impl GgmlType {
         match self {
             Self::F32 | Self::I32 => Some((1, 4)),
             Self::F16 | Self::Bf16 => Some((1, 2)),
+            Self::Mxfp4 => Some((32, 17)),
             Self::Q4_0 | Self::Iq4Nl => Some((32, 18)),
+            Self::Q4_1 => Some((32, 20)),
+            Self::Q5_0 => Some((32, 22)),
+            Self::Q5_1 => Some((32, 24)),
             Self::Q8_0 => Some((32, 34)),
+            Self::Iq1S => Some((256, 50)),
+            Self::Tq1_0 => Some((256, 54)),
+            Self::Iq1M => Some((256, 56)),
+            Self::Iq2Xxs | Self::Tq2_0 => Some((256, 66)),
+            Self::Iq2Xs => Some((256, 74)),
+            Self::Iq2S => Some((256, 82)),
+            Self::Q2K => Some((256, 84)),
+            Self::Iq3Xxs => Some((256, 98)),
+            Self::Q3K | Self::Iq3S => Some((256, 110)),
+            Self::Iq4Xs => Some((256, 136)),
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
-            Self::Iq2S => Some((256, 82)),
-            Self::Iq4Xs => Some((256, 136)),
             Self::Unknown(_) => None,
         }
     }
@@ -397,8 +465,30 @@ pub const DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB: f64 = 480.0;
 /// target `ctx_tokens` (`2048 ..= 262144`), automatically shifting `+1..+N` MoE blocks to Host RAM
 /// at long contexts (`8K..64K+`) so GPU VRAM never overflows.
 pub fn estimate_q4_kv_compute_headroom_mib(shards: &[GgufFile], ctx_tokens: usize) -> f64 {
+    let base_mib = shards
+        .first()
+        .and_then(|sh0| {
+            let arch = match sh0.metadata.get("general.architecture") {
+                Some(GgufValue::Str(s)) => s.as_str(),
+                _ => return None,
+            };
+            let embd = sh0
+                .metadata
+                .get(&format!("{arch}.embedding_length"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2048) as f64;
+            if embd > 2048.0 {
+                // Wider hidden dims (`3072+` in `80B–122B+` Gated-DeltaNet / Sparse-MoE) require proportionally
+                // larger CUDA compute buffers, `output.weight` logits scratch, and recurrent state headroom.
+                Some(DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB * (embd / 2048.0) + 360.0)
+            } else {
+                Some(DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB)
+            }
+        })
+        .unwrap_or(DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB);
+
     if ctx_tokens <= 2048 {
-        return DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB;
+        return base_mib;
     }
     let extra_toks = (ctx_tokens - 2048) as f64;
     let per_tok_mib = shards
@@ -427,7 +517,7 @@ pub fn estimate_q4_kv_compute_headroom_mib(shards: &[GgufFile], ctx_tokens: usiz
             Some((kv_bytes_per_tok / (1024.0 * 1024.0)).max(0.035))
         })
         .unwrap_or(0.055);
-    DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB + extra_toks * per_tok_mib
+    base_mib + extra_toks * per_tok_mib
 }
 
 /// Analytical 3-Tier (`VRAM <-> Locked Host RAM CPU-MoE <-> SSD Lazy Engram`) Memory Placement Plan.

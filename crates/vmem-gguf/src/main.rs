@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
 use vmem_gguf::{
-    bench_real_gguf_tensor_opencl, open_gguf_shards, run_qwen4_with_vmem, serve_qwen4_with_vmem,
-    solve_three_tier_split, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
-    EngramAccelerator, GgufFile, OpenClMoELlm, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    bench_real_gguf_tensor_opencl, estimate_q4_kv_compute_headroom_mib, open_gguf_shards,
+    run_qwen4_with_vmem, serve_qwen4_with_vmem, solve_three_tier_split,
+    synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm, EngramAccelerator, GgufFile, OpenClMoELlm,
 };
 
 fn print_usage() {
@@ -78,12 +78,8 @@ fn cmd_inspect(path: &str, vram_mib: f64, ram_mib: f64) {
         );
     }
 
-    let plan = solve_three_tier_split(
-        &shards,
-        vram_mib,
-        DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
-        ram_mib,
-    );
+    let kv_headroom = estimate_q4_kv_compute_headroom_mib(&shards, 2048);
+    let plan = solve_three_tier_split(&shards, vram_mib, kv_headroom, ram_mib);
     println!(
         "\n--- VMem Analytical 3-Tier Placement Plan (VRAM Budget = {:.0} MiB, Host RAM Budget = {:.0} MiB) ---",
         vram_mib, ram_mib

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use crate::engram::EngramAccelerator;
 use crate::gguf::{
     estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at, solve_three_tier_split,
-    GgufFile, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    GgufFile,
 };
 
 /// Byte-range classification of Shard 1 tensors across Tier-1 (GPU VRAM) and Tier-2 (Host RAM).
@@ -337,14 +337,19 @@ unsafe fn resolve_cached(slot: &AtomicPtr<c_void>, sym_cstr: &[u8]) -> *mut c_vo
     p
 }
 
-fn is_secondary_engram_shard(fd: c_int) -> bool {
+fn should_force_fadv_random(fd: c_int) -> bool {
     if fd < 0 {
         return false;
     }
     if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}")) {
         let s = target.to_string_lossy();
-        if s.ends_with(".gguf") && s.contains("-of-000") && !s.contains("-00001-of-") {
-            return true;
+        if s.ends_with(".gguf") {
+            if s.contains("-of-000") && !s.contains("-00001-of-") {
+                return true;
+            }
+            if std::env::var_os("VMEM_FORCE_FADV_RANDOM").is_some() {
+                return true;
+            }
         }
     }
     false
@@ -358,7 +363,7 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice:
         return 0;
     }
     let real_fn: FnFadvise = core::mem::transmute(sym);
-    let patched = if advice == POSIX_FADV_SEQUENTIAL && is_secondary_engram_shard(fd) {
+    let patched = if advice == POSIX_FADV_SEQUENTIAL && should_force_fadv_random(fd) {
         POSIX_FADV_RANDOM
     } else {
         advice
@@ -422,8 +427,8 @@ pub fn ensure_linux_engram_shield_so() -> Option<PathBuf> {
         return None;
     }
     let dir = std::env::temp_dir();
-    let rs_path = dir.join("vmem_engram_shield_v3.rs");
-    let so_path = dir.join("libvmem_engram_shield_v3.so");
+    let rs_path = dir.join("vmem_engram_shield_v4.rs");
+    let so_path = dir.join("libvmem_engram_shield_v4.so");
     if so_path.exists() {
         if let Ok(meta) = std::fs::metadata(&so_path) {
             if meta.len() > 1024 {
@@ -540,22 +545,37 @@ pub fn run_qwen4_with_vmem(
 ) -> Result<Qwen4VmemRunReport, String> {
     let t_wall = Instant::now();
     let shards = open_gguf_shards(model_shard1)?;
+    let kv_headroom_mib = estimate_q4_kv_compute_headroom_mib(&shards, 2048);
     let plan = solve_three_tier_split(
         &shards,
         vram_budget_mib,
-        DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+        kv_headroom_mib,
         ram_budget_mib,
     );
     let ncmoe = plan.recommended_ncmoe;
+    let overcommit_ssd_moe = !plan.fits_without_oom;
     let ranges = classify_shard1_tier_ranges(&shards[0], ncmoe);
-    let shard1_reclaim_spans = non_engram_page_spans(&shards[0]);
+    let shard1_reclaim_spans = if overcommit_ssd_moe {
+        ranges.gpu_only_spans.clone()
+    } else {
+        non_engram_page_spans(&shards[0])
+    };
+    let load_mode_flag = if overcommit_ssd_moe { "mmap" } else { "dio" };
 
-    // Step 1A: Under `-lm dio`, Tier-1 GPU streams via O_DIRECT + 4x1MiB CUDA pinned async buffers and
-    // Tier-2 CPU-MoE locks into non-evictable Anonymous RAM (`CPU_REPACK` AVX-512/AVX2). Evict all stale
-    // non-Engram Shard-1 PageCache upfront so Host RAM has maximum room for locked CPU-MoE + Shard-2 Engram!
     let t_cmoe = Instant::now();
     for &(off, len) in &shard1_reclaim_spans {
         fadvise_dontneed_range(&shards[0].file, off, len);
+    }
+    if overcommit_ssd_moe {
+        let mut pin_budget = (ram_budget_mib * 0.80 * 1024.0 * 1024.0) as u64;
+        for &(off, len) in &ranges.cpu_resident_spans {
+            if pin_budget == 0 {
+                break;
+            }
+            let take = len.min(pin_budget);
+            fadvise_willneed_range(&shards[0].file, off, take);
+            pin_budget = pin_budget.saturating_sub(take);
+        }
     }
     let cpu_moe_prewarm_ms = t_cmoe.elapsed().as_secs_f64() * 1000.0;
 
@@ -653,7 +673,7 @@ pub fn run_qwen4_with_vmem(
         "-ctv",
         "q4_0",
         "-lm",
-        "dio",
+        load_mode_flag,
         "-lzm",
         "on",
         "-ot",
@@ -677,6 +697,9 @@ pub fn run_qwen4_with_vmem(
         prompt,
     ]);
     append_ld_library_path(&mut cmd, llama_bin_dir);
+    if overcommit_ssd_moe {
+        cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
+    }
     if let Some(ref so) = shield_so {
         let val = match std::env::var("LD_PRELOAD") {
             Ok(prev) if !prev.is_empty() => format!("{}:{prev}", so.to_string_lossy()),
@@ -714,7 +737,11 @@ pub fn run_qwen4_with_vmem(
         generated_text,
         peak_vram_mib,
         peak_used_ram_mib,
-        load_mode_used: "dio+lazy_engram".to_string(),
+        load_mode_used: if overcommit_ssd_moe {
+            "overcommit-3tier-mmap+fadv_random".to_string()
+        } else {
+            "dio+lazy_engram".to_string()
+        },
         engram_shield_active,
     })
 }
@@ -807,7 +834,14 @@ pub fn serve_qwen4_with_vmem(
     let kv_headroom_mib = estimate_q4_kv_compute_headroom_mib(&shards, ctx_tokens);
     let plan = solve_three_tier_split(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib);
     let ncmoe = plan.recommended_ncmoe;
-    let shard1_reclaim_spans = non_engram_page_spans(&shards[0]);
+    let overcommit_ssd_moe = !plan.fits_without_oom;
+    let ranges = classify_shard1_tier_ranges(&shards[0], ncmoe);
+    let shard1_reclaim_spans = if overcommit_ssd_moe {
+        ranges.gpu_only_spans.clone()
+    } else {
+        non_engram_page_spans(&shards[0])
+    };
+    let load_mode_flag = if overcommit_ssd_moe { "mmap" } else { "dio" };
 
     for &(off, len) in &shard1_reclaim_spans {
         fadvise_dontneed_range(&shards[0].file, off, len);
@@ -857,7 +891,7 @@ pub fn serve_qwen4_with_vmem(
         "-ctv",
         "q4_0",
         "-lm",
-        "dio",
+        load_mode_flag,
         "-lzm",
         "on",
         "-ot",
@@ -874,6 +908,9 @@ pub fn serve_qwen4_with_vmem(
         "off",
     ]);
     append_ld_library_path(&mut cmd, llama_bin_dir);
+    if overcommit_ssd_moe {
+        cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
+    }
     if let Some(ref so) = shield_so {
         cmd.env("LD_PRELOAD", so.to_string_lossy().into_owned());
     }
@@ -950,6 +987,19 @@ pub fn serve_qwen4_with_vmem(
         }
         stop_shepherd.store(true, Ordering::Relaxed);
         let _ = shepherd.join();
+        if overcommit_ssd_moe {
+            // Now that all GPU-only pages (`~14 GiB`) are evicted from Host PageCache, pin `82%` of
+            // `ram_budget_mib` worth of `cpu_resident_spans` into clean Tier-2 Host RAM!
+            let mut pin_budget = (ram_budget_mib * 0.82 * 1024.0 * 1024.0) as u64;
+            for &(off, len) in &ranges.cpu_resident_spans {
+                if pin_budget == 0 {
+                    break;
+                }
+                let take = len.min(pin_budget);
+                fadvise_willneed_range(&shards[0].file, off, take);
+                pin_budget = pin_budget.saturating_sub(take);
+            }
+        }
         Some(guard)
     };
 
