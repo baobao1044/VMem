@@ -19,23 +19,23 @@
 
   <rect width="1100" height="265" rx="14" fill="url(#bg4)" stroke="#1f2937" stroke-width="2"/>
 
-  <!-- LEFT: HyperVRAM 2 GiB GPU Context Expansion -->
+  <!-- LEFT: HyperVRAM 3-Vendor GPU Context & GEMV -->
   <rect x="20" y="20" width="520" height="225" rx="12" fill="#19140d" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="38" y="48" class="h1">Dual-GPU <tspan fill="#fbbf24">HyperVRAM</tspan> (AMD Radeon 520 2 GiB + UHD 620)</text>
-  <text x="38" y="68" class="sub">32-Layer GQA LLM KV-Cache capacity fitting inside 2.00 GiB dedicated GDDR5 VRAM:</text>
+  <text x="38" y="48" class="h1">3-Vendor <tspan fill="#fbbf24">HyperVRAM</tspan> (Tesla T4 + Radeon 520 + UHD 620)</text>
+  <text x="38" y="68" class="sub">32-Layer GQA LLM KV-Cache &amp; 4-Row Register-Tiled OpenCL 1.2 INT4 GEMV:</text>
 
-  <text x="38" y="100" class="mono" fill="#fca5a5">Standard FP32 KV-Cache  →  OOM at 16,384 tokens</text>
+  <text x="38" y="100" class="mono" fill="#fca5a5">Standard FP32 KV-Cache  →  OOM at 16,384 (2G) / 119,301 tok (T4)</text>
   <rect x="38" y="108" width="440" height="22" rx="5" fill="#1f2937"/>
   <rect x="38" y="108" width="62" height="22" rx="5" fill="#ef4444"/>
-  <text x="110" y="123" class="mono" fill="#fca5a5">16,384 tok (1.0×)</text>
+  <text x="110" y="123" class="mono" fill="#fca5a5">1.0× Capacity Ceiling</text>
 
-  <text x="38" y="156" class="mono" fill="#fde68a">HyperVRAM Fused INT4 KV  →  7.11× Context + 2.16× Faster!</text>
+  <text x="38" y="156" class="mono" fill="#fde68a">HyperVRAM Fused INT4 KV  →  7.11× Context + Up to 2.25× Faster!</text>
   <rect x="38" y="164" width="440" height="24" rx="5" fill="#1f2937"/>
   <rect x="38" y="164" height="24" rx="5" fill="#f59e0b" class="fill-ctx"/>
-  <text x="48" y="180" class="mono" fill="#1c1917">116,457 tokens in 2 GiB VRAM • Cosine = 0.999986</text>
+  <text x="48" y="180" class="mono" fill="#1c1917">847,998 tok (T4) • 116,457 tok (2 GiB R520) • Cos 0.999986</text>
 
-  <text x="38" y="216" class="mono" fill="#34d399">Fused INT4 GEMV: 3.06× vs FP32 | 5.28× vs Unfused Dequant</text>
-  <text x="38" y="233" class="sub">Real OpenCL C 1.2 hardware profiling (clGetEventProfilingInfo)</text>
+  <text x="38" y="216" class="mono" fill="#34d399">4-Row GEMV: 690.8 GB/s (T4) • 123.4 (UHD) • 116.6 (R520) [3.9–5.8×]</text>
+  <text x="38" y="233" class="sub">Hardware clGetEventProfilingInfo • Zero intermediate FP32 VRAM buffer</text>
 
   <!-- RIGHT: FlashStream Zero-Wear SSD Shield -->
   <rect x="560" y="20" width="520" height="225" rx="12" fill="#091c18" stroke="#10b981" stroke-width="1.3"/>
@@ -58,7 +58,7 @@
   <text x="578" y="156" class="mono" fill="#6ee7b7">FlashStream 2 MiB Aligned Superblocks + MiDAS FDP + WOM-v</text>
   <g transform="translate(578, 166)">
     <line x1="0" y1="12" x2="210" y2="12" stroke="#10b981" stroke-width="14" stroke-linecap="round" class="stream-sb"/>
-    <text x="224" y="16" class="mono" fill="#34d399">C: 0.12s (63×)  |  D: 0.37s (20.4×)</text>
+    <text x="224" y="16" class="mono" fill="#34d399">C: 0.12s (63×) | 3k files: 0.23s (28.8×)</text>
   </g>
 
   <text x="578" y="216" class="mono" fill="#34d399">WAF = 1.000 • 0 QLC Block Erases • 5.38× Less NAND Writes</text>

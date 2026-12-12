@@ -56,7 +56,7 @@
 
   <!-- Header -->
   <text x="36" y="46" class="title">VMem <tspan fill="#38bdf8">— Virtual Memory</tspan></text>
-  <text x="36" y="68" class="sub">Zero-Decompression SIMD RAM • Dual-GPU HyperVRAM • Zero-Wear FlashStream  |  23 Pure std Rust Crates • 0 Dependencies</text>
+  <text x="36" y="68" class="sub">Zero-Decompression SIMD RAM • 3-Vendor GPU HyperVRAM &amp; LLM • Zero-Wear FlashStream  |  24 Pure std Rust Crates • 0 Dependencies</text>
 
   <!-- Author pill -->
   <rect x="858" y="24" width="206" height="30" rx="15" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
@@ -103,21 +103,21 @@
     <text x="16" y="104" class="tier-desc">• O(1) 64B cache-line decode</text>
     <text x="16" y="121" class="tier-desc">• Auto-AMAC: 36.7 ns (7.12x)</text>
     <text x="16" y="138" class="tier-desc">• Ski-Rental EDP Scheduler</text>
-    <text x="16" y="155" class="tier-desc">• Beats FAISS 18.6x @ R@10≥0.99</text>
+    <text x="16" y="155" class="tier-desc">• Beats FAISS 23.0x @ R@10≥0.99</text>
   </g>
 
-  <!-- TIER 3: Dual-GPU HyperVRAM -->
+  <!-- TIER 3: 3-Vendor GPU HyperVRAM & Frontier LLM -->
   <g transform="translate(554, 102)">
     <rect width="210" height="170" rx="12" fill="#1c1917" stroke="#f59e0b" stroke-width="1.8" class="pulse"/>
     <rect width="210" height="28" rx="12" fill="url(#amberGrad)"/>
     <rect y="14" width="210" height="14" fill="url(#amberGrad)"/>
-    <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#451a03">L2 • DUAL-GPU HYPERVRAM</text>
-    <text x="16" y="54" class="tier-title">Fused INT4 GEMV &amp; KV-Cache</text>
-    <text x="16" y="84" class="tier-metric" fill="#fbbf24">7.11x Context</text>
-    <text x="16" y="104" class="tier-desc">• Radeon 520 + Intel UHD 620</text>
-    <text x="16" y="121" class="tier-desc">• 3.06x GEMV / 2.16x KV speed</text>
-    <text x="16" y="138" class="tier-desc">• 116,457 tokens in 2 GiB VRAM</text>
-    <text x="16" y="155" class="tier-desc">• Cosine ≥ 0.99978 vs FP32</text>
+    <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#451a03">L2 • 3-GPU HYPERVRAM &amp; LLM</text>
+    <text x="16" y="54" class="tier-title">4-Row INT4 &amp; 3-Tier GGUF</text>
+    <text x="16" y="84" class="tier-metric" fill="#fbbf24">690.8 GB/s</text>
+    <text x="16" y="104" class="tier-desc">• Tesla T4 + Radeon 520 + UHD 620</text>
+    <text x="16" y="121" class="tier-desc">• 7.11x Context (848K GQA tok)</text>
+    <text x="16" y="138" class="tier-desc">• Qwen4-56B: 300 / 40.0 tok/s</text>
+    <text x="16" y="155" class="tier-desc">• 122.6B (34 GiB): 0% OOM on T4</text>
   </g>
 
   <!-- TIER 4: FlashStream Zero-Wear SSD -->
@@ -130,7 +130,7 @@
     <text x="16" y="84" class="tier-metric" fill="#34d399">WAF 1.000 • 0 Erases</text>
     <text x="16" y="104" class="tier-desc">• VectorCDC AVX2 (4.35 GB/s) + Odess</text>
     <text x="16" y="121" class="tier-desc">• MiDAS 4-Stream FDP + LeaFTL Index</text>
-    <text x="16" y="138" class="tier-desc">• 63.0x faster SATA / 20.4x USB sync</text>
+    <text x="16" y="138" class="tier-desc">• 63.0x SATA / 28.8x 3k-file USB</text>
     <text x="16" y="155" class="tier-desc">• Replaces 4 KB random pagefile.sys</text>
   </g>
 
