@@ -20,8 +20,8 @@ use hyperram_vram::opencl::{CL_MEM_READ_ONLY, CL_MEM_WRITE_ONLY};
 use hyperram_vram::{
     cosine_similarity, cpu_attention_fp32_reference, cpu_attention_kv_int4_avx2,
     cpu_gemv_fp32_reference, cpu_gemv_int4_avx2, ClBuffer, ClKernelGuard, ClProgramGuard,
-    GpuContext, GpuInfo, Group32Int4Tensor, GEMV_OPENCL_SOURCE, GROUP_SIZE,
-    KV_ATTENTION_OPENCL_SOURCE, KV_PAGE_SHIFT, KV_PAGE_TOKENS,
+    GpuContext, GpuInfo, Group32Int4Tensor, GEMV_INT4_ROWS_PER_WORKGROUP, GEMV_OPENCL_SOURCE,
+    GROUP_SIZE, KV_ATTENTION_OPENCL_SOURCE, KV_PAGE_SHIFT, KV_PAGE_TOKENS,
 };
 
 use crate::dequant::{
@@ -154,7 +154,7 @@ impl TieredLinearInt4 {
                 gpu_rt.ctx.write_buffer(&gpu_rt.d_x, x)?;
 
                 let local = 128usize;
-                let global = ((*m + 3) / 4) * local;
+                let global = m.div_ceil(GEMV_INT4_ROWS_PER_WORKGROUP) * local;
                 let m_u32 = *m as u32;
                 let gpr = (*k / GROUP_SIZE) as u32;
 

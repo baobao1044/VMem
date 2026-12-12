@@ -25,7 +25,8 @@ pub mod quant;
 
 pub use gemv::{
     cpu_gemv_fp32_reference, cpu_gemv_int4_avx2, cpu_gemv_int4_scalar, run_gemv_suite,
-    run_gpu_gemv_comparison, GemvModeMetrics, GemvSuiteReport, GpuGemvReport, GEMV_OPENCL_SOURCE,
+    run_gpu_gemv_comparison, GemvModeMetrics, GemvSuiteReport, GpuGemvReport,
+    GEMV_INT4_ROWS_PER_WORKGROUP, GEMV_OPENCL_SOURCE,
 };
 pub use kv_cache::{
     cpu_attention_fp32_reference, cpu_attention_kv_int4_avx2, cpu_attention_kv_int4_scalar,

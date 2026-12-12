@@ -8,20 +8,21 @@ use std::path::PathBuf;
 
 use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
 use vmem_gguf::{
-    bench_real_gguf_tensor_opencl, open_gguf_shards, run_qwen4_with_vmem, solve_three_tier_split,
-    synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm, EngramAccelerator, GgufFile,
-    OpenClMoELlm, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    bench_real_gguf_tensor_opencl, open_gguf_shards, run_qwen4_with_vmem, serve_qwen4_with_vmem,
+    solve_three_tier_split, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
+    EngramAccelerator, GgufFile, OpenClMoELlm, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 
 fn print_usage() {
     println!("vmem-gguf — Zero-Dependency GGUF v2/v3 Reader, AMAC+BDI Engram Accelerator & Zero-CUDA OpenCL LLM Engine");
     println!("Usage:");
     println!("  vmem-gguf inspect <model.gguf> [vram_mib] [ram_mib]");
-    println!("  vmem-gguf bench-engram <engram_or_model.gguf> [tokens=512] [io_threads=8]");
+    println!("  vmem-gguf bench-engram <engram_or_model.gguf> [tokens=512] [io_threads=16]");
     println!("  vmem-gguf bench-tensor <model.gguf> [tensor_name_substr] [iters=16]");
     println!("  vmem-gguf demo-opencl");
     println!("  vmem-gguf run-opencl <model.gguf> [gen_tokens=16] [ncmoe=0]");
     println!("  vmem-gguf run-qwen4 <model_00001.gguf> <llama_bin_dir> <prompt> [n_predict=220] [vram_mib=14912] [ram_mib=11000]");
+    println!("  vmem-gguf serve-qwen4 <model_00001.gguf> <llama_bin_dir> [listen=127.0.0.1:8080] [ctx=4096] [vram_mib=14912] [ram_mib=11000]");
 }
 
 fn cmd_inspect(path: &str, vram_mib: f64, ram_mib: f64) {
@@ -446,6 +447,20 @@ fn main() {
                 rep.llama_cli_prompt_tps, rep.llama_cli_gen_tps
             );
             println!("\n--- Generated Output ---\n{}", rep.generated_text);
+        }
+        "serve-qwen4" => {
+            if args.len() < 4 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let model_p = PathBuf::from(&args[2]);
+            let bin_p = PathBuf::from(&args[3]);
+            let addr = args.get(4).map(|s| s.as_str()).unwrap_or("127.0.0.1:8080");
+            let ctx = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(4096);
+            let vram = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(14_912.0);
+            let ram = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(11_000.0);
+            serve_qwen4_with_vmem(&model_p, &bin_p, addr, ctx, vram, ram)
+                .expect("VMem v3 Persistent OpenAI Server failed");
         }
         _ => {
             print_usage();

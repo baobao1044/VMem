@@ -6,7 +6,7 @@ pub mod cdc;
 pub mod hash;
 
 pub use cdc::{chunk_boundaries_avx2_or_scalar, chunk_boundaries_scalar, ChunkConfig};
-pub use hash::{fast_hash64, sha256};
+pub use hash::{fast_hash64, sha256, sha256_batch, sha256_scalar};
 
 /// Metadata and cryptographic/fast fingerprints for a single content-defined chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,20 +18,80 @@ pub struct ChunkRef {
 }
 
 /// Chunks `data` using VectorCDC (AVX2 when available, scalar fallback otherwise)
-/// and computes `fast_hash64` and `sha256` for each chunk.
+/// and computes `fast_hash64` and `sha256` (`SHA-NI` or `AVX2 8-Way` multi-buffer SIMD) for each chunk.
 pub fn chunk_bytes(data: &[u8], cfg: &ChunkConfig) -> Vec<ChunkRef> {
     let cuts = chunk_boundaries_avx2_or_scalar(data, cfg);
-    let mut out = Vec::with_capacity(cuts.len());
+    let n = cuts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut slices = Vec::with_capacity(n);
     let mut start = 0usize;
-    for end in cuts {
-        let slice = &data[start..end];
-        out.push(ChunkRef {
-            offset: start,
-            length: end - start,
-            fast_hash: fast_hash64(slice),
-            sha256: sha256(slice),
-        });
+    for &end in &cuts {
+        slices.push(&data[start..end]);
         start = end;
+    }
+
+    // Automatically fan out across worker threads for large single-file buffers (>= 2 MiB, >= 64 chunks)!
+    if data.len() >= 2 * 1024 * 1024 && n >= 64 {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get().clamp(1, 16))
+            .unwrap_or(4)
+            .min(n / 16);
+        if workers > 1 {
+            let per_worker = n.div_ceil(workers);
+            let parts: Vec<Vec<([u8; 32], u64)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for w_id in 0..workers {
+                    let s_idx = w_id * per_worker;
+                    if s_idx >= n {
+                        break;
+                    }
+                    let e_idx = (s_idx + per_worker).min(n);
+                    let sub = &slices[s_idx..e_idx];
+                    handles.push(scope.spawn(move || {
+                        let shas = sha256_batch(sub);
+                        sub.iter()
+                            .zip(shas)
+                            .map(|(sl, sh)| (sh, fast_hash64(sl)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut out = Vec::with_capacity(n);
+            let mut cur_off = 0usize;
+            let mut idx = 0usize;
+            for part in parts {
+                for (sh, fh) in part {
+                    let len = slices[idx].len();
+                    out.push(ChunkRef {
+                        offset: cur_off,
+                        length: len,
+                        fast_hash: fh,
+                        sha256: sh,
+                    });
+                    cur_off += len;
+                    idx += 1;
+                }
+            }
+            return out;
+        }
+    }
+
+    let digests = sha256_batch(&slices);
+    let mut out = Vec::with_capacity(n);
+    let mut cur_off = 0usize;
+    for (sl, sh) in slices.into_iter().zip(digests) {
+        let len = sl.len();
+        out.push(ChunkRef {
+            offset: cur_off,
+            length: len,
+            fast_hash: fast_hash64(sl),
+            sha256: sh,
+        });
+        cur_off += len;
     }
     out
 }
@@ -94,6 +154,15 @@ mod tests {
             hex(&sha256(&v56)),
             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
         );
+
+        // Verify 8-Way AVX2 / SHA-NI batch digest bit-exactness across diverse variable chunk lengths
+        let raw = pseudo_random_bytes(180_000, 0xCAFE_BABE_1234_5678);
+        let lens = [0usize, 1, 55, 56, 64, 65, 4096, 8197, 16384, 16511, 32769, 49153];
+        let slices: Vec<&[u8]> = lens.iter().map(|&l| &raw[..l]).collect();
+        let batch_out = sha256_batch(&slices);
+        for (i, s) in slices.iter().enumerate() {
+            assert_eq!(batch_out[i], sha256_scalar(s), "sha256_batch mismatch at len {}", s.len());
+        }
     }
 
     #[test]

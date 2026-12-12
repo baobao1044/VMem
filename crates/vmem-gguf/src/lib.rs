@@ -18,8 +18,9 @@ pub use dequant::{
 };
 pub use engram::{EngramAccelerator, EngramLookupMetrics, PleConfig};
 pub use gguf::{
-    open_gguf_shards, read_exact_at, solve_three_tier_split, GgmlType, GgufBuilder, GgufFile,
-    GgufTensorInfo, GgufValue, ThreeTierPlacementPlan, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at, solve_three_tier_split,
+    GgmlType, GgufBuilder, GgufFile, GgufTensorInfo, GgufValue, ThreeTierPlacementPlan,
+    DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 pub use opencl_llm::{
     bench_real_gguf_tensor_opencl, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
@@ -27,9 +28,10 @@ pub use opencl_llm::{
     TieredLinearInt4,
 };
 pub use qwen4_driver::{
-    classify_shard1_tier_ranges, ensure_linux_engram_shield_so, fadvise_dontneed_range,
-    parse_llama_cli_tps, prewarm_cpu_resident_spans, reclaim_gpu_only_pagecache,
-    run_qwen4_with_vmem, Qwen4VmemRunReport, TierByteRanges,
+    classify_shard1_tier_ranges, ensure_linux_engram_shield_so, extract_openai_json_prompts,
+    fadvise_dontneed_range, parse_llama_cli_tps, prewarm_cpu_resident_spans,
+    reclaim_gpu_only_pagecache, run_qwen4_with_vmem, serve_qwen4_with_vmem, Qwen4VmemRunReport,
+    TierByteRanges,
 };
 
 #[cfg(test)]
@@ -243,10 +245,21 @@ mod tests {
         assert!(plan.cpu_fixed_input_gib > 0.0);
         assert!(plan.fits_without_oom);
 
+        // Verify dynamic long-context KV headroom scaling & OpenAI JSON prompt extractor
+        let hr_2k = estimate_q4_kv_compute_headroom_mib(core::slice::from_ref(&gguf), 2048);
+        let hr_32k = estimate_q4_kv_compute_headroom_mib(core::slice::from_ref(&gguf), 32_768);
+        assert_eq!(hr_2k, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB);
+        assert!(hr_32k > hr_2k + 500.0);
+
+        let sample_json = r#"{"model":"qwen4","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hello \"VMem\"!\nExplain MoE."}]}"#;
+        let extracted = extract_openai_json_prompts(sample_json);
+        assert!(extracted.contains("Be concise."));
+        assert!(extracted.contains("Hello \"VMem\"!\nExplain MoE."));
+
         #[cfg(target_os = "linux")]
         {
             let so = ensure_linux_engram_shield_so()
-                .expect("Pure-Rust Linux Engram LD_PRELOAD shield must compile via rustc");
+                .expect("Pure-Rust Linux THP+Engram LD_PRELOAD shield v3 must compile via rustc");
             assert!(so.exists());
         }
     }

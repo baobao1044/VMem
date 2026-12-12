@@ -458,48 +458,133 @@ pub fn stream_transcode_matrix_to_hypervram(
     let num_groups = m * groups_per_row;
 
     let mut packed_q4 = vec![0u32; num_groups * U32_PER_GROUP];
-    let mut packed_meta = vec![0u32; (num_groups + 1) / 2];
-    let mut super_params = Vec::with_capacity(m * 2);
+    let mut packed_meta = vec![0u32; num_groups.div_ceil(2)];
+    let mut super_params = vec![0.0f32; m * 2];
 
-    // Bounded streaming chunk (`<= 4 MiB` FP32 scratch) so even a `128 MiB` matrix uses tiny host RAM!
-    let batch_rows = ((1024 * 1024) / k.max(1)).clamp(1, 128).min(m);
-    let mut raw_buf = vec![0u8; batch_rows * row_raw_bytes];
-    let mut fp32_buf = vec![0.0f32; batch_rows * k];
+    // Multi-threaded parallel streaming transcode when matrix >= 256 KiB FP32 equiv (`m >= 16`):
+    // Partitioning in even row counts guarantees `g_base` is always even (`(row_start * groups_per_row) % 2 == 0`),
+    // so every worker writes to 100% disjoint `packed_q4`, `packed_meta`, and `super_params` sub-slices!
+    let workers = if num_elements >= 65_536 && m >= 16 {
+        std::thread::available_parallelism()
+            .map(|p| p.get().clamp(1, 8))
+            .unwrap_or(2)
+            .min(m / 4)
+    } else {
+        1
+    };
 
-    let mut row_start = 0usize;
-    while row_start < m {
-        let cur_rows = (m - row_start).min(batch_rows);
-        let cur_raw = &mut raw_buf[..cur_rows * row_raw_bytes];
-        let cur_fp32 = &mut fp32_buf[..cur_rows * k];
-
-        let sub_off = slice_byte_offset + (row_start as u64) * (row_raw_bytes as u64);
-        gguf.read_tensor_slice(info, sub_off, cur_raw)?;
-        dequantize_gguf_bytes(info.ggml_type, cur_raw, cur_fp32)?;
-
-        let chunk_q4 = Group32Int4Tensor::quantize(cur_fp32, k);
-        let g_base = row_start * groups_per_row;
-        let g_cnt = cur_rows * groups_per_row;
-
-        packed_q4[g_base * U32_PER_GROUP..(g_base + g_cnt) * U32_PER_GROUP]
-            .copy_from_slice(&chunk_q4.packed_q4);
-        super_params.extend_from_slice(&chunk_q4.super_params);
-
-        for lg in 0..g_cnt {
-            let meta_word = chunk_q4.packed_meta[lg >> 1];
-            let pm = if (lg & 1) == 0 {
-                meta_word & 0xFFFF
-            } else {
-                meta_word >> 16
-            };
-            let gg = g_base + lg;
-            if (gg & 1) == 0 {
-                packed_meta[gg >> 1] |= pm;
-            } else {
-                packed_meta[gg >> 1] |= pm << 16;
-            }
+    if workers > 1 {
+        let mut rows_per_worker = m.div_ceil(workers);
+        if rows_per_worker % 2 == 1 {
+            rows_per_worker += 1;
         }
+        let batch_rows = ((512 * 1024) / k.max(1)).clamp(2, 128);
 
-        row_start += cur_rows;
+        let mut q4_rem = packed_q4.as_mut_slice();
+        let mut meta_rem = packed_meta.as_mut_slice();
+        let mut sp_rem = super_params.as_mut_slice();
+        let mut row_cursor = 0usize;
+
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(workers);
+            while row_cursor < m {
+                let r_cnt = (m - row_cursor).min(rows_per_worker);
+                let g_cnt = r_cnt * groups_per_row;
+                let meta_words = if row_cursor + r_cnt < m {
+                    g_cnt / 2
+                } else {
+                    meta_rem.len()
+                };
+
+                let (q4_part, q4_next) = q4_rem.split_at_mut(g_cnt * U32_PER_GROUP);
+                let (meta_part, meta_next) = meta_rem.split_at_mut(meta_words);
+                let (sp_part, sp_next) = sp_rem.split_at_mut(r_cnt * 2);
+                q4_rem = q4_next;
+                meta_rem = meta_next;
+                sp_rem = sp_next;
+
+                let r_base = row_cursor;
+                row_cursor += r_cnt;
+
+                handles.push(scope.spawn(move || -> Result<(), String> {
+                    let mut raw_buf = vec![0u8; batch_rows.min(r_cnt) * row_raw_bytes];
+                    let mut fp32_buf = vec![0.0f32; batch_rows.min(r_cnt) * k];
+                    let mut loc_r = 0usize;
+                    while loc_r < r_cnt {
+                        let cr = (r_cnt - loc_r).min(batch_rows);
+                        let sub_off = slice_byte_offset
+                            + ((r_base + loc_r) as u64) * (row_raw_bytes as u64);
+                        gguf.read_tensor_slice(info, sub_off, &mut raw_buf[..cr * row_raw_bytes])?;
+                        dequantize_gguf_bytes(
+                            info.ggml_type,
+                            &raw_buf[..cr * row_raw_bytes],
+                            &mut fp32_buf[..cr * k],
+                        )?;
+                        let cq = Group32Int4Tensor::quantize(&fp32_buf[..cr * k], k);
+                        let lg_base = loc_r * groups_per_row;
+                        let lg_cnt = cr * groups_per_row;
+                        q4_part[lg_base * U32_PER_GROUP..(lg_base + lg_cnt) * U32_PER_GROUP]
+                            .copy_from_slice(&cq.packed_q4);
+                        sp_part[loc_r * 2..(loc_r + cr) * 2].copy_from_slice(&cq.super_params);
+                        for i in 0..lg_cnt {
+                            let mw = cq.packed_meta[i >> 1];
+                            let pm = if (i & 1) == 0 { mw & 0xFFFF } else { mw >> 16 };
+                            let dst_g = lg_base + i;
+                            if (dst_g & 1) == 0 {
+                                meta_part[dst_g >> 1] |= pm;
+                            } else {
+                                meta_part[dst_g >> 1] |= pm << 16;
+                            }
+                        }
+                        loc_r += cr;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| "Transcode worker panicked".to_string())??;
+            }
+            Ok(())
+        })?;
+    } else {
+        let batch_rows = ((1024 * 1024) / k.max(1)).clamp(1, 128).min(m);
+        let mut raw_buf = vec![0u8; batch_rows * row_raw_bytes];
+        let mut fp32_buf = vec![0.0f32; batch_rows * k];
+        let mut row_start = 0usize;
+        while row_start < m {
+            let cur_rows = (m - row_start).min(batch_rows);
+            let cur_raw = &mut raw_buf[..cur_rows * row_raw_bytes];
+            let cur_fp32 = &mut fp32_buf[..cur_rows * k];
+
+            let sub_off = slice_byte_offset + (row_start as u64) * (row_raw_bytes as u64);
+            gguf.read_tensor_slice(info, sub_off, cur_raw)?;
+            dequantize_gguf_bytes(info.ggml_type, cur_raw, cur_fp32)?;
+
+            let chunk_q4 = Group32Int4Tensor::quantize(cur_fp32, k);
+            let g_base = row_start * groups_per_row;
+            let g_cnt = cur_rows * groups_per_row;
+
+            packed_q4[g_base * U32_PER_GROUP..(g_base + g_cnt) * U32_PER_GROUP]
+                .copy_from_slice(&chunk_q4.packed_q4);
+            super_params[row_start * 2..(row_start + cur_rows) * 2]
+                .copy_from_slice(&chunk_q4.super_params);
+
+            for lg in 0..g_cnt {
+                let meta_word = chunk_q4.packed_meta[lg >> 1];
+                let pm = if (lg & 1) == 0 {
+                    meta_word & 0xFFFF
+                } else {
+                    meta_word >> 16
+                };
+                let gg = g_base + lg;
+                if (gg & 1) == 0 {
+                    packed_meta[gg >> 1] |= pm;
+                } else {
+                    packed_meta[gg >> 1] |= pm << 16;
+                }
+            }
+            row_start += cur_rows;
+        }
     }
 
     Ok(Group32Int4Tensor {

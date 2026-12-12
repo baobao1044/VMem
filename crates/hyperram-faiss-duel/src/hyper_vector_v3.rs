@@ -365,13 +365,39 @@ impl HyperVectorV3 {
             PlaneLayout::Split8Plus4 => self.padded_dim,
         };
 
-        // Stage 1: Coarse IVF cell selection.
-        let mut coarse_acc = TopKAccumulator::new(probes, self.metric);
-        for c in 0..self.nlist {
-            let cen = &self.coarse_centroids[c * self.dim..(c + 1) * self.dim];
-            coarse_acc.push(c, metric_distance(self.metric, query, cen));
-        }
-        let selected_cells = coarse_acc.into_sorted_vec();
+        // Stage 1: Coarse IVF cell selection (zero-alloc argbest fast-path for `nprobe == 1`).
+        let mut single_cell_buf = [(0usize, 0.0f32); 1];
+        let multi_cell_vec;
+        let selected_cells: &[(usize, f32)] = if probes == 1 {
+            let mut best_c = 0usize;
+            let mut best_v = metric_distance(
+                self.metric,
+                query,
+                &self.coarse_centroids[0..self.dim],
+            );
+            for c in 1..self.nlist {
+                let cen = &self.coarse_centroids[c * self.dim..(c + 1) * self.dim];
+                let d = metric_distance(self.metric, query, cen);
+                let better = match self.metric {
+                    MetricType::L2 => d < best_v,
+                    MetricType::InnerProduct => d > best_v,
+                };
+                if better {
+                    best_v = d;
+                    best_c = c;
+                }
+            }
+            single_cell_buf[0] = (best_c, best_v);
+            &single_cell_buf
+        } else {
+            let mut coarse_acc = TopKAccumulator::new(probes, self.metric);
+            for c in 0..self.nlist {
+                let cen = &self.coarse_centroids[c * self.dim..(c + 1) * self.dim];
+                coarse_acc.push(c, metric_distance(self.metric, query, cen));
+            }
+            multi_cell_vec = coarse_acc.into_sorted_vec();
+            &multi_cell_vec
+        };
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let use_avx2 = std::is_x86_feature_detected!("avx2");
@@ -388,10 +414,34 @@ impl HyperVectorV3 {
         // so Stage 2 requires ZERO heap allocations per candidate!
         let mut stage2_acc = TopKAccumulator::new(shortlist_cap, self.metric);
 
-        let mut q_i8 = vec![0i8; self.padded_dim];
-        // Cache per-probed-cell `q_tilde` (`q - C_c` for L2, `q` for IP) and cell base scalar for Stage 3.
-        let mut cell_q_f32 = vec![0.0f32; selected_cells.len() * self.padded_dim];
-        let mut cell_base_scalar = vec![0.0f32; selected_cells.len()];
+        // Stack fast-path (`<= 512` dims, `<= 4` probes) eliminates 3 per-query heap allocations!
+        let mut q_i8_stack = [0i8; 512];
+        let mut q_i8_heap = Vec::new();
+        let q_i8: &mut [i8] = if self.padded_dim <= 512 {
+            &mut q_i8_stack[..self.padded_dim]
+        } else {
+            q_i8_heap.resize(self.padded_dim, 0);
+            &mut q_i8_heap
+        };
+
+        let needed_qf32 = selected_cells.len() * self.padded_dim;
+        let mut cell_q_stack = [0.0f32; 4 * 512];
+        let mut cell_q_heap = Vec::new();
+        let cell_q_f32: &mut [f32] = if needed_qf32 <= cell_q_stack.len() {
+            &mut cell_q_stack[..needed_qf32]
+        } else {
+            cell_q_heap.resize(needed_qf32, 0.0);
+            &mut cell_q_heap
+        };
+
+        let mut base_stack = [0.0f32; 8];
+        let mut base_heap = Vec::new();
+        let cell_base_scalar: &mut [f32] = if selected_cells.len() <= base_stack.len() {
+            &mut base_stack[..selected_cells.len()]
+        } else {
+            base_heap.resize(selected_cells.len(), 0.0);
+            &mut base_heap
+        };
 
         let (high_shift, mid_low_center): (u32, f32) = match self.layout {
             PlaneLayout::Split4Plus4 => (4, 7.5),
@@ -403,7 +453,7 @@ impl HyperVectorV3 {
 
         // Shared `i8` quantization for InnerProduct (where `q_tilde == query` across all cells).
         let ip_shared_qi8 = if self.metric == MetricType::InnerProduct {
-            Some(quantize_padded_i8(query, self.padded_dim, &mut q_i8))
+            Some(quantize_padded_i8(query, self.padded_dim, q_i8))
         } else {
             None
         };
@@ -430,7 +480,7 @@ impl HyperVectorV3 {
                         q_cell[d] = 0.0;
                     }
                     cell_base_scalar[slot_idx] = qc_norm_sq;
-                    quantize_padded_i8(&q_cell[..self.dim], self.padded_dim, &mut q_i8)
+                    quantize_padded_i8(&q_cell[..self.dim], self.padded_dim, q_i8)
                 }
                 MetricType::InnerProduct => {
                     q_cell[..self.dim].copy_from_slice(query);
@@ -444,46 +494,54 @@ impl HyperVectorV3 {
 
             let mid_bias = mid_low_center * (q_i8_sum_active as f32);
 
-            // Stage 2: Scan ONLY the `0.5 B/dim` High-Nibble Plane via AVX2 `vpmaddubsw`!
-            for local_idx in 0..cnt {
-                let hp_off = local_idx * half_padded;
-                let high_dot = if q_scale == 0.0 {
-                    0i32
-                } else if use_avx2 {
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    unsafe {
-                        dot_nibble4_avx2(
-                            cell.high_plane.as_ptr().add(hp_off),
-                            q_i8.as_ptr(),
+            // Stage 2: Scan ONLY the `0.5 B/dim` High-Nibble Plane via inlined AVX2 `vpmaddubsw`
+            // (zero per-candidate function call / `vzeroupper` transitions; 4-candidate `vphaddd` batching for 128d)!
+            if use_avx2 && q_scale != 0.0 {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                unsafe {
+                    scan_cell_high_plane_avx2(
+                        cell,
+                        q_i8,
+                        self.chunks64,
+                        half_padded,
+                        slot_idx,
+                        self.metric,
+                        cell_base_scalar[slot_idx],
+                        q_scale,
+                        q_sum_hat_active,
+                        high_mult,
+                        mid_bias,
+                        &mut stage2_acc,
+                    );
+                }
+            } else {
+                for local_idx in 0..cnt {
+                    let hp_off = local_idx * half_padded;
+                    let high_dot = if q_scale == 0.0 {
+                        0i32
+                    } else {
+                        dot_nibble4_scalar(
+                            &cell.high_plane[hp_off..hp_off + half_padded],
+                            q_i8,
                             self.chunks64,
                         )
-                    }
-                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-                    {
-                        0
-                    }
-                } else {
-                    dot_nibble4_scalar(
-                        &cell.high_plane[hp_off..hp_off + half_padded],
-                        &q_i8,
-                        self.chunks64,
-                    )
-                };
+                    };
 
-                let approx_qr_dot = cell.zero_points[local_idx] * q_sum_hat_active
-                    + (cell.scales[local_idx] * q_scale)
-                        * ((high_dot as f32) * high_mult + mid_bias);
+                    let approx_qr_dot = cell.zero_points[local_idx] * q_sum_hat_active
+                        + (cell.scales[local_idx] * q_scale)
+                            * ((high_dot as f32) * high_mult + mid_bias);
 
-                let coarse_score = match self.metric {
-                    MetricType::L2 => {
-                        cell_base_scalar[slot_idx] + cell.res_norm_sq[local_idx]
-                            - 2.0 * approx_qr_dot
-                    }
-                    MetricType::InnerProduct => cell_base_scalar[slot_idx] + approx_qr_dot,
-                };
+                    let coarse_score = match self.metric {
+                        MetricType::L2 => {
+                            cell_base_scalar[slot_idx] + cell.res_norm_sq[local_idx]
+                                - 2.0 * approx_qr_dot
+                        }
+                        MetricType::InnerProduct => cell_base_scalar[slot_idx] + approx_qr_dot,
+                    };
 
-                let packed_token = (slot_idx << 32) | local_idx;
-                stage2_acc.push(packed_token, coarse_score);
+                    let packed_token = (slot_idx << 32) | local_idx;
+                    stage2_acc.push(packed_token, coarse_score);
+                }
             }
         }
 
@@ -818,6 +876,111 @@ unsafe fn dot_nibble4_avx2(hp: *const u8, q_ptr: *const i8, chunks64: usize) -> 
     let s2 = _mm_add_epi32(s128, sh1);
     let sh2 = _mm_shuffle_epi32(s2, 0b10_11_00_01);
     _mm_cvtsi128_si32(_mm_add_epi32(s2, sh2))
+}
+
+/// Whole-cell AVX2 Stage-2 High-Plane scanner: keeps `q_i8` vector registers resident across the
+/// entire cell (`0` per-candidate `vzeroupper` transitions!) and batches 4 candidates per `vphaddd`
+/// reduction when `chunks64 == 2` (`128d`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_cell_high_plane_avx2(
+    cell: &HyperIvfCell,
+    q_i8: &[i8],
+    chunks64: usize,
+    half_padded: usize,
+    slot_idx: usize,
+    metric: MetricType,
+    base_scalar: f32,
+    q_scale: f32,
+    q_sum_hat_active: f32,
+    high_mult: f32,
+    mid_bias: f32,
+    stage2_acc: &mut TopKAccumulator,
+) {
+    let cnt = cell.ids.len();
+    let hp_base = cell.high_plane.as_ptr();
+    let q_ptr = q_i8.as_ptr();
+    let slot_hi = slot_idx << 32;
+
+    if chunks64 == 2 {
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let ones_i16 = _mm256_set1_epi16(1);
+        let q0 = _mm256_loadu_si256(q_ptr as *const __m256i);
+        let q1 = _mm256_loadu_si256(q_ptr.add(32) as *const __m256i);
+        let q2 = _mm256_loadu_si256(q_ptr.add(64) as *const __m256i);
+        let q3 = _mm256_loadu_si256(q_ptr.add(96) as *const __m256i);
+
+        macro_rules! eval_one_128d {
+            ($p:expr) => {{
+                let vh0 = _mm256_loadu_si256($p as *const __m256i);
+                let vh1 = _mm256_loadu_si256(($p).add(32) as *const __m256i);
+                let s0 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(vh0, mask_0f), q0),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(vh0, 4), mask_0f), q1),
+                );
+                let s1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(vh1, mask_0f), q2),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(vh1, 4), mask_0f), q3),
+                );
+                _mm256_madd_epi16(_mm256_add_epi16(s0, s1), ones_i16)
+            }};
+        }
+
+        let mut i = 0usize;
+        while i + 4 <= cnt {
+            let p = hp_base.add(i * 64);
+            let v0 = eval_one_128d!(p);
+            let v1 = eval_one_128d!(p.add(64));
+            let v2 = eval_one_128d!(p.add(128));
+            let v3 = eval_one_128d!(p.add(192));
+
+            let h01 = _mm256_hadd_epi32(v0, v1);
+            let h23 = _mm256_hadd_epi32(v2, v3);
+            let h0123 = _mm256_hadd_epi32(h01, h23);
+            let sums4 = _mm_add_epi32(
+                _mm256_castsi256_si128(h0123),
+                _mm256_extracti128_si256(h0123, 1),
+            );
+            let mut dots = [0i32; 4];
+            _mm_storeu_si128(dots.as_mut_ptr() as *mut __m128i, sums4);
+
+            for u in 0..4 {
+                let idx = i + u;
+                let approx_qr = cell.zero_points[idx] * q_sum_hat_active
+                    + (cell.scales[idx] * q_scale) * ((dots[u] as f32) * high_mult + mid_bias);
+                let score = match metric {
+                    MetricType::L2 => base_scalar + cell.res_norm_sq[idx] - 2.0 * approx_qr,
+                    MetricType::InnerProduct => base_scalar + approx_qr,
+                };
+                stage2_acc.push(slot_hi | idx, score);
+            }
+            i += 4;
+        }
+        while i < cnt {
+            let hd = dot_nibble4_avx2(hp_base.add(i * 64), q_ptr, 2);
+            let approx_qr = cell.zero_points[i] * q_sum_hat_active
+                + (cell.scales[i] * q_scale) * ((hd as f32) * high_mult + mid_bias);
+            let score = match metric {
+                MetricType::L2 => base_scalar + cell.res_norm_sq[i] - 2.0 * approx_qr,
+                MetricType::InnerProduct => base_scalar + approx_qr,
+            };
+            stage2_acc.push(slot_hi | i, score);
+            i += 1;
+        }
+        return;
+    }
+
+    for local_idx in 0..cnt {
+        let hd = dot_nibble4_avx2(hp_base.add(local_idx * half_padded), q_ptr, chunks64);
+        let approx_qr = cell.zero_points[local_idx] * q_sum_hat_active
+            + (cell.scales[local_idx] * q_scale) * ((hd as f32) * high_mult + mid_bias);
+        let score = match metric {
+            MetricType::L2 => base_scalar + cell.res_norm_sq[local_idx] - 2.0 * approx_qr,
+            MetricType::InnerProduct => base_scalar + approx_qr,
+        };
+        stage2_acc.push(slot_hi | local_idx, score);
+    }
 }
 
 #[inline]

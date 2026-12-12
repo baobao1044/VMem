@@ -29,16 +29,11 @@ pub const KV_PAGE_TOKENS: usize = 1 << KV_PAGE_SHIFT; // 256 tokens
 /// over both uncompressed FP32 KV-cache and HyperVRAM Group-32 INT4 KV-cache.
 pub const KV_ATTENTION_OPENCL_SOURCE: &str = r#"
 inline float kv_dot_u32_q4(uint u, __local const float* qp) {
-    float s = 0.0f;
-    s = mad((float)( u        & 0xFu), qp[0], s);
-    s = mad((float)((u >>  4) & 0xFu), qp[1], s);
-    s = mad((float)((u >>  8) & 0xFu), qp[2], s);
-    s = mad((float)((u >> 12) & 0xFu), qp[3], s);
-    s = mad((float)((u >> 16) & 0xFu), qp[4], s);
-    s = mad((float)((u >> 20) & 0xFu), qp[5], s);
-    s = mad((float)((u >> 24) & 0xFu), qp[6], s);
-    s = mad((float)( u >> 28        ), qp[7], s);
-    return s;
+    float s0 = mad((float)( u        & 0xFu), qp[0], (float)((u >> 16) & 0xFu) * qp[4]);
+    float s1 = mad((float)((u >>  4) & 0xFu), qp[1], (float)((u >> 20) & 0xFu) * qp[5]);
+    float s2 = mad((float)((u >>  8) & 0xFu), qp[2], (float)((u >> 24) & 0xFu) * qp[6]);
+    float s3 = mad((float)((u >> 12) & 0xFu), qp[3], (float)( u >> 28        ) * qp[7]);
+    return (s0 + s1) + (s2 + s3);
 }
 
 // Baseline GPU FP32 KV-Cache Multi-Head Flash-Decoding Attention (1 workgroup = 128 threads per query head).
@@ -340,22 +335,34 @@ __kernel void flash_decode_kv_int4_kernel(
                 const float v_scale_step = vsp.y * (1.0f / 15.0f);
 
                 uint i = i_page;
+                float page_acc_a = 0.0f;
+                float page_acc_b = 0.0f;
                 for (; i + 4u <= i_end; i += 4u) {
-                    #pragma unroll
-                    for (uint u = 0u; u < 4u; ++u) {
-                        const uint ii = i + u;
-                        const float prob = scores[ii];
-                        const uint tok_idx = kv_head_tok_base + t_base + ii;
-                        const uint g = tok_idx * groups_per_tok + grp_d;
-                        const uint pair = v_meta[g >> 1];
-                        const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
-                        const float v_scale = (float)(pm & 0xFFu) * v_scale_step;
-                        const float v_min = mad((float)(pm >> 8), vsp.y, vsp.x);
-                        const uint vw = v_q4_u32[tok_idx * words_per_tok + word_d];
-                        const uint nib = (vw >> shift_d) & 0xFu;
-                        acc0 = mad(prob, mad((float)nib, v_scale, v_min), acc0);
-                    }
+                    const uint t0 = kv_head_tok_base + t_base + i;
+                    const uint g0 = t0 * groups_per_tok + grp_d;
+                    const uint pm0 = ((g0 & 1u) == 0u) ? (v_meta[g0 >> 1] & 0xFFFFu) : (v_meta[g0 >> 1] >> 16);
+                    const uint nib0 = (v_q4_u32[t0 * words_per_tok + word_d] >> shift_d) & 0xFu;
+                    page_acc_a = mad(scores[i], mad((float)nib0, (float)(pm0 & 0xFFu) * v_scale_step, mad((float)(pm0 >> 8), vsp.y, vsp.x)), page_acc_a);
+
+                    const uint t1 = t0 + 1u;
+                    const uint g1 = t1 * groups_per_tok + grp_d;
+                    const uint pm1 = ((g1 & 1u) == 0u) ? (v_meta[g1 >> 1] & 0xFFFFu) : (v_meta[g1 >> 1] >> 16);
+                    const uint nib1 = (v_q4_u32[t1 * words_per_tok + word_d] >> shift_d) & 0xFu;
+                    page_acc_b = mad(scores[i + 1u], mad((float)nib1, (float)(pm1 & 0xFFu) * v_scale_step, mad((float)(pm1 >> 8), vsp.y, vsp.x)), page_acc_b);
+
+                    const uint t2 = t0 + 2u;
+                    const uint g2 = t2 * groups_per_tok + grp_d;
+                    const uint pm2 = ((g2 & 1u) == 0u) ? (v_meta[g2 >> 1] & 0xFFFFu) : (v_meta[g2 >> 1] >> 16);
+                    const uint nib2 = (v_q4_u32[t2 * words_per_tok + word_d] >> shift_d) & 0xFu;
+                    page_acc_a = mad(scores[i + 2u], mad((float)nib2, (float)(pm2 & 0xFFu) * v_scale_step, mad((float)(pm2 >> 8), vsp.y, vsp.x)), page_acc_a);
+
+                    const uint t3 = t0 + 3u;
+                    const uint g3 = t3 * groups_per_tok + grp_d;
+                    const uint pm3 = ((g3 & 1u) == 0u) ? (v_meta[g3 >> 1] & 0xFFFFu) : (v_meta[g3 >> 1] >> 16);
+                    const uint nib3 = (v_q4_u32[t3 * words_per_tok + word_d] >> shift_d) & 0xFu;
+                    page_acc_b = mad(scores[i + 3u], mad((float)nib3, (float)(pm3 & 0xFFu) * v_scale_step, mad((float)(pm3 >> 8), vsp.y, vsp.x)), page_acc_b);
                 }
+                acc0 += (page_acc_a + page_acc_b);
                 for (; i < i_end; ++i) {
                     const float prob = scores[i];
                     const uint tok_idx = kv_head_tok_base + t_base + i;

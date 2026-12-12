@@ -168,15 +168,61 @@ fn parallel_prepare_files(
                     let (ref rel, ref path) = files[idx];
                     let res = fs::read(path).map(|data| {
                         let c_refs = chunk_bytes(&data, cfg);
-                        let mut chunks = Vec::with_capacity(c_refs.len());
-                        for cref in c_refs {
-                            let slice = &data[cref.offset..cref.offset + cref.length];
-                            let sketch = compute_sketch(slice);
-                            chunks.push(PreparedChunk {
-                                cref,
-                                sketch,
-                            });
-                        }
+                        let chunks: Vec<PreparedChunk> = if c_refs.len() >= 128 {
+                            let workers = std::thread::available_parallelism()
+                                .map(|n| n.get().clamp(1, 16))
+                                .unwrap_or(4)
+                                .min(c_refs.len() / 32);
+                            if workers > 1 {
+                                let per_w = c_refs.len().div_ceil(workers);
+                                std::thread::scope(|sc| {
+                                    let mut hs = Vec::with_capacity(workers);
+                                    for wid in 0..workers {
+                                        let s_i = wid * per_w;
+                                        if s_i >= c_refs.len() {
+                                            break;
+                                        }
+                                        let e_i = (s_i + per_w).min(c_refs.len());
+                                        let sub = &c_refs[s_i..e_i];
+                                        let d_ref = &data;
+                                        hs.push(sc.spawn(move || {
+                                            sub.iter()
+                                                .map(|cr| {
+                                                    let sl = &d_ref[cr.offset..cr.offset + cr.length];
+                                                    PreparedChunk {
+                                                        cref: cr.clone(),
+                                                        sketch: compute_sketch(sl),
+                                                    }
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }));
+                                    }
+                                    hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                                })
+                            } else {
+                                c_refs
+                                    .into_iter()
+                                    .map(|cref| {
+                                        let slice = &data[cref.offset..cref.offset + cref.length];
+                                        PreparedChunk {
+                                            sketch: compute_sketch(slice),
+                                            cref,
+                                        }
+                                    })
+                                    .collect()
+                            }
+                        } else {
+                            c_refs
+                                .into_iter()
+                                .map(|cref| {
+                                    let slice = &data[cref.offset..cref.offset + cref.length];
+                                    PreparedChunk {
+                                        sketch: compute_sketch(slice),
+                                        cref,
+                                    }
+                                })
+                                .collect()
+                        };
                         PreparedFile {
                             relative_path: rel.clone(),
                             is_meta: is_metadata_like(rel),

@@ -23,16 +23,18 @@
 //!    exact ChatML-tokenized `qwen4exp` 16-head 2-gram & 3-gram rows at `QD=16`.
 
 use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engram::EngramAccelerator;
 use crate::gguf::{
-    open_gguf_shards, read_exact_at, solve_three_tier_split, GgufFile,
-    DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at, solve_three_tier_split,
+    GgufFile, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 
 /// Byte-range classification of Shard 1 tensors across Tier-1 (GPU VRAM) and Tier-2 (Host RAM).
@@ -295,21 +297,44 @@ fn query_nvidia_vram_mib() -> Option<u64> {
         .ok()
 }
 
-/// Pure-`std` zero-dependency Rust `cdylib` source for Linux `LD_PRELOAD` Engram VFS Readahead Shield.
-/// Neutralizes `llama_mmap`'s unconditional `posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)` on
-/// secondary multi-shard PLE Engram files (`-00002-of-` etc.), preventing `64x` (`256 KiB`) wasted SSD readahead.
+/// Pure-`std` zero-dependency Rust `cdylib` source for Linux `LD_PRELOAD` Kernel Shield v3:
+/// 1. Neutralizes `llama_mmap`'s unconditional `posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)` on
+///    secondary multi-shard PLE Engram files (`-00002-of-` etc.) -> `POSIX_FADV_RANDOM` (`64x` less wasted SSD I/O).
+/// 2. Automatically backs large (`>= 16 MiB`) anonymous `mmap` allocations (such as the `4.79 GiB`
+///    `CPU_REPACK` Sparse-MoE weight arena) with `2 MiB` Transparent HugePages (`MADV_HUGEPAGE`),
+///    slashing dTLB entries `512x` (`1.25M` 4 KiB PTEs -> `2,452` 2 MiB PMDs)!
 const LINUX_ENGRAM_SHIELD_RS: &str = r#"// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
 use core::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
 const POSIX_FADV_RANDOM: c_int = 1;
 const POSIX_FADV_SEQUENTIAL: c_int = 2;
+const MAP_ANONYMOUS: c_int = 0x20;
+const MADV_HUGEPAGE: c_int = 14;
+const MIN_THP_BYTES: usize = 16 * 1024 * 1024;
+
+static REAL_FADVISE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static REAL_MMAP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static REAL_MADVISE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[inline]
+unsafe fn resolve_cached(slot: &AtomicPtr<c_void>, sym_cstr: &[u8]) -> *mut c_void {
+    let mut p = slot.load(Ordering::Relaxed);
+    if p.is_null() {
+        p = dlsym(RTLD_NEXT, sym_cstr.as_ptr() as *const c_char);
+        if !p.is_null() {
+            slot.store(p, Ordering::Relaxed);
+        }
+    }
+    p
 }
 
 fn is_secondary_engram_shard(fd: c_int) -> bool {
@@ -328,7 +353,7 @@ fn is_secondary_engram_shard(fd: c_int) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int {
     type FnFadvise = unsafe extern "C" fn(c_int, i64, i64, c_int) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"posix_fadvise\0".as_ptr() as *const c_char);
+    let sym = resolve_cached(&REAL_FADVISE, b"posix_fadvise\0");
     if sym.is_null() {
         return 0;
     }
@@ -345,17 +370,60 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice:
 pub unsafe extern "C" fn posix_fadvise64(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int {
     posix_fadvise(fd, offset, len, advice)
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn mmap(
+    addr: *mut c_void,
+    length: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: i64,
+) -> *mut c_void {
+    type FnMmap = unsafe extern "C" fn(*mut c_void, usize, c_int, c_int, c_int, i64) -> *mut c_void;
+    type FnMadvise = unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int;
+    let sym = resolve_cached(&REAL_MMAP, b"mmap\0");
+    if sym.is_null() {
+        return (-1isize) as *mut c_void;
+    }
+    let real_mmap: FnMmap = core::mem::transmute(sym);
+    let ptr = real_mmap(addr, length, prot, flags, fd, offset);
+    if ptr != ((-1isize) as *mut c_void)
+        && !ptr.is_null()
+        && (flags & MAP_ANONYMOUS) != 0
+        && length >= MIN_THP_BYTES
+    {
+        let madv = resolve_cached(&REAL_MADVISE, b"madvise\0");
+        if !madv.is_null() {
+            let real_madv: FnMadvise = core::mem::transmute(madv);
+            let _ = real_madv(ptr, length, MADV_HUGEPAGE);
+        }
+    }
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mmap64(
+    addr: *mut c_void,
+    length: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: i64,
+) -> *mut c_void {
+    mmap(addr, length, prot, flags, fd, offset)
+}
 "#;
 
-/// Compiles (or reuses cached) pure-`std` Rust `libvmem_engram_shield_v2.so` on Linux via `rustc`.
+/// Compiles (or reuses cached) pure-`std` Rust `libvmem_engram_shield_v3.so` on Linux via `rustc`.
 pub fn ensure_linux_engram_shield_so() -> Option<PathBuf> {
     if !cfg!(target_os = "linux") {
         let _ = LINUX_ENGRAM_SHIELD_RS.len();
         return None;
     }
     let dir = std::env::temp_dir();
-    let rs_path = dir.join("vmem_engram_shield_v2.rs");
-    let so_path = dir.join("libvmem_engram_shield_v2.so");
+    let rs_path = dir.join("vmem_engram_shield_v3.rs");
+    let so_path = dir.join("libvmem_engram_shield_v3.so");
     if so_path.exists() {
         if let Ok(meta) = std::fs::metadata(&so_path) {
             if meta.len() > 1024 {
@@ -671,4 +739,318 @@ pub fn parse_llama_cli_tps(stdout: &str) -> (Option<f64>, Option<f64>) {
         }
     }
     (None, None)
+}
+
+/// Zero-dependency JSON string extractor for OpenAI `/v1/chat/completions` (`"content"`) and
+/// `/completion` (`"prompt"`) payloads so `serve_qwen4_with_vmem` can pre-stage exact ChatML
+/// PLE Engram rows at `QD=16` before forwarding the HTTP request to the resident backend!
+pub fn extract_openai_json_prompts(body: &str) -> String {
+    let mut combined = String::new();
+    for key in ["\"content\"", "\"prompt\""] {
+        let mut rest = body;
+        while let Some(pos) = rest.find(key) {
+            let after_key = &rest[pos + key.len()..];
+            rest = after_key;
+            let trimmed = after_key.trim_start();
+            let Some(after_colon) = trimmed.strip_prefix(':') else {
+                continue;
+            };
+            let val_start = after_colon.trim_start();
+            let Some(mut chars) = val_start.strip_prefix('"').map(|s| s.chars()) else {
+                continue;
+            };
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            match esc {
+                                'n' => combined.push('\n'),
+                                'r' => combined.push('\r'),
+                                't' => combined.push('\t'),
+                                '"' | '\\' | '/' => combined.push(esc),
+                                _ => combined.push(esc),
+                            }
+                        }
+                    }
+                    other => combined.push(other),
+                }
+            }
+        }
+    }
+    combined
+}
+
+struct ChildKillGuard(Child);
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Persistent Zero-Reload OpenAI-Compatible Resident Server (`0s` reload between queries,
+/// context-aware `-ncmoe` solver, `libvmem_engram_shield_v3.so` `2 MiB` THP + `POSIX_FADV_RANDOM`,
+/// and real-time per-request `QD=16` ChatML `EngramAccelerator` pre-staging with SSE streaming!).
+pub fn serve_qwen4_with_vmem(
+    model_shard1: &Path,
+    llama_bin_dir: &Path,
+    listen_addr: &str,
+    ctx_tokens: usize,
+    vram_budget_mib: f64,
+    ram_budget_mib: f64,
+) -> Result<(), String> {
+    let shards = Arc::new(open_gguf_shards(model_shard1)?);
+    let kv_headroom_mib = estimate_q4_kv_compute_headroom_mib(&shards, ctx_tokens);
+    let plan = solve_three_tier_split(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib);
+    let ncmoe = plan.recommended_ncmoe;
+    let shard1_reclaim_spans = non_engram_page_spans(&shards[0]);
+
+    for &(off, len) in &shard1_reclaim_spans {
+        fadvise_dontneed_range(&shards[0].file, off, len);
+    }
+
+    let shield_so = ensure_linux_engram_shield_so();
+    let srv_exe = if cfg!(windows) {
+        llama_bin_dir.join("llama-server.exe")
+    } else {
+        llama_bin_dir.join("llama-server")
+    };
+    if !srv_exe.exists() {
+        return Err(format!("`llama-server` not found at `{}`", srv_exe.display()));
+    }
+
+    let listen_port: u16 = listen_addr
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8080);
+    let backend_port = listen_port.wrapping_add(10_000).max(10_240);
+    let backend_addr = format!("127.0.0.1:{backend_port}");
+
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(2);
+
+    let mut cmd = Command::new(&srv_exe);
+    cmd.args([
+        "-m",
+        &model_shard1.to_string_lossy(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &backend_port.to_string(),
+        "-ngl",
+        "99",
+        "-ncmoe",
+        &ncmoe.to_string(),
+        "-fit",
+        "off",
+        "--no-warmup",
+        "-fa",
+        "on",
+        "-ctk",
+        "q4_0",
+        "-ctv",
+        "q4_0",
+        "-lm",
+        "dio",
+        "-lzm",
+        "on",
+        "-ot",
+        "per_layer_token_embd=CPU",
+        "-c",
+        &ctx_tokens.to_string(),
+        "-b",
+        "512",
+        "-ub",
+        "256",
+        "-t",
+        &cpu_threads.to_string(),
+        "--reasoning",
+        "off",
+    ]);
+    append_ld_library_path(&mut cmd, llama_bin_dir);
+    if let Some(ref so) = shield_so {
+        cmd.env("LD_PRELOAD", so.to_string_lossy().into_owned());
+    }
+
+    println!("================================================================================");
+    println!("  VMem v3 Persistent Zero-Reload OpenAI Server (`Qwen4-35B-A3B` Resident Mode)");
+    println!("================================================================================");
+    println!(
+        "  * Context = {} tok (KV Headroom = {:.0} MiB) -> Solved `-ncmoe {}` (VRAM = {:.2} GiB | Locked THP RAM = {:.2} GiB)",
+        ctx_tokens, kv_headroom_mib, ncmoe, plan.predicted_vram_weights_gib, plan.predicted_cpu_moe_ram_gib
+    );
+    println!(
+        "  * Spawning resident backend on `{}` (Rust THP+Engram Shield = {})...",
+        backend_addr,
+        shield_so.is_some()
+    );
+
+    let t_boot = Instant::now();
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning llama-server: {e}"))?;
+    let _guard = ChildKillGuard(child);
+
+    // Background Shard-1 Zero-Pollution Shepherd while resident server boots
+    let stop_shepherd = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_shepherd);
+    let shard1_path = shards[0].path.clone();
+    let shepherd = std::thread::spawn(move || {
+        if let Ok(f1) = File::open(&shard1_path) {
+            while !stop_bg.load(Ordering::Relaxed) {
+                for &(off, len) in &shard1_reclaim_spans {
+                    fadvise_dontneed_range(&f1, off, len);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            for &(off, len) in &shard1_reclaim_spans {
+                fadvise_dontneed_range(&f1, off, len);
+            }
+        }
+    });
+
+    // Poll `/health` until resident model is 100% loaded into VRAM + Locked THP Host RAM
+    loop {
+        if let Ok(mut s) = TcpStream::connect(&backend_addr) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+                break;
+            }
+        }
+        if t_boot.elapsed() > Duration::from_secs(600) {
+            stop_shepherd.store(true, Ordering::Relaxed);
+            return Err("Timed out waiting for resident llama-server /health".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    stop_shepherd.store(true, Ordering::Relaxed);
+    let _ = shepherd.join();
+
+    println!(
+        "  * Resident Model READY in {:.2}s (VRAM = {:?} MiB | Used RAM = {:?} MiB)!",
+        t_boot.elapsed().as_secs_f64(),
+        query_nvidia_vram_mib(),
+        query_linux_used_ram_mib()
+    );
+    println!("  * Listening on `http://{listen_addr}` (`/v1/chat/completions` with real-time QD=16 Engram pre-staging!)");
+
+    // Persistent `AMAC` + `VirtualRamPool` EngramAccelerator shared across all HTTP requests!
+    let engram_entry = shards.iter().enumerate().find_map(|(si, sh)| {
+        sh.tensors
+            .iter()
+            .position(|t| t.name.contains("per_layer_token_embd") || t.name.contains("engram"))
+            .map(|ti| (si, ti))
+    });
+    let acc_mutex = if let Some((si, ti)) = engram_entry {
+        Some((
+            si,
+            Arc::new(Mutex::new(EngramAccelerator::new(
+                &shards,
+                &shards[si].tensors[ti],
+                65_536,
+                4_096,
+            )?)),
+        ))
+    } else {
+        None
+    };
+
+    let listener = TcpListener::bind(listen_addr)
+        .map_err(|e| format!("Failed binding VMem OpenAI proxy on `{listen_addr}`: {e}"))?;
+
+    for incoming in listener.incoming() {
+        let Ok(client) = incoming else { continue };
+        let shards_cl = Arc::clone(&shards);
+        let acc_cl = acc_mutex.as_ref().map(|(si, m)| (*si, Arc::clone(m)));
+        let backend_cl = backend_addr.clone();
+        let bin_cl = llama_bin_dir.to_path_buf();
+        let model_cl = model_shard1.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = proxy_http_with_engram_prestage(
+                client,
+                &backend_cl,
+                &shards_cl,
+                acc_cl,
+                &bin_cl,
+                &model_cl,
+            );
+        });
+    }
+    Ok(())
+}
+
+fn proxy_http_with_engram_prestage(
+    mut client: TcpStream,
+    backend_addr: &str,
+    shards: &[GgufFile],
+    acc_opt: Option<(usize, Arc<Mutex<EngramAccelerator>>)>,
+    llama_bin_dir: &Path,
+    model_shard1: &Path,
+) -> Result<(), String> {
+    let mut raw_req = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = client.read(&mut tmp).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        raw_req.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw_req.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if raw_req.len() > 2 * 1024 * 1024 {
+            return Err("HTTP header too large".into());
+        }
+    }
+
+    let headers_str = String::from_utf8_lossy(&raw_req[..header_end]);
+    let content_len: usize = headers_str
+        .lines()
+        .find_map(|l| {
+            let low = l.to_ascii_lowercase();
+            low.strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+
+    while raw_req.len() < header_end + content_len {
+        let n = client.read(&mut tmp).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        raw_req.extend_from_slice(&tmp[..n]);
+    }
+
+    // Real-time QD=16 PLE Engram pre-staging BEFORE forwarding POST request to resident GPU+THP backend!
+    if content_len > 0 {
+        if let Some((si, acc_arc)) = acc_opt {
+            let body_str = String::from_utf8_lossy(&raw_req[header_end..]);
+            let prompt_txt = extract_openai_json_prompts(&body_str);
+            if !prompt_txt.is_empty() {
+                let chatml = format!(
+                    "<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n<|thought|>\n\n<|end_thought|>\n\n"
+                );
+                let toks = tokenize_prompt_via_llama(llama_bin_dir, model_shard1, &chatml);
+                if let Ok(mut acc) = acc_arc.lock() {
+                    let _ = acc.lookup_batch_accelerated(&shards[si], &toks, 16);
+                }
+            }
+        }
+    }
+
+    let mut backend = TcpStream::connect(backend_addr).map_err(|e| e.to_string())?;
+    backend.write_all(&raw_req).map_err(|e| e.to_string())?;
+    let _ = std::io::copy(&mut backend, &mut client);
+    Ok(())
 }

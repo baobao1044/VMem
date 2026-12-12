@@ -733,7 +733,191 @@ pub unsafe fn count_range_block_avx2(ptr: *const u8, bw: u8, d_lo: u32, d_hi: u3
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+unsafe fn unpack_count_ge_8lane_const<const BW: usize, const PERIOD: usize>(
+    ptr: *const u8,
+    target: u32,
+) -> usize {
+    let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFF);
+    let mask = _mm256_set1_epi32(((1u32 << BW) - 1) as i32);
+    let v_tm1 = _mm256_set1_epi32((target - 1) as i32);
+    let mut cnt32 = _mm256_setzero_si256();
+    let groups = 128 / PERIOD;
+    let words_per_group = (PERIOD * BW) / 32;
+
+    for g in 0..groups {
+        let base_ptr = ptr.add(g * words_per_group * 32);
+        let mut cur_w = usize::MAX;
+        let mut w0 = _mm256_setzero_si256();
+        for sub in 0..PERIOD {
+            let bit_pos = sub * BW;
+            let w_idx = bit_pos >> 5;
+            let shift = bit_pos & 31;
+            if w_idx != cur_w {
+                w0 = _mm256_loadu_si256(base_ptr.add(w_idx * 32) as *const __m256i);
+                cur_w = w_idx;
+            }
+            let val = if shift + BW <= 32 {
+                let s = _mm256_srl_epi32(w0, _mm_cvtsi32_si128(shift as i32));
+                _mm256_and_si256(s, mask)
+            } else {
+                let w1 = _mm256_loadu_si256(base_ptr.add((w_idx + 1) * 32) as *const __m256i);
+                let lo = _mm256_srl_epi32(w0, _mm_cvtsi32_si128(shift as i32));
+                let hi = _mm256_sll_epi32(w1, _mm_cvtsi32_si128((32 - shift) as i32));
+                w0 = w1;
+                cur_w = w_idx + 1;
+                _mm256_and_si256(_mm256_or_si256(lo, hi), mask)
+            };
+            // Single-instruction signed compare since `0 <= val < 2^31` and `0 <= target - 1 < 2^31`!
+            cnt32 = _mm256_sub_epi32(cnt32, _mm256_cmpgt_epi32(val, v_tm1));
+        }
+    }
+
+    let sum64 = _mm256_add_epi64(
+        _mm256_and_si256(cnt32, mask_lo32),
+        _mm256_srli_epi64(cnt32, 32),
+    );
+    hsum_u64_avx2(sum64) as usize
+}
+
+/// Dedicated one-sided AVX2 `count_ge` (`s_i >= target` across all 1024 slots):
+/// - Eliminates per-block 16-byte LUT construction and Port-5 `vpshufb` saturation on `bw == 4`
+///   via multi-port `_mm256_cmpgt_epi8(nibble, target - 1)`.
+/// - Uses dedicated immediate-shift `_mm256_srli_epi32` + 1-op `_mm256_cmpgt_epi32` for `bw = 6, 12, 16`
+///   (cutting predicate instruction count 3x vs two-sided `count_range_block_avx2`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
 #[inline]
 pub unsafe fn count_ge_block_avx2(ptr: *const u8, bw: u8, target: u32) -> usize {
-    count_range_block_avx2(ptr, bw, target, max_packed_value(bw))
+    if target == 0 {
+        return VARPFOR_BLOCK_LEN;
+    }
+    let max_v = max_packed_value(bw);
+    if target > max_v {
+        return 0;
+    }
+    let zero = _mm256_setzero_si256();
+    let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFF);
+
+    match bw {
+        0 => 0,
+        1 => popcnt_128b_avx2(ptr) as usize,
+        2 => count_range_block_avx2(ptr, 2, target, 3),
+        4 => {
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let v_tm1 = _mm256_set1_epi8((target - 1) as i8);
+            let mut bacc0 = zero;
+            let mut bacc1 = zero;
+            for w in (0..16).step_by(2) {
+                let v0 = _mm256_loadu_si256(ptr.add(w * 32) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add((w + 1) * 32) as *const __m256i);
+                let lo0 = _mm256_and_si256(v0, mask_0f);
+                let hi0 = _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f);
+                let lo1 = _mm256_and_si256(v1, mask_0f);
+                let hi1 = _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask_0f);
+                bacc0 = _mm256_sub_epi8(
+                    _mm256_sub_epi8(bacc0, _mm256_cmpgt_epi8(lo0, v_tm1)),
+                    _mm256_cmpgt_epi8(hi0, v_tm1),
+                );
+                bacc1 = _mm256_sub_epi8(
+                    _mm256_sub_epi8(bacc1, _mm256_cmpgt_epi8(lo1, v_tm1)),
+                    _mm256_cmpgt_epi8(hi1, v_tm1),
+                );
+            }
+            hsum_u64_avx2(_mm256_sad_epu8(_mm256_add_epi8(bacc0, bacc1), zero)) as usize
+        }
+        8 => {
+            let v_t = _mm256_set1_epi8(target as u8 as i8);
+            let mut total = zero;
+            for batch in 0..4 {
+                let mut bacc = zero;
+                for step in 0..8 {
+                    let v = _mm256_loadu_si256(ptr.add((batch * 8 + step) * 32) as *const __m256i);
+                    let ge = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_t), v);
+                    bacc = _mm256_sub_epi8(bacc, ge);
+                }
+                total = _mm256_add_epi64(total, _mm256_sad_epu8(bacc, zero));
+            }
+            hsum_u64_avx2(total) as usize
+        }
+        6 => {
+            // 16 tuples x 6 bits = 96 bits = 3 YMM words (8 groups of 3 YMM words = 24 YMM words = 768 B)
+            let mask6 = _mm256_set1_epi32(0x3F);
+            let v_tm1 = _mm256_set1_epi32((target - 1) as i32);
+            let mut cnt = zero;
+            for grp in 0..8 {
+                let p = ptr.add(grp * 3 * 32);
+                let w0 = _mm256_loadu_si256(p as *const __m256i);
+                let w1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
+                let w2 = _mm256_loadu_si256(p.add(64) as *const __m256i);
+
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(w0, mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w0, 6), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w0, 12), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w0, 18), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w0, 24), mask6), v_tm1));
+                let s5 = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(w0, 30), _mm256_slli_epi32(w1, 2)), mask6);
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(s5, v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 4), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 10), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 16), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 22), mask6), v_tm1));
+                let s10 = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(w1, 28), _mm256_slli_epi32(w2, 4)), mask6);
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(s10, v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w2, 2), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w2, 8), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w2, 14), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w2, 20), mask6), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_srli_epi32(w2, 26), v_tm1));
+            }
+            let sum64 = _mm256_add_epi64(_mm256_and_si256(cnt, mask_lo32), _mm256_srli_epi64(cnt, 32));
+            hsum_u64_avx2(sum64) as usize
+        }
+        12 => {
+            let mask12 = _mm256_set1_epi32(0x0FFF);
+            let v_tm1 = _mm256_set1_epi32((target - 1) as i32);
+            let mut cnt = zero;
+            for grp in 0..16 {
+                let p = ptr.add(grp * 3 * 32);
+                let w0 = _mm256_loadu_si256(p as *const __m256i);
+                let w1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
+                let w2 = _mm256_loadu_si256(p.add(64) as *const __m256i);
+
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(w0, mask12), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w0, 12), mask12), v_tm1));
+                let d2 = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(w0, 24), _mm256_slli_epi32(w1, 8)), mask12);
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(d2, v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 4), mask12), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w1, 16), mask12), v_tm1));
+                let d5 = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(w1, 28), _mm256_slli_epi32(w2, 4)), mask12);
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(d5, v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_srli_epi32(w2, 8), mask12), v_tm1));
+                cnt = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_srli_epi32(w2, 20), v_tm1));
+            }
+            let sum64 = _mm256_add_epi64(_mm256_and_si256(cnt, mask_lo32), _mm256_srli_epi64(cnt, 32));
+            hsum_u64_avx2(sum64) as usize
+        }
+        16 => {
+            let mask16 = _mm256_set1_epi32(0x0000_FFFF);
+            let v_tm1 = _mm256_set1_epi32((target - 1) as i32);
+            let mut cnt0 = zero;
+            let mut cnt1 = zero;
+            for w in (0..64).step_by(2) {
+                let v0 = _mm256_loadu_si256(ptr.add(w * 32) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add((w + 1) * 32) as *const __m256i);
+                cnt0 = _mm256_sub_epi32(cnt0, _mm256_cmpgt_epi32(_mm256_and_si256(v0, mask16), v_tm1));
+                cnt0 = _mm256_sub_epi32(cnt0, _mm256_cmpgt_epi32(_mm256_srli_epi32(v0, 16), v_tm1));
+                cnt1 = _mm256_sub_epi32(cnt1, _mm256_cmpgt_epi32(_mm256_and_si256(v1, mask16), v_tm1));
+                cnt1 = _mm256_sub_epi32(cnt1, _mm256_cmpgt_epi32(_mm256_srli_epi32(v1, 16), v_tm1));
+            }
+            let cnt = _mm256_add_epi32(cnt0, cnt1);
+            let sum64 = _mm256_add_epi64(_mm256_and_si256(cnt, mask_lo32), _mm256_srli_epi64(cnt, 32));
+            hsum_u64_avx2(sum64) as usize
+        }
+        32 => count_range_block_avx2(ptr, 32, target, u32::MAX),
+        3 => unpack_count_ge_8lane_const::<3, 32>(ptr, target),
+        5 => unpack_count_ge_8lane_const::<5, 32>(ptr, target),
+        7 => unpack_count_ge_8lane_const::<7, 32>(ptr, target),
+        10 => unpack_count_ge_8lane_const::<10, 16>(ptr, target),
+        _ => unreachable!(),
+    }
 }

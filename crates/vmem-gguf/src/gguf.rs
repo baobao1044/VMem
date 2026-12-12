@@ -393,6 +393,43 @@ pub fn open_gguf_shards<P: AsRef<Path>>(primary_path: P) -> Result<Vec<GgufFile>
 /// (`ctx <= 2048`), `ubatch <= 256` CUDA compute graph workspace, and allocator alignment slack.
 pub const DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB: f64 = 480.0;
 
+/// Dynamically scales `q4_0` FlashAttention KV-cache + compute graph VRAM headroom (`MiB`) for any
+/// target `ctx_tokens` (`2048 ..= 262144`), automatically shifting `+1..+N` MoE blocks to Host RAM
+/// at long contexts (`8K..64K+`) so GPU VRAM never overflows.
+pub fn estimate_q4_kv_compute_headroom_mib(shards: &[GgufFile], ctx_tokens: usize) -> f64 {
+    if ctx_tokens <= 2048 {
+        return DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB;
+    }
+    let extra_toks = (ctx_tokens - 2048) as f64;
+    let per_tok_mib = shards
+        .first()
+        .and_then(|sh0| {
+            let arch = match sh0.metadata.get("general.architecture") {
+                Some(GgufValue::Str(s)) => s.as_str(),
+                _ => return None,
+            };
+            let n_layers = sh0
+                .metadata
+                .get(&format!("{arch}.block_count"))
+                .and_then(|v| v.as_u64())? as f64;
+            let kv_heads = sh0
+                .metadata
+                .get(&format!("{arch}.attention.head_count_kv"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4) as f64;
+            let head_dim = sh0
+                .metadata
+                .get(&format!("{arch}.attention.key_length"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(128) as f64;
+            // `q4_0` K + V (`18 B / 32 elems = 0.5625 B/elem` x 2) + ~20% FlashAttention graph slack
+            let kv_bytes_per_tok = n_layers * kv_heads * head_dim * 2.0 * 0.5625 * 1.25;
+            Some((kv_bytes_per_tok / (1024.0 * 1024.0)).max(0.035))
+        })
+        .unwrap_or(0.055);
+    DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB + extra_toks * per_tok_mib
+}
+
 /// Analytical 3-Tier (`VRAM <-> Locked Host RAM CPU-MoE <-> SSD Lazy Engram`) Memory Placement Plan.
 #[derive(Debug, Clone)]
 pub struct ThreeTierPlacementPlan {

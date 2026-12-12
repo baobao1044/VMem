@@ -145,14 +145,14 @@ flowchart TD
 | :--- | :--- | :--- | :---: |
 | **DRAM Streaming Roofline** (`128 MiB = 21.3x L3`, 8T AVX2) | Raw `Vec<u32>` 4x-AVX2: `14.13–14.53 GB/s` | `SimdForArray`: **`129.52 GB/s`** (`4b` `count_ge`, `128.18` `sum`, Turbo `144.70`) · **`61.79 GB/s`** (`8b`) | **`8.9x` (`4b`) / `4.3x` (`8b`)** over physical DRAM wall |
 | **60s Sustained RAPL Energy** (`512 MiB` logical, `60.60 s` 8T) | Raw `Vec<u32>` 8T: `12.94 GB/s`, `1.225 GB/Pkg-J` | `SplitPlanePfor` (`200 MiB`): **`35.07 GB/s` mean**, **`3.079 GB/Pkg-J`** (`11.39 W` avg) | **`2.71x` sustained BW · `2.51x` `GB/Joule`** |
-| **Skewed Outliers (`Dist C`)** (`64 MiB`, `0.5%` 32b patches) | `FastLanes-1024`: `6.22x`, `18.08` (1T) / `31.33 GB/s` (8T) | **`VarWidthPfor` v3**: **`6.22x` (`10.29 MiB`)**, **`35.66–50.42 GB/s` (1T) / `45.56 GB/s` (8T)** | **`1.97x–2.33x` (1T) / `1.45x` (8T)** vs. `FastLanes` |
-| **`W^X` AVX2 JIT Operator Fusion** (`32 MiB`, `50%` selectivity) | Two-pass `Unfused`: `0.73 GB/s` (GB) / `1.06 GB/s` (DotI8, `252 mJ`) | `W^X JIT` (`0x20`): **`2.54 GB/s` (`3.47x` GroupBy)** · **`10.96 GB/s` (`10.38x` DotI8, `28.4 mJ` 8T)** | **`10.38x` speedup · `8.40x` lower RAPL energy** |
-| **`ClickBench` + Telemetry** (`4,000,000` rows, `95.37 MiB`) | Raw Columnar: `1.89–28.41 ms`, `95.37 MiB` (`136.7 mJ` Q4) | `HyperRAM v3` (`31.29 MiB` core = **`3.05x`**): **`0.09 ms` (`176.9 GB/s` Q1) · `0.80 ms` (`6.8 mJ` Q4)** | **`20.92x` (Q1) · `5.62x` (Q2) · `6.50x` (Q3) · `18.17x` (Q4)** |
-| **Vector Search vs. `FAISS`** (`16,384 x 128d`, `R@10 >= 0.99–1.00`) | `FaissIvfSq8 (np=64)`: stuck at `R@10 = 0.9869` (`2,686–2,874 QPS`) | **`HyperVectorV3-8+4`**: **`R@10 = 0.9912–1.0000`**, **`53,353 / 36,529 QPS`** (`88%–90.6%` pruned) | **`13.60x–18.56x` QPS** & breaks `SQ8` recall ceiling |
-| **Dual-GPU `HyperVRAM` GEMV** (`Radeon 520` & `Intel UHD 620`) | Two-pass `Unfused INT4`: `1.70x–5.28x` *slower* than `FP32` (`36.54 MiB`) | **`HyperVRAM Fused INT4`** (`4.54 MiB` = **`7.09x`**): **`0.29 ms`** (`1024x2048` R520) · **`29.59 GB/s`** (UHD 620) | **`3.06x` vs. FP32 (R520) · `1.82x` (UHD 620) · `5.28x–6.24x` vs. Unfused** |
-| **Dual-GPU `INT4` `KV-Cache`** (`MHA 2048` / `GQA 4096`, `2 GiB`) | `GPU FP32 KV`: `1.53 ms` (`21.94 GB/s`), max `16,384` GQA tokens | **`HyperVRAM INT4 KV`** (**`7.11x`**): **`0.71 ms` (`47.50 GB/s`, Cosine `0.99997`)**, **`116,457` tokens** | **`2.16x` faster Flash-Decoding · `7.11x` LLM context** |
+| **Skewed Outliers (`Dist C`)** (`64 MiB`, `0.5%` 32b patches) | `FastLanes-1024`: `6.22x`, `22.40–27.36` (1T) / `39.98–46.91 GB/s` (8T) | **`VarWidthPfor` v3**: **`6.22x` (`10.29 MiB`)**, **`sum` `39.30–64.49 GB/s` (1T) / `55.29` (8T) · `cnt_ge` `32.59–52.88` (1T) / `53.57 GB/s` (8T)** | **Beats `FastLanes` & `Vortex` on BOTH `sum` & `count_ge` (`1.15x–2.36x`)** |
+| **`W^X` AVX2 JIT Operator Fusion** (`32 MiB`, `1%..50%` sel) | Two-pass `Unfused`: `1.00 GB/s` (GB) / `1.16 GB/s` (DotI8, `218 mJ`) | `W^X JIT` (`0x20` + `vptest`): **`15.17 GB/s` (`13.13x` DotI8 @ 50%, `19.6 mJ`) · `15.18 GB/s` (`1.16x` @ 1% 8T)** | **`1.16x–13.13x` across ALL `1%..50%` · `11.16x` lower RAPL energy** |
+| **`ClickBench` + Telemetry** (`4,000,000` rows, `95.37 MiB`) | Raw Columnar: `1.71–30.34 ms`, `95.37 MiB` (`221.7 mJ` Q4) | `HyperRAM v3` (`31.29 MiB` core = **`3.05x`**): **`0.06 ms` (`272.8 GB/s` Q1, `0.5 mJ`) · `0.78 ms` (`8.3 mJ` Q4)** | **`29.19x` (Q1) · `5.43x` (Q2) · `6.52x` (Q3) · `21.25x` (Q4)** |
+| **Vector Search vs. `FAISS`** (`16,384 x 128d`, `R@10 >= 0.99–1.00`) | `FaissIvfSq8 (np=64)`: stuck at `R@10 = 0.9869` (`2,823 QPS`) | **`HyperVectorV3`**: **`R@10 = 0.9900–1.0000`**, **`65,027 / 60,825 / 41,519 QPS`** (`97,058 QPS`, `P99 = 13.2 us` @ `np=1`) | **`21.54x–23.03x` QPS** & breaks `SQ8` recall ceiling |
+| **Dual-GPU `HyperVRAM` GEMV** (`Radeon 520` & `Intel UHD 620`, `2048x4096`) | `GPU FP32`: `1.12 ms` (R520) / `1.62 ms` (UHD 620); `Unfused`: `5.90–6.63 ms` | **`HyperVRAM 4-Row Tiled INT4`** (`4.54 MiB` = **`7.09x`**): **`0.2879 ms` (`116.64 GB/s` R520) · `0.3428 ms` (`97.96 GB/s` UHD 620)** | **`3.90x` vs. FP32 (R520) · `4.72x` (UHD 620) · `19.3x–20.5x` vs. Unfused** |
+| **Dual-GPU `INT4` `KV-Cache`** (`MHA 2048` / `GQA 4096`, `2 GiB`) | `GPU FP32 KV`: `1.54 ms` (`21.87 GB/s`), max `16,384` GQA tokens | **`HyperVRAM INT4 KV`** (**`7.11x`**): **`0.6826 ms` (`49.18 GB/s`, Cosine `0.999973`)**, **`116,457` tokens** | **`2.25x` faster Flash-Decoding · `7.11x` LLM context** |
 | **`VirtualRamPool` & `AMAC`** (`64 MiB` = `16,384` 4KB pages) | `64.00 MiB` raw; serial pool P50 `268.3 ns` (`Raw Vec<u64>` `112.5 ns`) | **`15.05 MiB` (`4.252x`)**, `21.7 ns` L1d `read_u64`; `3.97 ms` auto-tuned `AMAC` **`36.7 ns`** (`47.7 ns` @ 64M) | **`4.25x` RAM capacity · `7.12x` MLP (`2.36x` faster than Raw!)** |
-| **Real SSD & QLC `FlashStream`** (`C:` 870 EVO SATA, `D:` USB, QLC) | `4KB` `sync_all`: `7.26 s` (`C:`) / `7.56 s` (`D:`); uncoalesced dedup `WAF = 62.079` | `2 MiB` Superblocks + `MiDAS` + `LeaFTL` + `WOM-v`: **`0.12 s` (`C:`) / `0.37 s` (`D:`)**, **`WAF = 1.000–1.008`** | **`63.0x` SATA / `20.4x` USB speedup · `0` QLC block erases** |
+| **Real SSD & QLC `FlashStream`** (`C:` 870 EVO SATA, `D:` USB, QLC) | `4KB` `sync_all`: `7.26 s` (`C:`) / `7.56 s` (`D:`); 3k files `6.52 s`; `WAF = 62.079` | `SHA-NI`/`AVX2 8-Way` (`621.4 MB/s` CPU) + `2 MiB` Superblocks + `MiDAS` + `WOM-v`: **`0.12 s` (`C:`) · `0.226 s` (3k files, `28.8x`)**, **`WAF = 1.000–1.008`** | **`63.0x` SATA / `28.8x` 3k-file USB (`609.6 MB/s` eff) · `0` erases** |
 | **Colab `NVIDIA Tesla T4` `HyperVRAM`** (`15 GiB` GDDR6, Ubuntu Linux) | `GPU Unfused INT4`: `0.5249 ms`, `36.54 MiB`; `FP32` 32L GQA max `119,301` tok | **`HyperVRAM Fused INT4`**: **`0.2027 ms` (`165.66 GB/s` logical, `4.54 MiB`)**, **`847,998` GQA / `211,999` MHA tok** | **`2.59x` vs. Unfused (`13.35x` vs. CPU) · `7.11x` T4 context** |
 | **Live `Qwen4-35B-A3B` (`56.38B`) on Free Colab T4** (`15 GiB` VRAM + `11 GiB` RAM, `0B` Swap) | `29.83 GiB` `UD-IQ4_XS` (`-lm mmap -ncmoe 15`): `pp256 = 25.08`, `tg64 = 11.09`, live CLI `3.5 / 5.1 tok/s` (`182.4s` cold) | **`VMem v2` (`-lm dio -ncmoe 11` + Rust `POSIX_FADV_RANDOM` Shield + `QD=16` Engram)**: **`pp256 = 101.96 ± 0.62` (`4.07x`), `tg64 = 16.11`**, live CLI **`32.1–35.3 / 13.8–15.5 tok/s`** (`IQ2_S`: `108.25 / 35.0 tok/s`) | **`9.2x–13.6x` live prefill · `2.7x–3.04x` live gen · `0%` OOM** |
 
@@ -182,7 +182,7 @@ Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`)
 
 | Layer / Nhóm | Crate Path | Key Components & Responsibilities |
 | :--- | :--- | :--- |
-| **FlashStream Storage (5)** | [`crates/vector-cdc`](crates/vector-cdc) | Hashless AVX2/scalar Content-Defined Chunking (`4.35 GB/s`), `fast_hash64`, FIPS 180-4 `SHA-256` |
+| **FlashStream Storage (5)** | [`crates/vector-cdc`](crates/vector-cdc) | Hashless AVX2/scalar Content-Defined Chunking (`4.35 GB/s`), `fast_hash64`, Hardware `SHA-NI` + `AVX2 8-Way` SIMD `SHA-256` |
 | | [`crates/delta-lz`](crates/delta-lz) | $O(1)$ sampled `EntropyGate` ($\tau_H = 7.65$), `Odess` 3-super-feature similarity sketch, Delta & LZ4 codecs |
 | | [`crates/midas-store`](crates/midas-store) | `MidasClassifier` ($K=4$ Markov `FDP`), `2 MiB` `SuperblockStore`, `LeaFTL` `LearnedIndex`, `FLSHSTRM` atomic footer |
 | | [`crates/nand-womv`](crates/nand-womv) | `QlcNandSimulator` (FDP, Greedy GC, $q=16$ `WOM-v` monotonic coset coding) & `UsbTransferSim` |
@@ -205,7 +205,7 @@ Every crate under [`crates/`](crates/) uses pure Rust `std` (`edition = "2021"`)
 | | [`crates/hyperram-faiss-duel`](crates/hyperram-faiss-duel) | AVX2 `FaissFlatFp32`, `Sq8`, `Sq4`, `PqAdc` (`16x256` ADC), `IvfSq8` vs. unbiased `HyperVectorV3` |
 | | [`crates/hyperram-vram`](crates/hyperram-vram) | Dynamic zero-link `OpenCL.dll` Dual-GPU Fused `INT4` GEMV & Compressed `INT4` `KV-Cache` Flash-Decoding |
 | | [`crates/hyperram-v3`](crates/hyperram-v3) | Unified 7-suite low-commit (`<= 140 MiB` `SuiteMemGuard`) CPU + RAPL + Dual-GPU verification CLI |
-| **Zero-CUDA GGUF & Engram LLM (1)** | [`crates/vmem-gguf`](crates/vmem-gguf) | Zero-RAM GGUF v2/v3 multi-shard parser, calibrated `-ncmoe` 3-tier solver, pure-Rust `LD_PRELOAD` `POSIX_FADV_RANDOM` Engram Shield, `30.10x` Cold / `1,127.82x` Warm `EngramAccelerator`, `run-qwen4` DIO orchestrator (`9.2x–13.6x` live prefill, `2.7x–3.04x` live gen), & Zero-CUDA 4-vendor OpenCL Sparse-MoE + PLE LLM engine |
+| **Zero-CUDA GGUF & Engram LLM (1)** | [`crates/vmem-gguf`](crates/vmem-gguf) | Zero-RAM GGUF v2/v3 multi-shard parser, context-aware `-ncmoe` 3-tier solver, pure-Rust `LD_PRELOAD` `2 MiB` THP (`MADV_HUGEPAGE`) + `POSIX_FADV_RANDOM` Shield v3, `30.10x` Cold / `1,127.82x` Warm `EngramAccelerator`, `run-qwen4` & persistent `0s`-reload OpenAI `serve-qwen4` daemon, & Zero-CUDA 4-vendor OpenCL Sparse-MoE + PLE LLM engine |
 
 ---
 
@@ -290,8 +290,11 @@ cargo run --release -j 2 -p vmem-gguf -- inspect path/to/model-00001-of-00002.gg
 cargo run --release -j 2 -p vmem-gguf -- bench-engram path/to/model-00001-of-00002.gguf 512 16
 cargo run --release -j 2 -p vmem-gguf -- bench-tensor path/to/model-00001-of-00002.gguf attn_qkv_gate 20
 
-# Run full Qwen4-35B-A3B (29.83 GiB UD-IQ4_XS) end-to-end with VMem v2 (-lm dio + Rust Engram Shield + QD=16 ChatML pre-stage):
+# Run full Qwen4-35B-A3B (29.83 GiB UD-IQ4_XS) end-to-end with VMem v3 (-lm dio + Rust THP/Engram Shield + QD=16 ChatML pre-stage):
 cargo run --release -j 2 -p vmem-gguf -- run-qwen4 path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf path/to/llama_bin "Your prompt here" 220 14912 11000
+
+# Launch persistent Zero-Reload OpenAI-compatible (/v1/chat/completions) Resident Server with dynamic context -ncmoe & live QD=16 Engram pre-staging:
+cargo run --release -j 2 -p vmem-gguf -- serve-qwen4 path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf path/to/llama_bin 127.0.0.1:8080 4096 14912 11000
 ```
 
 ---

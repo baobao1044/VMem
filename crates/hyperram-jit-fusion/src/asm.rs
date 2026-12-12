@@ -644,6 +644,13 @@ impl X64Assembler {
         self.code.push(0xC0 | (dst.low3() << 3) | src.enc());
     }
 
+    /// `vptest s1_ymm, s2_ymm` (`VEX.256.66.0F38.W0 17 /r`) — sets `ZF = 1` iff `(s1 & s2) == 0`.
+    pub fn vptest_rr(&mut self, s1: VolatileYmm, s2: VolatileYmm) {
+        self.emit_vex3(false, false, 0x02, false, 0, true, 0x01);
+        self.code.push(0x17);
+        self.code.push(0xC0 | (s1.enc() << 3) | s2.enc());
+    }
+
     /// Horizontally sums the `4 x u64` lanes of `src` into `dst_gpr` using volatile `scratch0`/`scratch1`.
     pub fn emit_hsum_u64_ymm(
         &mut self,

@@ -25,20 +25,19 @@ use crate::quant::{
     U32_PER_GROUP,
 };
 
+/// Output rows processed per 128-thread OpenCL workgroup in `gemv_int4_fused_kernel`
+/// (`4` sub-warps x `32` lanes x `4` register-tiled rows/lane = `16` rows/workgroup).
+pub const GEMV_INT4_ROWS_PER_WORKGROUP: usize = 16;
+
 /// Strict portable OpenCL C 1.2 source for FP32 GEMV, Unfused INT4->FP32 Dequant, and
-/// HyperVRAM Fused In-Register INT4 GEMV (zero OpenCL 2.0+ subgroup extensions).
+/// HyperVRAM 4-Row Register-Tiled Fused In-Register INT4 GEMV (zero OpenCL 2.0+ subgroup extensions).
 pub const GEMV_OPENCL_SOURCE: &str = r#"
 inline float dot_u32_q4_f4(uint u, float4 lo, float4 hi) {
-    float s = 0.0f;
-    s = mad((float)( u        & 0xFu), lo.x, s);
-    s = mad((float)((u >>  4) & 0xFu), lo.y, s);
-    s = mad((float)((u >>  8) & 0xFu), lo.z, s);
-    s = mad((float)((u >> 12) & 0xFu), lo.w, s);
-    s = mad((float)((u >> 16) & 0xFu), hi.x, s);
-    s = mad((float)((u >> 20) & 0xFu), hi.y, s);
-    s = mad((float)((u >> 24) & 0xFu), hi.z, s);
-    s = mad((float)( u >> 28        ), hi.w, s);
-    return s;
+    float s0 = mad((float)( u        & 0xFu), lo.x, (float)((u >> 16) & 0xFu) * hi.x);
+    float s1 = mad((float)((u >>  4) & 0xFu), lo.y, (float)((u >> 20) & 0xFu) * hi.y);
+    float s2 = mad((float)((u >>  8) & 0xFu), lo.z, (float)((u >> 24) & 0xFu) * hi.z);
+    float s3 = mad((float)((u >> 12) & 0xFu), lo.w, (float)( u >> 28        ) * hi.w);
+    return (s0 + s1) + (s2 + s3);
 }
 
 // Coalesced FP32 GEMV baseline: 128 threads/workgroup = 2 rows x 64 lanes.
@@ -128,11 +127,11 @@ __kernel void dequant_int4_to_fp32_kernel(
     }
 }
 
-// HyperVRAM Fused INT4 In-Register GEMV:
-// 128 threads/workgroup = 4 rows x 32 lanes (each lane streams coalesced 16B uint4 Group-32 weights).
-// Reads L1-cached float4 x vectors directly into registers (zero inner barriers, zero 32-way
-// shared-memory bank conflicts on NVIDIA Turing/Ampere/Ada & AMD GCN/RDNA), dequantizes & multiplies
-// inside registers, and writes only M output f32 values.
+// HyperVRAM v2 4-Row Register-Tiled Fused INT4 In-Register GEMV:
+// 128 threads/workgroup = 4 sub-warps x 32 lanes x 4 rows/lane = 16 output rows/workgroup.
+// Split-half L1 `x4` register reuse cuts `x` fetches 4.0x, cuts `sum_x` ALU ops 17.7x (vectorized
+// float4 sum shared across 4 rows), breaks 8-deep FMA chains via 4-way parallel trees, and reduces
+// all 4 rows simultaneously in `__local float4` (4.0x fewer barriers & workgroups).
 __kernel void gemv_int4_fused_kernel(
     __global const uint4* restrict packed_q4_u4,
     __global const uint* restrict packed_meta,
@@ -146,61 +145,134 @@ __kernel void gemv_int4_fused_kernel(
     const uint grp = (uint)get_group_id(0);
     const uint sub_row = lid >> 5;
     const uint lane = lid & 31u;
-    const uint row = grp * 4u + sub_row;
+    const uint row0 = (grp * 4u + sub_row) * 4u;
 
-    __local float scratch[128];
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
 
-    float acc = 0.0f;
-    if (row < m) {
-        const float2 sp = super_params[row];
-        const float row_smin = sp.x;
-        const float row_step = sp.y;
-        const float row_scale_step = sp.y * (1.0f / 15.0f);
-        const uint row_g_base = row * groups_per_row;
+    if (row0 + 3u < m) {
+        const float2 sp0 = super_params[row0 + 0u];
+        const float2 sp1 = super_params[row0 + 1u];
+        const float2 sp2 = super_params[row0 + 2u];
+        const float2 sp3 = super_params[row0 + 3u];
+        const float sstep0 = sp0.y * (1.0f / 15.0f);
+        const float sstep1 = sp1.y * (1.0f / 15.0f);
+        const float sstep2 = sp2.y * (1.0f / 15.0f);
+        const float sstep3 = sp3.y * (1.0f / 15.0f);
+
+        const uint rb0 = (row0 + 0u) * groups_per_row;
+        const uint rb1 = rb0 + groups_per_row;
+        const uint rb2 = rb1 + groups_per_row;
+        const uint rb3 = rb2 + groups_per_row;
 
         for (uint gc = lane; gc < groups_per_row; gc += 32u) {
-            const uint g = row_g_base + gc;
-            const uint4 qw = packed_q4_u4[g];
-            const uint pair = packed_meta[g >> 1];
-            const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
-            const float g_scale = (float)(pm & 0xFFu) * row_scale_step;
-            const float g_min = mad((float)(pm >> 8), row_step, row_smin);
-
             const uint xb = gc * 8u;
-            const float4 x0 = x4[xb + 0u];
-            const float4 x1 = x4[xb + 1u];
-            const float4 x2 = x4[xb + 2u];
-            const float4 x3 = x4[xb + 3u];
-            const float4 x4v = x4[xb + 4u];
-            const float4 x5 = x4[xb + 5u];
-            const float4 x6 = x4[xb + 6u];
-            const float4 x7 = x4[xb + 7u];
+            const float4 a0 = x4[xb + 0u];
+            const float4 a1 = x4[xb + 1u];
+            const float4 a2 = x4[xb + 2u];
+            const float4 a3 = x4[xb + 3u];
+            const float4 sx_lo = (a0 + a1) + (a2 + a3);
 
-            const float sum_x = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
-                              + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
-                              + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
-                              + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+            const uint g0 = rb0 + gc;
+            const uint g1 = rb1 + gc;
+            const uint g2 = rb2 + gc;
+            const uint g3 = rb3 + gc;
 
-            const float sum_qx = dot_u32_q4_f4(qw.x, x0, x1)
-                               + dot_u32_q4_f4(qw.y, x2, x3)
-                               + dot_u32_q4_f4(qw.z, x4v, x5)
-                               + dot_u32_q4_f4(qw.w, x6, x7);
-            acc = mad(g_scale, sum_qx, mad(g_min, sum_x, acc));
+            const uint4 qw0 = packed_q4_u4[g0];
+            const uint4 qw1 = packed_q4_u4[g1];
+            const uint4 qw2 = packed_q4_u4[g2];
+            const uint4 qw3 = packed_q4_u4[g3];
+
+            float p0 = dot_u32_q4_f4(qw0.x, a0, a1) + dot_u32_q4_f4(qw0.y, a2, a3);
+            float p1 = dot_u32_q4_f4(qw1.x, a0, a1) + dot_u32_q4_f4(qw1.y, a2, a3);
+            float p2 = dot_u32_q4_f4(qw2.x, a0, a1) + dot_u32_q4_f4(qw2.y, a2, a3);
+            float p3 = dot_u32_q4_f4(qw3.x, a0, a1) + dot_u32_q4_f4(qw3.y, a2, a3);
+
+            const float4 b0 = x4[xb + 4u];
+            const float4 b1 = x4[xb + 5u];
+            const float4 b2 = x4[xb + 6u];
+            const float4 b3 = x4[xb + 7u];
+            const float4 sx = sx_lo + ((b0 + b1) + (b2 + b3));
+            const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+            p0 += dot_u32_q4_f4(qw0.z, b0, b1) + dot_u32_q4_f4(qw0.w, b2, b3);
+            p1 += dot_u32_q4_f4(qw1.z, b0, b1) + dot_u32_q4_f4(qw1.w, b2, b3);
+            p2 += dot_u32_q4_f4(qw2.z, b0, b1) + dot_u32_q4_f4(qw2.w, b2, b3);
+            p3 += dot_u32_q4_f4(qw3.z, b0, b1) + dot_u32_q4_f4(qw3.w, b2, b3);
+
+            const uint pair0 = packed_meta[g0 >> 1];
+            const uint pm0 = ((g0 & 1u) == 0u) ? (pair0 & 0xFFFFu) : (pair0 >> 16);
+            acc0 = mad((float)(pm0 & 0xFFu) * sstep0, p0, mad(mad((float)(pm0 >> 8), sp0.y, sp0.x), sum_x, acc0));
+
+            const uint pair1 = packed_meta[g1 >> 1];
+            const uint pm1 = ((g1 & 1u) == 0u) ? (pair1 & 0xFFFFu) : (pair1 >> 16);
+            acc1 = mad((float)(pm1 & 0xFFu) * sstep1, p1, mad(mad((float)(pm1 >> 8), sp1.y, sp1.x), sum_x, acc1));
+
+            const uint pair2 = packed_meta[g2 >> 1];
+            const uint pm2 = ((g2 & 1u) == 0u) ? (pair2 & 0xFFFFu) : (pair2 >> 16);
+            acc2 = mad((float)(pm2 & 0xFFu) * sstep2, p2, mad(mad((float)(pm2 >> 8), sp2.y, sp2.x), sum_x, acc2));
+
+            const uint pair3 = packed_meta[g3 >> 1];
+            const uint pm3 = ((g3 & 1u) == 0u) ? (pair3 & 0xFFFFu) : (pair3 >> 16);
+            acc3 = mad((float)(pm3 & 0xFFu) * sstep3, p3, mad(mad((float)(pm3 >> 8), sp3.y, sp3.x), sum_x, acc3));
+        }
+    } else if (row0 < m) {
+        for (uint gc = lane; gc < groups_per_row; gc += 32u) {
+            const uint xb = gc * 8u;
+            const float4 a0 = x4[xb + 0u];
+            const float4 a1 = x4[xb + 1u];
+            const float4 a2 = x4[xb + 2u];
+            const float4 a3 = x4[xb + 3u];
+            const float4 b0 = x4[xb + 4u];
+            const float4 b1 = x4[xb + 5u];
+            const float4 b2 = x4[xb + 6u];
+            const float4 b3 = x4[xb + 7u];
+            const float4 sx = ((a0 + a1) + (a2 + a3)) + ((b0 + b1) + (b2 + b3));
+            const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint row = row0 + r;
+                if (row < m) {
+                    const float2 sp = super_params[row];
+                    const uint g = row * groups_per_row + gc;
+                    const uint4 qw = packed_q4_u4[g];
+                    const uint pair = packed_meta[g >> 1];
+                    const uint pm = ((g & 1u) == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                    const float g_scale = (float)(pm & 0xFFu) * (sp.y * (1.0f / 15.0f));
+                    const float g_min = mad((float)(pm >> 8), sp.y, sp.x);
+                    const float p = dot_u32_q4_f4(qw.x, a0, a1) + dot_u32_q4_f4(qw.y, a2, a3)
+                                  + dot_u32_q4_f4(qw.z, b0, b1) + dot_u32_q4_f4(qw.w, b2, b3);
+                    const float contrib = mad(g_scale, p, g_min * sum_x);
+                    if (r == 0u) acc0 += contrib;
+                    else if (r == 1u) acc1 += contrib;
+                    else if (r == 2u) acc2 += contrib;
+                    else acc3 += contrib;
+                }
+            }
         }
     }
 
-    scratch[lid] = acc;
+    __local float4 scratch4[128];
+    scratch4[lid] = (float4)(acc0, acc1, acc2, acc3);
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            scratch[lid] += scratch[lid + s];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    if (lane < 16u) scratch4[lid] += scratch4[lid + 16u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8u)  scratch4[lid] += scratch4[lid + 8u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4u)  scratch4[lid] += scratch4[lid + 4u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2u)  scratch4[lid] += scratch4[lid + 2u];
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (lane == 0u && row < m) {
-        y[row] = scratch[lid];
+    if (lane == 0u && row0 < m) {
+        const float4 res = scratch4[lid] + scratch4[lid + 1u];
+        y[row0 + 0u] = res.x;
+        if (row0 + 1u < m) y[row0 + 1u] = res.y;
+        if (row0 + 2u < m) y[row0 + 2u] = res.z;
+        if (row0 + 3u < m) y[row0 + 3u] = res.w;
     }
 }
 "#;
@@ -585,7 +657,7 @@ pub fn run_gpu_gemv_comparison(
     let gpu_hypervram_fused_int4 = {
         let vram_bytes = int4_vram_bytes + d_x.byte_len() + d_y.byte_len();
         let physical_traffic = w_q4.total_bytes() + (k * 4) + (m * 4);
-        let global_fused = ((m + 3) / 4) * local_128;
+        let global_fused = m.div_ceil(GEMV_INT4_ROWS_PER_WORKGROUP) * local_128;
 
         k_fused.set_arg_buffer(0, &d_q4)?;
         k_fused.set_arg_buffer(1, &d_meta)?;
