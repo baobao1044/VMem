@@ -77,7 +77,6 @@ pub struct SuperblockStore {
     stream_superblocks: [usize; 4],
     payload_bytes: u64,
     container_bytes: u64,
-    loaded_container: Option<Vec<u8>>,
 }
 
 impl Default for SuperblockStore {
@@ -100,7 +99,6 @@ impl SuperblockStore {
             stream_superblocks: [0; 4],
             payload_bytes: 0,
             container_bytes: 0,
-            loaded_container: None,
         }
     }
 
@@ -167,6 +165,11 @@ impl SuperblockStore {
     /// Registers a file manifest entry.
     pub fn add_file_entry(&mut self, entry: FileManifestEntry) {
         self.files.push(entry);
+    }
+
+    /// Replaces the entire file manifest table (used for multi-epoch swap/spill commits).
+    pub fn set_file_entries(&mut self, entries: Vec<FileManifestEntry>) {
+        self.files = entries;
     }
 
     /// Finalizes the 2 MB-aligned superblocks, builds the LeaFTL `LearnedIndex`,
@@ -286,7 +289,7 @@ impl SuperblockStore {
         if ftr_ver != FORMAT_VERSION {
             return Err(format!("unsupported footer version: {ftr_ver}"));
         }
-        let _sb_count = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
+        let sb_count = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
         let meta_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
         let meta_len = u64::from_le_bytes(footer[24..32].try_into().unwrap()) as usize;
         let expected_csum = u64::from_le_bytes(footer[32..40].try_into().unwrap());
@@ -303,6 +306,15 @@ impl SuperblockStore {
             .map_or(true, |end| end != footer_start)
         {
             return Err("corrupt metadata bounds".to_string());
+        }
+
+        let expected_meta_offset = if sb_count == 0 {
+            Some(HEADER_SIZE)
+        } else {
+            sb_count.checked_mul(SUPERBLOCK_SIZE)
+        };
+        if expected_meta_offset != Some(meta_offset) {
+            return Err("corrupt superblock region bounds".to_string());
         }
 
         let mut cursor = Cursor::new(&bytes[meta_offset..footer_start]);
@@ -351,7 +363,7 @@ impl SuperblockStore {
             chunks.push(ChunkRecord {
                 meta,
                 sb_idx: 0,
-                in_sb_offset: 0,
+                in_sb_offset: container_offset as usize,
                 container_offset,
             });
         }
@@ -384,10 +396,23 @@ impl SuperblockStore {
         id_offsets.sort_unstable_by_key(|&(id, _)| id);
         let learned_index = LearnedIndex::build(&id_offsets, DEFAULT_INDEX_ERROR_BOUND);
 
+        let (superblocks, next_sb_offset) = if sb_count == 0 {
+            (Vec::new(), 0u64)
+        } else {
+            (
+                vec![SuperblockBuf {
+                    base_offset: 0,
+                    span_superblocks: sb_count,
+                    data: bytes[..meta_offset].to_vec(),
+                }],
+                meta_offset as u64,
+            )
+        };
+
         Ok(Self {
-            superblocks: Vec::new(),
+            superblocks,
             active_sb: [None; 4],
-            next_sb_offset: meta_offset as u64,
+            next_sb_offset,
             chunks,
             chunk_map,
             files,
@@ -395,7 +420,6 @@ impl SuperblockStore {
             stream_superblocks,
             payload_bytes,
             container_bytes: bytes.len() as u64,
-            loaded_container: Some(bytes.to_vec()),
         })
     }
 
@@ -410,16 +434,9 @@ impl SuperblockStore {
         let &rec_idx = self.chunk_map.get(&chunk_id)?;
         let rec = &self.chunks[rec_idx];
         let len = rec.meta.payload_len as usize;
-
-        if let Some(ref container) = self.loaded_container {
-            let start = rec.container_offset as usize;
-            let slice = container.get(start..start + len)?;
-            Some((&rec.meta, slice))
-        } else {
-            let sb = self.superblocks.get(rec.sb_idx)?;
-            let slice = sb.data.get(rec.in_sb_offset..rec.in_sb_offset + len)?;
-            Some((&rec.meta, slice))
-        }
+        let sb = self.superblocks.get(rec.sb_idx)?;
+        let slice = sb.data.get(rec.in_sb_offset..rec.in_sb_offset + len)?;
+        Some((&rec.meta, slice))
     }
 
     /// Returns the slice of all registered `FileManifestEntry` records.

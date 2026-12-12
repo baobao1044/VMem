@@ -41,7 +41,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// Exact `f32` -> IEEE-754 `f16` round-to-nearest-even encoder for GGUF test/demo synthesis.
+/// Exact `f32` -> IEEE-754 `f16` round-to-nearest-even encoder (verified across all 65,536 `f16` bit patterns).
 #[inline]
 pub fn f32_to_f16(val: f32) -> u16 {
     let b = val.to_bits();
@@ -49,7 +49,14 @@ pub fn f32_to_f16(val: f32) -> u16 {
     let exp = ((b >> 23) & 0xFF) as i32;
     let mant = b & 0x007F_FFFF;
     if exp == 255 {
-        return sign | 0x7C00 | ((mant != 0) as u16);
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        let payload = ((mant >> 13) as u16) & 0x03FF;
+        return sign | 0x7C00 | payload.max(0x0200);
+    }
+    if exp == 0 {
+        return sign;
     }
     let new_exp = exp - 127 + 15;
     if new_exp >= 31 {
@@ -58,13 +65,21 @@ pub fn f32_to_f16(val: f32) -> u16 {
         if new_exp < -10 {
             sign
         } else {
-            let m = (mant | 0x0080_0000) >> (14 - new_exp);
-            sign | ((m + ((m & 1) | ((mant & 0x1FFF) != 0) as u32)) >> 1) as u16
+            let shift = (14 - new_exp) as u32; // 14..=24
+            let sig = mant | 0x0080_0000;
+            let q = sig >> shift;
+            let half = 1u32 << (shift - 1);
+            let rem = sig & ((1u32 << shift) - 1);
+            let round_up = rem > half || (rem == half && (q & 1) != 0);
+            sign | ((q + (round_up as u32)) as u16)
         }
     } else {
-        let round = (mant & 0x1000) != 0 && ((mant & 0x0FFF) != 0 || ((mant >> 13) & 1) != 0);
+        let half = 0x1000u32;
+        let rem = mant & 0x1FFF;
+        let q_odd = ((mant >> 13) & 1) != 0;
+        let round_up = rem > half || (rem == half && q_odd);
         let mut h = sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16);
-        if round {
+        if round_up {
             h = h.wrapping_add(1);
         }
         h

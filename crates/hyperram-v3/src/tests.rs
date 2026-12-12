@@ -208,3 +208,16 @@ fn test_07_dual_gpu_hypervram_gemv_and_kv_attention() {
         "test_07 workload peak commit delta {peak_mib:.2} MiB > 96 MiB (<= 140 MiB cap)"
     );
 }
+
+#[test]
+fn test_08_headless_zero_gpu_hypervram_fallback_never_panics() {
+    let mut guard = SuiteMemGuard::enter("test_08_headless_hypervram");
+    let rep = run_hypervram_suite_with_gpus(&mut guard, &[], 512, 1024, 512, 1024, 2)
+        .expect("Headless zero-GPU HyperVRAM fallback must succeed without panicking");
+    assert!(rep.gpus.is_empty());
+    assert!(rep.gemv.gpu_reports.is_empty());
+    assert!(rep.gemv.cpu_avx2_fused_int4.cosine_sim_vs_fp32 > 0.999);
+    assert!(rep.kv_mha.cpu_avx2_int4_kv.cosine_sim_vs_fp32 > 0.998);
+    assert!(rep.kv_gqa.cpu_avx2_int4_kv.cosine_sim_vs_fp32 > 0.998);
+    let _ = guard.finish();
+}

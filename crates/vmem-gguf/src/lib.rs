@@ -259,8 +259,103 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let so = ensure_linux_engram_shield_so()
-                .expect("Pure-Rust Linux THP+Engram LD_PRELOAD shield v3 must compile via rustc");
+                .expect("Pure-Rust Linux THP+Engram LD_PRELOAD shield v4 must compile via rustc");
             assert!(so.exists());
         }
+    }
+
+    #[test]
+    fn test_f16_exhaustive_all_65536_bit_patterns_and_ties() {
+        // 1. Every single finite 16-bit IEEE-754 binary16 value (all 63,488 values: ±0, all 2,046 subnormals,
+        //    and all 61,440 normals) MUST round-trip bit-exactly through `f16 -> f32 -> f16`!
+        let mut finite_tested = 0usize;
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 10) & 0x1F;
+            let f = f16_to_f32(bits);
+            let rt = f32_to_f16(f);
+            if exp != 0x1F {
+                finite_tested += 1;
+                assert_eq!(
+                    rt, bits,
+                    "Finite f16 {bits:#06x} failed round-trip: f32={f:e} -> {rt:#06x}"
+                );
+            } else if (bits & 0x03FF) == 0 {
+                // ±Inf must preserve sign & Inf exponent
+                assert!(f.is_infinite());
+                assert_eq!(rt, bits);
+            } else {
+                // NaN must remain NaN with quiet NaN payload non-zero
+                assert!(f.is_nan());
+                assert_eq!(rt & 0x7C00, 0x7C00);
+                assert_ne!(rt & 0x03FF, 0);
+            }
+        }
+        assert_eq!(finite_tested, 63_488);
+
+        // 2. Subnormal ties-to-even boundary checks (`2^-25` -> 0x0000 even, `3 * 2^-25` -> 0x0002 even)
+        let half_ulp = f32::from_bits(102u32 << 23); // 2^-25
+        assert_eq!(f32_to_f16(half_ulp), 0x0000);
+        assert_eq!(f32_to_f16(f32::from_bits((102u32 << 23) | 1)), 0x0001);
+        assert_eq!(f32_to_f16(3.0 * half_ulp), 0x0002);
+        // Max subnormal -> min normal rounding transition (`0x03FF` -> `0x0400`)
+        let near_min_normal = f16_to_f32(0x03FF) + 0.5 * (f16_to_f32(0x0400) - f16_to_f32(0x03FF));
+        assert_eq!(f32_to_f16(near_min_normal), 0x0400);
+    }
+
+    #[test]
+    fn test_solve_three_tier_split_heterogeneous_moe_blocks_exact_no_oom() {
+        let guard = temp_gguf_path("hetero_moe");
+        synthesize_demo_moe_engram_gguf(&guard.0, 128, 1, 2, 64).unwrap();
+        let mut gguf = GgufFile::open(&guard.0).unwrap();
+
+        let mib: u64 = 1024 * 1024;
+        // Exact reproducer from external audit: blk.0 = 100 MiB, blk.1 = 900 MiB, VRAM budget = 600 MiB!
+        gguf.file_size = 1000 * mib;
+        gguf.tensors = vec![
+            GgufTensorInfo {
+                name: "blk.0.ffn_gate_exps.weight".to_string(),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::F32,
+                rel_offset: 0,
+                abs_offset: 4096,
+                byte_len: 100 * mib,
+            },
+            GgufTensorInfo {
+                name: "blk.1.ffn_gate_exps.weight".to_string(),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::F32,
+                rel_offset: 100 * mib,
+                abs_offset: 4096 + 100 * mib,
+                byte_len: 900 * mib,
+            },
+        ];
+
+        // With 600 MiB VRAM & 1200 MiB RAM: ncmoe=1 would leave blk.1 (900 MiB > 600 MiB) on GPU!
+        // Exact solver MUST choose ncmoe = 2 (0 MiB GPU, 1000 MiB CPU, fits_without_oom = true).
+        let plan = solve_three_tier_split(core::slice::from_ref(&gguf), 600.0, 0.0, 1200.0);
+        assert_eq!(plan.recommended_ncmoe, 2);
+        let classified = classify_shard1_tier_ranges(&gguf, plan.recommended_ncmoe);
+        let predicted_gpu_mib = plan.predicted_vram_weights_gib * 1024.0;
+        let classified_gpu_mib = classified.gpu_only_total_bytes as f64 / (mib as f64);
+        assert!((predicted_gpu_mib - 0.0).abs() < 1e-6);
+        assert!((classified_gpu_mib - 0.0).abs() < 1e-6);
+        assert!(plan.fits_without_oom);
+
+        // If RAM budget is only 800 MiB (< 1000 MiB spilled), fits_without_oom MUST be false!
+        let plan_oom = solve_three_tier_split(core::slice::from_ref(&gguf), 600.0, 0.0, 800.0);
+        assert_eq!(plan_oom.recommended_ncmoe, 2);
+        assert!(!plan_oom.fits_without_oom);
+
+        // Reverse order: blk.0 = 900 MiB, blk.1 = 100 MiB -> ncmoe = 1 leaves blk.1 (100 MiB <= 600 MiB) on GPU!
+        gguf.tensors[0].byte_len = 900 * mib;
+        gguf.tensors[1].rel_offset = 900 * mib;
+        gguf.tensors[1].abs_offset = 4096 + 900 * mib;
+        gguf.tensors[1].byte_len = 100 * mib;
+        let plan_rev = solve_three_tier_split(core::slice::from_ref(&gguf), 600.0, 0.0, 1200.0);
+        assert_eq!(plan_rev.recommended_ncmoe, 1);
+        let cls_rev = classify_shard1_tier_ranges(&gguf, plan_rev.recommended_ncmoe);
+        assert!((plan_rev.predicted_vram_weights_gib * 1024.0 - 100.0).abs() < 1e-6);
+        assert!((cls_rev.gpu_only_total_bytes as f64 / (mib as f64) - 100.0).abs() < 1.0);
+        assert!(plan_rev.fits_without_oom);
     }
 }

@@ -602,20 +602,33 @@ pub fn solve_three_tier_split(
     };
 
     let usable_vram_mib = (vram_budget_mib - kv_and_compute_headroom_mib).max(0.0);
-    let gpu_eligible_total_mib = (non_moe_bytes + moe_total_bytes) as f64 / mib;
-    let spill_mib = (gpu_eligible_total_mib - usable_vram_mib).max(0.0);
+    let max_ncmoe = moe_per_blk
+        .keys()
+        .next_back()
+        .map(|&max_bid| max_bid + 1)
+        .unwrap_or(0);
 
-    let recommended_ncmoe = if spill_mib <= 0.0 || avg_moe_mib <= 0.0 {
-        0
-    } else {
-        ((spill_mib / avg_moe_mib).ceil() as usize).min(n_blks)
-    };
+    // Exact prefix-sum solver over individual `moe_per_blk` sizes (`bid < ncmoe` spilled to CPU,
+    // `bid >= ncmoe` + `non_moe_bytes` mapped to GPU), guaranteeing 1:1 byte parity with `-ncmoe`
+    // and `classify_shard1_tier_ranges` even on arbitrarily heterogeneous MoE block sizes!
+    let mut recommended_ncmoe = max_ncmoe;
+    let mut spilled_moe_bytes = moe_total_bytes;
+    for candidate_ncmoe in 0..=max_ncmoe {
+        let spilled: u64 = moe_per_blk.range(..candidate_ncmoe).map(|(_, &b)| b).sum();
+        let gpu_bytes = non_moe_bytes + moe_total_bytes.saturating_sub(spilled);
+        if (gpu_bytes as f64 / mib) <= usable_vram_mib {
+            recommended_ncmoe = candidate_ncmoe;
+            spilled_moe_bytes = spilled;
+            break;
+        }
+    }
 
-    let spilled_moe_mib = (recommended_ncmoe as f64) * avg_moe_mib;
+    let gpu_weights_bytes = non_moe_bytes + moe_total_bytes.saturating_sub(spilled_moe_bytes);
+    let spilled_moe_mib = spilled_moe_bytes as f64 / mib;
     let cpu_total_mib = spilled_moe_mib + (cpu_fixed_bytes as f64 / mib);
-    let vram_weights_mib = (gpu_eligible_total_mib - spilled_moe_mib).max(0.0);
+    let vram_weights_mib = gpu_weights_bytes as f64 / mib;
     let fits_without_oom =
-        vram_weights_mib <= usable_vram_mib + 64.0 && cpu_total_mib <= host_ram_budget_mib;
+        vram_weights_mib <= usable_vram_mib && cpu_total_mib <= host_ram_budget_mib;
 
     ThreeTierPlacementPlan {
         total_disk_gib: total_bytes as f64 / gib,

@@ -244,7 +244,6 @@ pub struct HyperRamSpillStore {
     next_chunk_id: u32,
     tick: u64,
     max_cached_bases: usize,
-    manifest_registered: bool,
 }
 
 impl Default for HyperRamSpillStore {
@@ -267,7 +266,6 @@ impl HyperRamSpillStore {
             next_chunk_id: 0,
             tick: 1,
             max_cached_bases: 4096,
-            manifest_registered: false,
         }
     }
 
@@ -370,32 +368,34 @@ impl HyperRamSpillStore {
         }
     }
 
-    fn ensure_manifest_registered(&mut self) {
-        if self.manifest_registered {
-            return;
-        }
+    fn sync_manifest_and_release_scratch(&mut self) {
         let mut entries: Vec<(u32, u32)> = self
             .latest_chunk_for_page
             .iter()
             .map(|(pid, &cid)| (pid.0, cid))
             .collect();
         entries.sort_unstable_by_key(|&(pid_raw, _)| pid_raw);
-        for (pid_raw, cid) in entries {
-            self.store.add_file_entry(FileManifestEntry {
+        let manifest = entries
+            .into_iter()
+            .map(|(pid_raw, cid)| FileManifestEntry {
                 relative_path: format!("{SWAP_ENTRY_PREFIX}{pid_raw:06}{SWAP_ENTRY_SUFFIX}"),
                 size: PAGE_BYTES as u64,
                 chunk_ids: vec![cid],
-            });
-        }
-        self.manifest_registered = true;
+            })
+            .collect();
+        self.store.set_file_entries(manifest);
+
+        // Drop temporary base cache prior to allocating finalized superblock bytes to keep peak RAM low,
+        // and reset anchor indices so subsequent spill epochs on this store re-anchor cleanly.
+        self.base_pages.clear();
+        self.base_pages.shrink_to_fit();
+        self.page_base_anchor.clear();
+        self.sim_index = SimilarityIndex::new();
     }
 
     /// Finalizes the 2 MiB-aligned `.fls` swap container in memory and returns `(bytes, stats)`.
     pub fn finalize_to_bytes(&mut self) -> (Vec<u8>, FinalizedSpillStats) {
-        self.ensure_manifest_registered();
-        // Drop the temporary base cache prior to allocating finalized superblock bytes to keep peak RAM low!
-        self.base_pages.clear();
-        self.base_pages.shrink_to_fit();
+        self.sync_manifest_and_release_scratch();
 
         let bytes = self.store.finalize_to_bytes();
         let st = self.store.stats();
@@ -405,9 +405,7 @@ impl HyperRamSpillStore {
 
     /// Saves the finalized 2 MiB-aligned `.fls` swap container to `path`.
     pub fn save_to_file(&mut self, path: &Path) -> io::Result<FinalizedSpillStats> {
-        self.ensure_manifest_registered();
-        self.base_pages.clear();
-        self.base_pages.shrink_to_fit();
+        self.sync_manifest_and_release_scratch();
 
         let _written = self.store.save_to_file(path)?;
         let st = self.store.stats();
@@ -588,5 +586,62 @@ pub fn stream_name(stream: StreamTemp) -> &'static str {
         StreamTemp::WarmMutable => "WarmMutable(1)",
         StreamTemp::CoolData => "CoolData(2)",
         StreamTemp::ColdArchive => "ColdArchive(3)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multi_spill_and_resave_restores_latest_page_version() {
+        let dir = std::env::temp_dir();
+        let pid_sys = std::process::id();
+        let path_v1 = dir.join(format!("vmem_spill_v1_{pid_sys}.fls"));
+        let path_v2 = dir.join(format!("vmem_spill_v2_{pid_sys}.fls"));
+
+        let mut pool = VirtualRamPool::new();
+        let mut spill = HyperRamSpillStore::new();
+
+        // Version 1: create page containing value 1, evict, spill, save to disk, and restore
+        let mut page_v1 = [0u8; PAGE_BYTES];
+        page_v1.fill(1);
+        let pid = pool.alloc_page(&page_v1);
+
+        spill.evict_from_pool_and_spill(&mut pool, 1);
+        assert!(pool.read_page(pid).is_none());
+        spill.save_to_file(&path_v1).unwrap();
+
+        let reader_v1 = HyperRamSpillReader::load_from_file(&path_v1).unwrap();
+        reader_v1.fault_in_page(&mut pool, pid).unwrap();
+        assert_eq!(pool.read_page(pid).unwrap(), page_v1);
+
+        // Version 2: update THAT SAME page to value 2, evict & save again using the SAME spill store!
+        let mut page_v2 = [0u8; PAGE_BYTES];
+        page_v2.fill(2);
+        assert!(pool.write_page(pid, &page_v2));
+
+        spill.evict_from_pool_and_spill(&mut pool, 1);
+        assert!(pool.read_page(pid).is_none());
+        spill.save_to_file(&path_v2).unwrap();
+
+        let reader_v2 = HyperRamSpillReader::load_from_file(&path_v2).unwrap();
+        assert_eq!(reader_v2.spilled_page_count(), 1);
+        assert_eq!(reader_v2.decode_spilled_page(pid).unwrap(), page_v2);
+        reader_v2.fault_in_page(&mut pool, pid).unwrap();
+        assert_eq!(pool.read_page(pid).unwrap(), page_v2);
+
+        // Version 3: update to value 3 and verify `finalize_to_bytes()` path as well!
+        let mut page_v3 = [0u8; PAGE_BYTES];
+        page_v3.fill(3);
+        assert!(pool.write_page(pid, &page_v3));
+        spill.evict_from_pool_and_spill(&mut pool, 1);
+        let (bytes_v3, _) = spill.finalize_to_bytes();
+        let reader_v3 = HyperRamSpillReader::load_from_bytes(&bytes_v3).unwrap();
+        assert_eq!(reader_v3.spilled_page_count(), 1);
+        assert_eq!(reader_v3.decode_spilled_page(pid).unwrap(), page_v3);
+
+        let _ = std::fs::remove_file(&path_v1);
+        let _ = std::fs::remove_file(&path_v2);
     }
 }

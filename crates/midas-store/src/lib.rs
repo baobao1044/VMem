@@ -286,4 +286,73 @@ mod tests {
         let err = SuperblockStore::load_from_bytes(&valid[..valid.len() - 10]).unwrap_err();
         assert!(!err.is_empty());
     }
+
+    #[test]
+    fn test_open_and_resave_preserves_all_superblocks_and_supports_append() {
+        let mut store = SuperblockStore::new();
+        let p0 = vec![0xA5u8; 4096];
+        store.put_chunk(
+            StoredChunkMeta {
+                chunk_id: 0,
+                sha256: test_sha256_stub(0),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: 4096,
+                payload_len: 4096,
+                stream: StreamTemp::WarmMutable,
+            },
+            &p0,
+        );
+        store.add_file_entry(FileManifestEntry {
+            relative_path: "alpha.bin".to_string(),
+            size: 4096,
+            chunk_ids: vec![0],
+        });
+
+        let orig_bytes = store.finalize_to_bytes();
+        assert!(
+            orig_bytes.len() > 2 * 1024 * 1024,
+            "expected >= 2 MiB superblock container, got {}",
+            orig_bytes.len()
+        );
+
+        // 1. Open valid container -> immediately re-save -> reload & verify 100% payload preservation!
+        let mut reopened = SuperblockStore::load_from_bytes(&orig_bytes).unwrap();
+        let resaved_bytes = reopened.finalize_to_bytes();
+        assert_eq!(resaved_bytes.len(), orig_bytes.len());
+        let reloaded = SuperblockStore::load_from_bytes(&resaved_bytes).unwrap();
+        let (m0, s0) = reloaded.get_chunk(0).expect("chunk 0 must survive resave");
+        assert_eq!(m0.original_len, 4096);
+        assert_eq!(s0, p0.as_slice());
+        assert_eq!(reloaded.files().len(), 1);
+
+        // 2. Append a new chunk onto an opened store -> verify immediate get_chunk & re-save + reload!
+        let mut editable = SuperblockStore::load_from_bytes(&resaved_bytes).unwrap();
+        let p1 = vec![0x5Au8; 2048];
+        editable.put_chunk(
+            StoredChunkMeta {
+                chunk_id: 1,
+                sha256: test_sha256_stub(1),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: 2048,
+                payload_len: 2048,
+                stream: StreamTemp::HotMetadata,
+            },
+            &p1,
+        );
+        editable.add_file_entry(FileManifestEntry {
+            relative_path: "beta.bin".to_string(),
+            size: 2048,
+            chunk_ids: vec![1],
+        });
+        assert_eq!(editable.get_chunk(0).unwrap().1, p0.as_slice());
+        assert_eq!(editable.get_chunk(1).unwrap().1, p1.as_slice());
+
+        let merged_bytes = editable.finalize_to_bytes();
+        let merged_loaded = SuperblockStore::load_from_bytes(&merged_bytes).unwrap();
+        assert_eq!(merged_loaded.get_chunk(0).unwrap().1, p0.as_slice());
+        assert_eq!(merged_loaded.get_chunk(1).unwrap().1, p1.as_slice());
+        assert_eq!(merged_loaded.files().len(), 2);
+    }
 }
