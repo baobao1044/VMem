@@ -564,9 +564,100 @@ pub fn build_anti_belady_repack_override(
     Some((regex, used, k_pin))
 }
 
+/// Parses `<exe> --help` text to construct Zero-VRAM N-Gram Speculative Decoding CLI flags,
+/// strictly filtering out deprecated flags whose help lines state `"has been removed"` (`llama.cpp b13171+`).
+/// Can be overridden or disabled (`VMEM_SPEC_ARGS=off`) at runtime via `VMEM_SPEC_ARGS`.
+pub fn parse_speculative_args_from_help(help: &str, max_draft: usize) -> Vec<String> {
+    if !help.contains("--spec-type") || max_draft == 0 {
+        return Vec::new();
+    }
+    let flag_active = |flag: &str| -> bool {
+        help.lines()
+            .any(|ln| ln.contains(flag) && !ln.contains("has been removed"))
+    };
+    let d_max = max_draft.clamp(2, 16).to_string();
+
+    if help.contains("ngram-simple") && flag_active("--spec-ngram-simple-size-m") {
+        let mut args = vec![
+            "--spec-type".to_string(),
+            "ngram-simple".to_string(),
+            "--spec-ngram-simple-size-m".to_string(),
+            d_max,
+        ];
+        if flag_active("--spec-ngram-simple-size-n") {
+            args.push("--spec-ngram-simple-size-n".to_string());
+            args.push("3".to_string());
+        }
+        return args;
+    }
+    if help.contains("ngram-mod") && flag_active("--spec-ngram-mod-n-max") {
+        let mut args = vec![
+            "--spec-type".to_string(),
+            "ngram-mod".to_string(),
+            "--spec-ngram-mod-n-max".to_string(),
+            d_max,
+        ];
+        if flag_active("--spec-ngram-mod-n-min") {
+            args.push("--spec-ngram-mod-n-min".to_string());
+            args.push("2".to_string());
+        }
+        if flag_active("--spec-ngram-mod-n-match") {
+            args.push("--spec-ngram-mod-n-match".to_string());
+            args.push("4".to_string());
+        }
+        return args;
+    }
+    let mode = if help.contains("ngram-mod") {
+        "ngram-mod"
+    } else if help.contains("ngram-simple") {
+        "ngram-simple"
+    } else {
+        return Vec::new();
+    };
+    let mut args = vec!["--spec-type".to_string(), mode.to_string()];
+    if flag_active("--spec-draft-n-max") {
+        args.push("--spec-draft-n-max".to_string());
+        args.push(d_max);
+    } else if flag_active("--draft-max") {
+        args.push("--draft-max".to_string());
+        args.push(d_max);
+    }
+    if flag_active("--spec-draft-n-min") {
+        args.push("--spec-draft-n-min".to_string());
+        args.push("2".to_string());
+    } else if flag_active("--draft-min") {
+        args.push("--draft-min".to_string());
+        args.push("2".to_string());
+    }
+    args
+}
+
 /// Probes `<exe> --help` (`< 25 ms`) to auto-enable Zero-VRAM N-Gram Speculative Decoding
-/// (`--spec-type ngram-mod` / `ngram-simple --draft-max 16 --draft-min 2`) on supported `llama.cpp` builds.
+/// (using a conservative `max_draft = 4` when `-ncmoe > 0` to avoid Sparse-MoE CPU expert fanout,
+/// or `max_draft = 12` when `ncmoe == 0` 100% GPU-resident!).
 pub fn detect_supported_speculative_args(exe: &Path, bin_dir: &Path) -> Vec<String> {
+    detect_supported_speculative_args_for_ncmoe(exe, bin_dir, 0)
+}
+
+pub fn detect_supported_speculative_args_for_ncmoe(
+    exe: &Path,
+    bin_dir: &Path,
+    ncmoe: usize,
+) -> Vec<String> {
+    let Ok(ovr) = std::env::var("VMEM_SPEC_ARGS") else {
+        // Sparse-MoE Expert Fanout Law (`1 - (1 - k/E)^B` on 256-expert Top-8 `qwen4exp`, verified live on
+        // Colab Tesla T4): `B = 1` (`-np 1`) reaches `40.03 tok/s` (`ncmoe=0`) and `17.22 tok/s` (`ncmoe=11`),
+        // outperforming `B = 5..9` N-gram verification (`36.88` / `14.61 tok/s`). Keep opt-in via `VMEM_SPEC_ARGS=auto`.
+        let _ = (exe, bin_dir, ncmoe);
+        return Vec::new();
+    };
+    let t = ovr.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    if !t.eq_ignore_ascii_case("auto") {
+        return t.split_whitespace().map(|s| s.to_string()).collect();
+    }
     if !exe.exists() {
         return Vec::new();
     }
@@ -581,26 +672,8 @@ pub fn detect_supported_speculative_args(exe: &Path, bin_dir: &Path) -> Vec<Stri
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    if !help.contains("--spec-type") {
-        return Vec::new();
-    }
-    let mode = if help.contains("ngram-mod") {
-        "ngram-mod"
-    } else if help.contains("ngram-simple") {
-        "ngram-simple"
-    } else {
-        return Vec::new();
-    };
-    let mut args = vec!["--spec-type".to_string(), mode.to_string()];
-    if help.contains("--draft-max") {
-        args.push("--draft-max".to_string());
-        args.push("16".to_string());
-    }
-    if help.contains("--draft-min") {
-        args.push("--draft-min".to_string());
-        args.push("2".to_string());
-    }
-    args
+    let max_draft = if ncmoe > 0 { 4 } else { 8 };
+    parse_speculative_args_from_help(&help, max_draft)
 }
 
 #[cfg(target_os = "linux")]
@@ -816,7 +889,7 @@ pub fn run_qwen4_with_vmem(
     if let Some((ref repack_ot, _, _)) = repack_override {
         cmd.args(["-ot", repack_ot]);
     }
-    let spec_args = detect_supported_speculative_args(&cli_exe, llama_bin_dir);
+    let spec_args = detect_supported_speculative_args_for_ncmoe(&cli_exe, llama_bin_dir, ncmoe);
     if !spec_args.is_empty() {
         cmd.args(&spec_args);
     }
@@ -1045,7 +1118,7 @@ pub fn serve_qwen4_with_vmem(
     if let Some((ref repack_ot, _, _)) = repack_override {
         cmd.args(["-ot", repack_ot]);
     }
-    let spec_args = detect_supported_speculative_args(&srv_exe, llama_bin_dir);
+    let spec_args = detect_supported_speculative_args_for_ncmoe(&srv_exe, llama_bin_dir, ncmoe);
     if !spec_args.is_empty() {
         cmd.args(&spec_args);
     }

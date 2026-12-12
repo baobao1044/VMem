@@ -403,6 +403,48 @@ impl TieredLinearInt4 {
         }
     }
 
+    /// Hardware-profiled `y = W * x` (`CL_PROFILING_COMMAND_START..END`) for `bench-tensor`.
+    pub fn forward_profiled(
+        &self,
+        rt: Option<&mut OpenClLlmRuntime>,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<u64, String> {
+        match self {
+            Self::Vram {
+                m,
+                k,
+                d_q4,
+                d_meta,
+                d_super,
+                ..
+            } => {
+                let gpu_rt =
+                    rt.ok_or_else(|| "VRAM tensor requires active OpenClLlmRuntime".to_string())?;
+                gpu_rt.ensure_scratch(*k, *m)?;
+                gpu_rt.ctx.write_buffer(&gpu_rt.d_x, x)?;
+                let local = 128usize;
+                let global = m.div_ceil(GEMV_INT4_ROWS_PER_WORKGROUP) * local;
+                gpu_rt.k_gemv_int4.set_arg_buffer(0, d_q4)?;
+                gpu_rt.k_gemv_int4.set_arg_buffer(1, d_meta)?;
+                gpu_rt.k_gemv_int4.set_arg_buffer(2, d_super)?;
+                gpu_rt.k_gemv_int4.set_arg_buffer(3, &gpu_rt.d_x)?;
+                gpu_rt.k_gemv_int4.set_arg_buffer(4, &gpu_rt.d_y)?;
+                gpu_rt.k_gemv_int4.set_arg_val(5, *m as u32)?;
+                gpu_rt.k_gemv_int4.set_arg_val(6, (*k / GROUP_SIZE) as u32)?;
+                let ev = gpu_rt.ctx.enqueue_1d(&gpu_rt.k_gemv_int4, global, local)?;
+                let hw_ns = ev.hardware_elapsed_ns()?;
+                gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y)?;
+                Ok(hw_ns)
+            }
+            Self::CpuRam { m, k, q4 } => {
+                let t0 = Instant::now();
+                cpu_gemv_int4_avx2(q4, x, *m, *k, y);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+        }
+    }
+
     /// Executes `y = W * x` using persistent VRAM-resident `gemv_int4_fused_kernel` or `cpu_gemv_int4_avx2`.
     pub fn forward(
         &self,
@@ -593,12 +635,12 @@ pub fn bench_real_gguf_tensor_opencl(
     if let Some(g) = gpu {
         let mut rt = OpenClLlmRuntime::new(g, m.max(k))?;
         let lin = TieredLinearInt4::from_q4(Some(&rt), w_q4, m, k, false)?;
-        let _ = lin.forward(Some(&mut rt), &x, &mut y_out)?; // warmup
+        let _ = lin.forward_profiled(Some(&mut rt), &x, &mut y_out)?; // warmup
 
         let mut total_ns = 0u64;
         let t0 = Instant::now();
         for _ in 0..iterations {
-            total_ns += lin.forward(Some(&mut rt), &x, &mut y_out)?;
+            total_ns += lin.forward_profiled(Some(&mut rt), &x, &mut y_out)?;
         }
         let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iterations as f64);
         let kernel_ms = (total_ns as f64) * 1.0e-6 / (iterations as f64);

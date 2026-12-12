@@ -29,8 +29,9 @@ pub use opencl_llm::{
 };
 pub use qwen4_driver::{
     build_anti_belady_repack_override, classify_shard1_tier_ranges,
-    detect_supported_speculative_args, ensure_linux_engram_shield_so, extract_openai_json_prompts,
-    fadvise_dontneed_range, parse_llama_cli_tps, prewarm_cpu_resident_spans,
+    detect_supported_speculative_args, detect_supported_speculative_args_for_ncmoe,
+    ensure_linux_engram_shield_so, extract_openai_json_prompts, fadvise_dontneed_range,
+    parse_llama_cli_tps, parse_speculative_args_from_help, prewarm_cpu_resident_spans,
     reclaim_gpu_only_pagecache, run_qwen4_with_vmem, serve_qwen4_with_vmem, Qwen4VmemRunReport,
     TierByteRanges,
 };
@@ -437,5 +438,15 @@ mod tests {
         // `IQ2_XXS` has no `ggml-cpu` repack kernel -> must safely return `None`
         fake.tensors[1].ggml_type = GgmlType::Iq2Xxs;
         assert!(build_anti_belady_repack_override(&fake, 4, 1000.0).is_none());
+
+        // 4. Verify `b13171` `--help` parser never emits deprecated `--draft-max` ("has been removed")
+        let b13171_help = "\
+  --spec-type none,draft-mtp,ngram-simple,ngram-mod,ngram-cache\n\
+  --spec-ngram-simple-size-n N  ngram size N\n\
+  --spec-ngram-simple-size-m N  ngram size M\n\
+  --draft, --draft-n, --draft-max N  the argument has been removed. use --spec-draft-n-max\n";
+        let sp = parse_speculative_args_from_help(b13171_help, 4);
+        assert!(!sp.iter().any(|a| a == "--draft-max"));
+        assert!(sp.iter().any(|a| a == "--spec-type"));
     }
 }
