@@ -23,10 +23,12 @@
 //!   migration barrier with **0 ping-pong migrations**, while genuine sustained regime shifts cross
 //!   the barrier smoothly once cumulative execution savings amortize conversion cost.
 
-use crate::calibrate::HardwareCostParams;
+use crate::calibrate::{HardwareCostParams, HardwareCostParamsV5};
 use crate::cost_model::{
-    candidate_codecs_for_profile, estimate_codec_cost, estimate_migration_cost_ns,
-    estimate_physical_bytes, CodecKind, DataProfile, WorkloadWindow,
+    candidate_codecs_for_profile, candidate_codecs_for_profile_v5, estimate_codec_cost,
+    estimate_codec_cost_v5, estimate_hetero_cost, estimate_migration_cost_ns,
+    estimate_physical_bytes, estimate_physical_bytes_v5, CodecKind, CostEstimate, DataProfile,
+    DataProfileV5, HeteroDevice, HeteroObjective, WorkloadWindow,
 };
 
 /// Emergency RAM pressure threshold above which blocks immediately spill to [`CodecKind::FlashStreamCold`].
@@ -57,6 +59,7 @@ pub struct EpochDecision {
 pub struct AdaptiveBlockController {
     hw: HardwareCostParams,
     profile: DataProfile,
+    v5_ctx: Option<(HardwareCostParamsV5, DataProfileV5)>,
     current_codec: CodecKind,
     hysteresis_gamma: f64,
     decay: f64,
@@ -95,6 +98,7 @@ impl AdaptiveBlockController {
         Self {
             hw,
             profile,
+            v5_ctx: None,
             current_codec: initial_codec,
             hysteresis_gamma,
             decay,
@@ -117,6 +121,48 @@ impl AdaptiveBlockController {
         Self::new(hw, profile, initial_codec, 0.35, 0.85)
     }
 
+    /// Creates a v5-aware [`AdaptiveBlockController`] whose candidate space includes
+    /// [`CodecKind::VarWidthPfor`], [`CodecKind::ForSlope`], and [`CodecKind::WxJitFused`].
+    pub fn new_v5(
+        hw_v5: HardwareCostParamsV5,
+        profile_v5: DataProfileV5,
+        initial_codec: CodecKind,
+        hysteresis_gamma: f64,
+        decay: f64,
+    ) -> Self {
+        assert!(hysteresis_gamma >= 0.0);
+        assert!(decay > 0.0 && decay <= 1.0);
+        let mut candidates = candidate_codecs_for_profile_v5(&profile_v5);
+        if !candidates.contains(&initial_codec) {
+            candidates.push(initial_codec);
+        }
+        let accumulated_regret_ns = vec![0.0; candidates.len()];
+        Self {
+            hw: hw_v5.base,
+            profile: profile_v5.base,
+            v5_ctx: Some((hw_v5, profile_v5)),
+            current_codec: initial_codec,
+            hysteresis_gamma,
+            decay,
+            candidates,
+            accumulated_regret_ns,
+            epochs_observed: 0,
+            migrations_count: 0,
+            emergency_evictions: 0,
+            cumulative_runtime_ns: 0.0,
+            cumulative_migration_ns: 0.0,
+        }
+    }
+
+    /// Creates a v5-aware controller with tuned Ski-Rental hysteresis defaults (`gamma = 0.35`, `decay = 0.85`).
+    pub fn with_v5_defaults(
+        hw_v5: HardwareCostParamsV5,
+        profile_v5: DataProfileV5,
+        initial_codec: CodecKind,
+    ) -> Self {
+        Self::new_v5(hw_v5, profile_v5, initial_codec, 0.35, 0.85)
+    }
+
     /// Currently active [`CodecKind`] of the managed block.
     #[inline]
     pub fn current_codec(&self) -> CodecKind {
@@ -126,7 +172,25 @@ impl AdaptiveBlockController {
     /// Current physical RAM bytes occupied by the block under `current_codec()`.
     #[inline]
     pub fn current_physical_bytes(&self) -> usize {
-        estimate_physical_bytes(self.current_codec, &self.profile)
+        if let Some((_, ref prof_v5)) = self.v5_ctx {
+            estimate_physical_bytes_v5(self.current_codec, prof_v5)
+        } else {
+            estimate_physical_bytes(self.current_codec, &self.profile)
+        }
+    }
+
+    #[inline]
+    fn eval_cost(
+        &self,
+        workload: &WorkloadWindow,
+        from: CodecKind,
+        to: CodecKind,
+    ) -> CostEstimate {
+        if let Some((ref hw_v5, ref prof_v5)) = self.v5_ctx {
+            estimate_codec_cost_v5(hw_v5, prof_v5, workload, from, to)
+        } else {
+            estimate_codec_cost(&self.hw, &self.profile, workload, from, to)
+        }
     }
 
     /// Total number of epochs processed so far.
@@ -184,13 +248,7 @@ impl AdaptiveBlockController {
         self.epochs_observed += 1;
 
         let prev_codec = self.current_codec;
-        let cur_est = estimate_codec_cost(
-            &self.hw,
-            &self.profile,
-            workload,
-            prev_codec,
-            prev_codec,
-        );
+        let cur_est = self.eval_cost(workload, prev_codec, prev_codec);
         let cur_exec_ns = cur_est.t_exec_ns();
 
         // 1. Emergency OOM / RAM-pressure valve: force immediate cold eviction when > 0.90
@@ -244,8 +302,7 @@ impl AdaptiveBlockController {
                 continue;
             }
 
-            let cand_est =
-                estimate_codec_cost(&self.hw, &self.profile, workload, prev_codec, cand);
+            let cand_est = self.eval_cost(workload, prev_codec, cand);
             let delta = cur_exec_ns - cand_est.t_exec_ns();
             let updated_regret = ((self.accumulated_regret_ns[idx] + delta) * self.decay).max(0.0);
             self.accumulated_regret_ns[idx] = updated_regret;
@@ -307,6 +364,342 @@ impl AdaptiveBlockController {
                 epoch_total_ns: cur_exec_ns,
                 peak_candidate_regret_ns: top_regret_seen,
                 required_threshold_ns: top_regret_threshold,
+            }
+        }
+    }
+}
+
+/// Per-epoch telemetry emitted by [`HeteroBlockController::observe_epoch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeteroBlockDecision {
+    pub epoch: usize,
+    pub objective: HeteroObjective,
+    pub previous_state: (CodecKind, HeteroDevice),
+    pub active_state: (CodecKind, HeteroDevice),
+    pub migrated: bool,
+    pub emergency_eviction: bool,
+    pub t_exec_ns: f64,
+    pub e_exec_nj: f64,
+    pub t_migration_paid_ns: f64,
+    pub e_migration_paid_nj: f64,
+    pub peak_candidate_regret: f64,
+    pub required_threshold: f64,
+}
+
+/// Heterogeneous v5 `(CodecKind, HeteroDevice)` controller routing blocks across
+/// `(CPU-SIMD, UMA-iGPU, Discrete-dGPU)` + `FlashStreamCold` under RAPL `(T, E, EDP)` objectives
+/// with 2-competitive Ski-Rental hysteresis.
+#[derive(Debug, Clone)]
+pub struct HeteroBlockController {
+    hw: HardwareCostParamsV5,
+    profile: DataProfileV5,
+    objective: HeteroObjective,
+    current_state: (CodecKind, HeteroDevice),
+    hysteresis_gamma: f64,
+    decay: f64,
+    candidates: Vec<(CodecKind, HeteroDevice)>,
+    accumulated_regret: Vec<f64>,
+    epochs_observed: usize,
+    migrations_count: usize,
+    emergency_evictions: usize,
+    cumulative_t_ns: f64,
+    cumulative_e_nj: f64,
+}
+
+impl HeteroBlockController {
+    pub fn new(
+        hw: HardwareCostParamsV5,
+        profile: DataProfileV5,
+        objective: HeteroObjective,
+        initial_state: (CodecKind, HeteroDevice),
+        hysteresis_gamma: f64,
+        decay: f64,
+    ) -> Self {
+        assert!(hysteresis_gamma >= 0.0);
+        assert!(decay > 0.0 && decay <= 1.0);
+        let codecs = candidate_codecs_for_profile_v5(&profile);
+        let devices = [
+            HeteroDevice::CpuSimd,
+            HeteroDevice::UmaIgpu,
+            HeteroDevice::DiscreteDgpu,
+        ];
+        let mut candidates = Vec::with_capacity(codecs.len() * devices.len());
+        for &c in &codecs {
+            if c == CodecKind::FlashStreamCold {
+                candidates.push((c, HeteroDevice::CpuSimd));
+                continue;
+            }
+            for &d in &devices {
+                if c == CodecKind::WxJitFused && d != HeteroDevice::CpuSimd {
+                    continue;
+                }
+                candidates.push((c, d));
+            }
+        }
+        if !candidates.contains(&initial_state) {
+            candidates.push(initial_state);
+        }
+        let n = candidates.len();
+        Self {
+            hw,
+            profile,
+            objective,
+            current_state: initial_state,
+            hysteresis_gamma,
+            decay,
+            candidates,
+            accumulated_regret: vec![0.0; n],
+            epochs_observed: 0,
+            migrations_count: 0,
+            emergency_evictions: 0,
+            cumulative_t_ns: 0.0,
+            cumulative_e_nj: 0.0,
+        }
+    }
+
+    pub fn with_defaults(
+        hw: HardwareCostParamsV5,
+        profile: DataProfileV5,
+        objective: HeteroObjective,
+        initial_state: (CodecKind, HeteroDevice),
+    ) -> Self {
+        Self::new(hw, profile, objective, initial_state, 0.30, 0.88)
+    }
+
+    #[inline]
+    pub fn current_state(&self) -> (CodecKind, HeteroDevice) {
+        self.current_state
+    }
+
+    #[inline]
+    pub fn set_objective(&mut self, objective: HeteroObjective) {
+        if self.objective != objective {
+            self.objective = objective;
+            self.accumulated_regret.fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn epochs_observed(&self) -> usize {
+        self.epochs_observed
+    }
+
+    #[inline]
+    pub fn migrations_count(&self) -> usize {
+        self.migrations_count
+    }
+
+    #[inline]
+    pub fn emergency_evictions(&self) -> usize {
+        self.emergency_evictions
+    }
+
+    #[inline]
+    pub fn cumulative_t_ns(&self) -> f64 {
+        self.cumulative_t_ns
+    }
+
+    #[inline]
+    pub fn cumulative_e_nj(&self) -> f64 {
+        self.cumulative_e_nj
+    }
+
+    pub fn observe_epoch(&mut self, workload: &WorkloadWindow) -> HeteroBlockDecision {
+        let epoch = self.epochs_observed;
+        self.epochs_observed += 1;
+
+        let (prev_c, prev_d) = self.current_state;
+        let cur_est = estimate_hetero_cost(
+            &self.hw,
+            &self.profile,
+            workload,
+            prev_c,
+            prev_d,
+            prev_c,
+            prev_d,
+        );
+
+        // Emergency RAM pressure > 0.90 forces immediate cold eviction:
+        if workload.ram_pressure_ratio > EMERGENCY_RAM_PRESSURE_THRESHOLD
+            && prev_c != CodecKind::FlashStreamCold
+        {
+            let cold_est = estimate_hetero_cost(
+                &self.hw,
+                &self.profile,
+                workload,
+                prev_c,
+                prev_d,
+                CodecKind::FlashStreamCold,
+                HeteroDevice::CpuSimd,
+            );
+            self.current_state = (CodecKind::FlashStreamCold, HeteroDevice::CpuSimd);
+            self.migrations_count += 1;
+            self.emergency_evictions += 1;
+            self.accumulated_regret.fill(0.0);
+            self.cumulative_t_ns += cur_est.t_exec_ns + cold_est.t_migration_ns;
+            self.cumulative_e_nj += cur_est.e_exec_nj + cold_est.e_migration_nj;
+
+            return HeteroBlockDecision {
+                epoch,
+                objective: self.objective,
+                previous_state: (prev_c, prev_d),
+                active_state: self.current_state,
+                migrated: true,
+                emergency_eviction: true,
+                t_exec_ns: cur_est.t_exec_ns,
+                e_exec_nj: cur_est.e_exec_nj,
+                t_migration_paid_ns: cold_est.t_migration_ns,
+                e_migration_paid_nj: cold_est.e_migration_nj,
+                peak_candidate_regret: 0.0,
+                required_threshold: 0.0,
+            };
+        }
+
+        let evals: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|&(c, d)| {
+                estimate_hetero_cost(&self.hw, &self.profile, workload, prev_c, prev_d, c, d)
+            })
+            .collect();
+
+        let any_sla_feasible = match self.objective {
+            HeteroObjective::SlaBoundedLatencyNs(sla_ns) => evals
+                .iter()
+                .any(|e| e.codec != CodecKind::FlashStreamCold && e.t_exec_ns <= sla_ns),
+            _ => true,
+        };
+        let max_e_nj = evals
+            .iter()
+            .filter(|e| e.codec != CodecKind::FlashStreamCold)
+            .map(|e| e.e_exec_nj)
+            .fold(1.0f64, f64::max);
+
+        let obj_val = |t_ns: f64, e_nj: f64, edp: f64| -> f64 {
+            match self.objective {
+                HeteroObjective::MinLatency => t_ns,
+                HeteroObjective::MinEnergy => e_nj,
+                HeteroObjective::MinEdp => edp,
+                HeteroObjective::SlaBoundedLatencyNs(sla_ns) => {
+                    if !any_sla_feasible {
+                        t_ns
+                    } else if t_ns <= sla_ns {
+                        e_nj
+                    } else {
+                        e_nj + max_e_nj * ((t_ns - sla_ns) / sla_ns.max(1.0))
+                    }
+                }
+            }
+        };
+
+        let cur_obj = obj_val(cur_est.t_exec_ns, cur_est.e_exec_nj, cur_est.edp_exec);
+        let mut best_win: Option<(usize, f64, f64, f64)> = None;
+        let mut peak_reg = 0.0f64;
+        let mut peak_thr = 0.0f64;
+
+        for (idx, &(c, d)) in self.candidates.iter().enumerate() {
+            if (c, d) == (prev_c, prev_d) {
+                self.accumulated_regret[idx] = 0.0;
+                continue;
+            }
+            if c == CodecKind::FlashStreamCold
+                && workload.ram_pressure_ratio <= EMERGENCY_RAM_PRESSURE_THRESHOLD
+            {
+                self.accumulated_regret[idx] = 0.0;
+                continue;
+            }
+
+            let est = &evals[idx];
+            let cand_feasible = match self.objective {
+                HeteroObjective::SlaBoundedLatencyNs(sla_ns) if any_sla_feasible => {
+                    est.t_exec_ns <= sla_ns
+                }
+                _ => true,
+            };
+            let cand_obj = obj_val(est.t_exec_ns, est.e_exec_nj, est.edp_exec);
+            let saving = cur_obj - cand_obj;
+            let reg = ((self.accumulated_regret[idx] + saving) * self.decay).max(0.0);
+            self.accumulated_regret[idx] = reg;
+
+            if !cand_feasible {
+                continue;
+            }
+
+            let mig_barrier = match self.objective {
+                HeteroObjective::MinLatency => est.t_migration_ns,
+                HeteroObjective::MinEnergy => est.e_migration_nj,
+                HeteroObjective::MinEdp => {
+                    cur_est.e_exec_nj * est.t_migration_ns
+                        + est.e_migration_nj * cur_est.t_exec_ns
+                        + est.e_migration_nj * est.t_migration_ns
+                }
+                HeteroObjective::SlaBoundedLatencyNs(_) => {
+                    if any_sla_feasible {
+                        est.e_migration_nj
+                    } else {
+                        est.t_migration_ns
+                    }
+                }
+            };
+            let thresh = ((1.0 + self.hysteresis_gamma) * mig_barrier).max(1e-9);
+            if reg > peak_reg {
+                peak_reg = reg;
+                peak_thr = thresh;
+            }
+            if reg >= thresh {
+                let ratio = reg / thresh;
+                let take = match best_win {
+                    None => true,
+                    Some((_, br, breg, _)) => {
+                        ratio > br + 1e-12 || ((ratio - br).abs() <= 1e-12 && reg > breg)
+                    }
+                };
+                if take {
+                    best_win = Some((idx, ratio, reg, thresh));
+                }
+            }
+        }
+
+        if let Some((win_idx, _, win_reg, win_thr)) = best_win {
+            let win_state = self.candidates[win_idx];
+            let win_est = &evals[win_idx];
+            self.current_state = win_state;
+            self.migrations_count += 1;
+            self.accumulated_regret.fill(0.0);
+            self.cumulative_t_ns += cur_est.t_exec_ns + win_est.t_migration_ns;
+            self.cumulative_e_nj += cur_est.e_exec_nj + win_est.e_migration_nj;
+
+            HeteroBlockDecision {
+                epoch,
+                objective: self.objective,
+                previous_state: (prev_c, prev_d),
+                active_state: win_state,
+                migrated: true,
+                emergency_eviction: false,
+                t_exec_ns: cur_est.t_exec_ns,
+                e_exec_nj: cur_est.e_exec_nj,
+                t_migration_paid_ns: win_est.t_migration_ns,
+                e_migration_paid_nj: win_est.e_migration_nj,
+                peak_candidate_regret: win_reg,
+                required_threshold: win_thr,
+            }
+        } else {
+            self.cumulative_t_ns += cur_est.t_exec_ns;
+            self.cumulative_e_nj += cur_est.e_exec_nj;
+
+            HeteroBlockDecision {
+                epoch,
+                objective: self.objective,
+                previous_state: (prev_c, prev_d),
+                active_state: (prev_c, prev_d),
+                migrated: false,
+                emergency_eviction: false,
+                t_exec_ns: cur_est.t_exec_ns,
+                e_exec_nj: cur_est.e_exec_nj,
+                t_migration_paid_ns: 0.0,
+                e_migration_paid_nj: 0.0,
+                peak_candidate_regret: peak_reg,
+                required_threshold: peak_thr,
             }
         }
     }

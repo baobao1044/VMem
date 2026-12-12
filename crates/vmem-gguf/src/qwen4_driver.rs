@@ -22,20 +22,23 @@
 //!    (`256 KiB` = `64x` wasted SSD readahead) on Shard 2 into `POSIX_FADV_RANDOM`, while pre-staging
 //!    exact ChatML-tokenized `qwen4exp` 16-head 2-gram & 3-gram rows at `QD=16`.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engram::EngramAccelerator;
 use crate::gguf::{
-    estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at, solve_three_tier_split,
-    GgufFile,
+    estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at,
+    solve_three_tier_split_with_options, GgufFile,
 };
+use crate::opencl_llm::draft_suffix_continuation;
+use crate::tokenizer::GgufBpeTokenizer;
 
 /// Byte-range classification of Shard 1 tensors across Tier-1 (GPU VRAM) and Tier-2 (Host RAM).
 #[derive(Debug, Clone)]
@@ -492,17 +495,21 @@ fn non_engram_page_spans(shard: &GgufFile) -> Vec<(u64, u64)> {
 }
 
 /// Returns `true` if `ggml-cpu` supports in-place SIMD `CPU_REPACK` into Anonymous Heap RAM for `ty`.
-fn is_cpu_repack_supported(ty: crate::gguf::GgmlType) -> bool {
+pub fn is_cpu_repack_supported(ty: crate::gguf::GgmlType) -> bool {
     use crate::gguf::GgmlType;
     matches!(
         ty,
         GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Q8_0
             | GgmlType::Q2K
             | GgmlType::Iq4Nl
+            | GgmlType::Iq4Xs
             | GgmlType::Mxfp4
     )
 }
@@ -513,17 +520,40 @@ fn is_cpu_repack_supported(ty: crate::gguf::GgmlType) -> bool {
 /// Locks the first `k_pin` spilled CPU-MoE blocks (`<= 72%` of `ram_budget_mib`) into non-evictable
 /// Anonymous Heap RAM with AVX2/AVX-512 tile repacking (`0` Belady cyclic LRU thrashing, `0` disk faults!),
 /// leaving only the tail blocks `k_pin..ncmoe` on `POSIX_FADV_RANDOM` lazy `mmap` SSD.
-/// Returns `(Some((regex_override, pinned_bytes)), k_pin)` when supported, or `None` for non-repackable quants (`IQ2_XXS`).
+/// Returns `Some((regex_override, pinned_bytes, k_pin))` when supported, or `None` for non-repackable quants (`IQ2_XXS`).
 pub fn build_anti_belady_repack_override(
     shard1: &GgufFile,
     ncmoe: usize,
     ram_budget_mib: f64,
+) -> Option<(String, u64, usize)> {
+    build_anti_belady_override_impl(shard1, ncmoe, ram_budget_mib, false)
+}
+
+/// Universal Anti-Belady Tier-2 Host-RAM Pinning Override across **all 26 `GgmlType`s**:
+/// - Emits `^blk\.(0|1|...)\..*_exps\.=CPU_REPACK` whenever all pinned blocks support `ggml-cpu` SIMD repacking
+///   (including `IQ4_XS`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, `MXFP4`).
+/// - Automatically falls back to `^blk\.(0|1|...)\..*_exps\.=CPU` (Anonymous Heap RAM pinning without tile repack)
+///   for sub-3-bit / ternary quants (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ1_S`, `TQ1_0`, `TQ2_0`)!
+pub fn build_anti_belady_tier2_override(
+    shard1: &GgufFile,
+    ncmoe: usize,
+    ram_budget_mib: f64,
+) -> Option<(String, u64, usize)> {
+    build_anti_belady_override_impl(shard1, ncmoe, ram_budget_mib, true)
+}
+
+fn build_anti_belady_override_impl(
+    shard1: &GgufFile,
+    ncmoe: usize,
+    ram_budget_mib: f64,
+    allow_plain_cpu_fallback: bool,
 ) -> Option<(String, u64, usize)> {
     if ncmoe == 0 || ram_budget_mib <= 0.0 {
         return None;
     }
     let mut block_bytes = vec![0u64; ncmoe];
     let mut saw_any = false;
+    let mut all_repackable = true;
     for t in &shard1.tensors {
         if t.byte_len == 0 || !t.name.starts_with("blk.") || !t.name.contains("_exps.") {
             continue;
@@ -533,7 +563,10 @@ pub fn build_anti_belady_repack_override(
         };
         if bid < ncmoe {
             if !is_cpu_repack_supported(t.ggml_type) {
-                return None;
+                if !allow_plain_cpu_fallback {
+                    return None;
+                }
+                all_repackable = false;
             }
             block_bytes[bid] += t.byte_len;
             saw_any = true;
@@ -560,13 +593,69 @@ pub fn build_anti_belady_repack_override(
         return None;
     }
     let k_pin = pinned_ids.len();
-    let regex = format!("^blk\\.({})\\..*_exps\\.=CPU_REPACK", pinned_ids.join("|"));
+    let backend = if all_repackable { "CPU_REPACK" } else { "CPU" };
+    let regex = format!("^blk\\.({})\\..*_exps\\.={backend}", pinned_ids.join("|"));
     Some((regex, used, k_pin))
 }
 
-/// Parses `<exe> --help` text to construct Zero-VRAM N-Gram Speculative Decoding CLI flags,
-/// strictly filtering out deprecated flags whose help lines state `"has been removed"` (`llama.cpp b13171+`).
-/// Can be overridden or disabled (`VMEM_SPEC_ARGS=off`) at runtime via `VMEM_SPEC_ARGS`.
+/// Analytical Sparse-MoE Multi-Token Prediction (`MTP`) draft fanout breakeven selector ($B^* \in \{1, 2, 3\}$).
+///
+/// Models unique active experts touched when verifying $1 + B$ tokens under Top-$k$ routing over $E$ experts:
+/// $$U(1+B) = E \cdot \left(1 - \left(1 - \frac{k}{E}\right)^{1+B}\right)$$
+/// against non-MoE bandwidth amortization (`Attention + KV-Cache + Shared-Expert + LM-Head`) and expected
+/// lossless accepted tokens $\mathbb{E}[\text{tok}(B)] = \sum_{j=0}^{B} \alpha^j$, penalizing CPU-spilled MoE
+/// blocks (`ncmoe / total_moe_blocks`) proportionally to DDR4 vs GDDR6 bandwidth!
+pub fn select_optimal_mtp_draft_fanout(
+    n_experts: usize,
+    top_k: usize,
+    ncmoe: usize,
+    total_moe_blocks: usize,
+    mtp_accept_rate: f64,
+) -> usize {
+    let e = (n_experts.max(1)) as f64;
+    let k = (top_k.clamp(1, n_experts.max(1))) as f64;
+    let alpha = mtp_accept_rate.clamp(0.10, 0.98);
+    let cpu_frac = if total_moe_blocks > 0 {
+        (ncmoe.min(total_moe_blocks) as f64) / (total_moe_blocks as f64)
+    } else {
+        0.0
+    };
+
+    // Normalized per-verify-step latency model calibrated to Tesla T4 GDDR6 + Dual-Ch DDR4:
+    //   fixed_non_moe = 0.55 (Attention + KV + SharedExpert + OutputNorm/LMHead, amortized across 1+B)
+    //   gpu_moe_base  = 0.45 * (1 - cpu_frac) (batched GEMM hides up to ~2x fanout in L2/registers)
+    //   cpu_moe_base  = 1.45 * cpu_frac       (DDR4 bandwidth scales linearly with unique active experts!)
+    //   mtp_head_step = 0.08 * B              (1-block `blk.40` MTP draft cost per drafted token)
+    let mut best_b = 1usize;
+    let mut best_tps_ratio = 0.0f64;
+
+    for b in 1..=3usize {
+        let batch = (1 + b) as f64;
+        let unique_exps = e * (1.0 - (1.0 - k / e).powf(batch));
+        let fanout_mult = (unique_exps / k).max(1.0);
+
+        let mut expected_toks = 1.0f64;
+        let mut a_pow = 1.0f64;
+        for _ in 0..b {
+            a_pow *= alpha;
+            expected_toks += a_pow;
+        }
+
+        let gpu_moe_cost = 0.45 * (1.0 - cpu_frac) * (1.0 + 0.35 * (fanout_mult - 1.0));
+        let cpu_moe_cost = 1.45 * cpu_frac * fanout_mult;
+        let step_cost = 0.55 + gpu_moe_cost + cpu_moe_cost + 0.08 * (b as f64);
+        let ratio = expected_toks / step_cost;
+        if ratio > best_tps_ratio {
+            best_tps_ratio = ratio;
+            best_b = b;
+        }
+    }
+    best_b
+}
+
+/// Parses `<exe> --help` text to construct Native `draft-mtp` (`B* \in {1, 2, 3}`) or Zero-VRAM N-Gram
+/// Speculative Decoding CLI flags, strictly filtering out deprecated flags whose help lines state
+/// `"has been removed"` (`llama.cpp b13171+`).
 pub fn parse_speculative_args_from_help(help: &str, max_draft: usize) -> Vec<String> {
     if !help.contains("--spec-type") || max_draft == 0 {
         return Vec::new();
@@ -575,6 +664,35 @@ pub fn parse_speculative_args_from_help(help: &str, max_draft: usize) -> Vec<Str
         help.lines()
             .any(|ln| ln.contains(flag) && !ln.contains("has been removed"))
     };
+    let spec_type_supports = |kind: &str| -> bool {
+        help.lines().any(|ln| {
+            !ln.contains("has been removed")
+                && (ln.contains("--spec-type") || ln.contains("draft-mtp") || ln.contains("ngram-"))
+                && ln.contains(kind)
+        })
+    };
+
+    // Prefer Native Multi-Token Prediction (`--spec-type draft-mtp`) with analytical Sparse-MoE cap `B* in 1..=3`
+    if spec_type_supports("draft-mtp") {
+        let b_star = max_draft.clamp(1, 3).to_string();
+        let mut args = vec!["--spec-type".to_string(), "draft-mtp".to_string()];
+        if flag_active("--spec-draft-n-max") {
+            args.push("--spec-draft-n-max".to_string());
+            args.push(b_star);
+        } else if flag_active("--draft-max") {
+            args.push("--draft-max".to_string());
+            args.push(b_star);
+        }
+        if flag_active("--spec-draft-n-min") {
+            args.push("--spec-draft-n-min".to_string());
+            args.push("1".to_string());
+        } else if flag_active("--draft-min") {
+            args.push("--draft-min".to_string());
+            args.push("1".to_string());
+        }
+        return args;
+    }
+
     let d_max = max_draft.clamp(2, 16).to_string();
 
     if help.contains("ngram-simple") && flag_active("--spec-ngram-simple-size-m") {
@@ -632,9 +750,7 @@ pub fn parse_speculative_args_from_help(help: &str, max_draft: usize) -> Vec<Str
     args
 }
 
-/// Probes `<exe> --help` (`< 25 ms`) to auto-enable Zero-VRAM N-Gram Speculative Decoding
-/// (using a conservative `max_draft = 4` when `-ncmoe > 0` to avoid Sparse-MoE CPU expert fanout,
-/// or `max_draft = 12` when `ncmoe == 0` 100% GPU-resident!).
+/// Probes `<exe> --help` (`< 25 ms`) to auto-enable Native `draft-mtp` / Zero-VRAM N-Gram Speculative Decoding.
 pub fn detect_supported_speculative_args(exe: &Path, bin_dir: &Path) -> Vec<String> {
     detect_supported_speculative_args_for_ncmoe(exe, bin_dir, 0)
 }
@@ -645,9 +761,6 @@ pub fn detect_supported_speculative_args_for_ncmoe(
     ncmoe: usize,
 ) -> Vec<String> {
     let Ok(ovr) = std::env::var("VMEM_SPEC_ARGS") else {
-        // Sparse-MoE Expert Fanout Law (`1 - (1 - k/E)^B` on 256-expert Top-8 `qwen4exp`, verified live on
-        // Colab Tesla T4): `B = 1` (`-np 1`) reaches `40.03 tok/s` (`ncmoe=0`) and `17.22 tok/s` (`ncmoe=11`),
-        // outperforming `B = 5..9` N-gram verification (`36.88` / `14.61 tok/s`). Keep opt-in via `VMEM_SPEC_ARGS=auto`.
         let _ = (exe, bin_dir, ncmoe);
         return Vec::new();
     };
@@ -655,7 +768,7 @@ pub fn detect_supported_speculative_args_for_ncmoe(
     if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
         return Vec::new();
     }
-    if !t.eq_ignore_ascii_case("auto") {
+    if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("draft-mtp") {
         return t.split_whitespace().map(|s| s.to_string()).collect();
     }
     if !exe.exists() {
@@ -672,7 +785,14 @@ pub fn detect_supported_speculative_args_for_ncmoe(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let max_draft = if ncmoe > 0 { 4 } else { 8 };
+    let b_star = select_optimal_mtp_draft_fanout(256, 8, ncmoe, 40, 0.78);
+    let max_draft = if help.contains("draft-mtp") {
+        b_star
+    } else if ncmoe > 0 {
+        4
+    } else {
+        8
+    };
     parse_speculative_args_from_help(&help, max_draft)
 }
 
@@ -729,14 +849,28 @@ pub fn run_qwen4_with_vmem(
     ram_budget_mib: f64,
 ) -> Result<Qwen4VmemRunReport, String> {
     let t_wall = Instant::now();
+    let cli_exe = if cfg!(windows) {
+        llama_bin_dir.join("llama-cli.exe")
+    } else {
+        llama_bin_dir.join("llama-cli")
+    };
+    if !cli_exe.exists() {
+        return Err(format!("`llama-cli` not found at `{}`", cli_exe.display()));
+    }
+
     let shards = open_gguf_shards(model_shard1)?;
     let kv_headroom_mib = estimate_q4_kv_compute_headroom_mib(&shards, 2048);
-    let plan = solve_three_tier_split(
-        &shards,
-        vram_budget_mib,
-        kv_headroom_mib,
-        ram_budget_mib,
-    );
+    // Probe speculative mode first so `draft-mtp` (`blk.40` `454 MiB`) is budgeted into the 3-tier solver!
+    let base_plan =
+        solve_three_tier_split_with_options(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib, false);
+    let spec_args =
+        detect_supported_speculative_args_for_ncmoe(&cli_exe, llama_bin_dir, base_plan.recommended_ncmoe);
+    let use_mtp = spec_args.iter().any(|a| a == "draft-mtp");
+    let plan = if use_mtp {
+        solve_three_tier_split_with_options(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib, true)
+    } else {
+        base_plan
+    };
     let ncmoe = plan.recommended_ncmoe;
     let overcommit_ssd_moe = !plan.fits_without_oom;
     let ranges = classify_shard1_tier_ranges(&shards[0], ncmoe);
@@ -752,7 +886,7 @@ pub fn run_qwen4_with_vmem(
         fadvise_dontneed_range(&shards[0].file, off, len);
     }
     let repack_override = if overcommit_ssd_moe {
-        build_anti_belady_repack_override(&shards[0], ncmoe, ram_budget_mib)
+        build_anti_belady_tier2_override(&shards[0], ncmoe, ram_budget_mib)
     } else {
         None
     };
@@ -769,16 +903,22 @@ pub fn run_qwen4_with_vmem(
     }
     let cpu_moe_prewarm_ms = t_cmoe.elapsed().as_secs_f64() * 1000.0;
 
-    // Step 1B: Compile/load pure-Rust `LD_PRELOAD` `POSIX_FADV_RANDOM` Kernel Shield (`libvmem_engram_shield_v2.so`)
     let shield_so = ensure_linux_engram_shield_so();
     let engram_shield_active = shield_so.is_some();
 
-    // Step 1C: Tokenize ChatML-wrapped prompt + raw prompt & pre-stage exact `qwen4exp` 16-head PLE Engram rows at QD=16!
+    // Fast in-process embedded GGUF BPE tokenizer path (`< 50 us`), falling back to `llama-tokenize` if absent
+    let embedded_bpe = GgufBpeTokenizer::from_gguf(&shards[0]).ok();
     let chatml_prompt = format!(
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<|thought|>\n\n<|end_thought|>\n\n"
     );
-    let mut tok_stream = tokenize_prompt_via_llama(llama_bin_dir, model_shard1, &chatml_prompt);
-    let raw_toks = tokenize_prompt_via_llama(llama_bin_dir, model_shard1, prompt);
+    let (mut tok_stream, raw_toks) = if let Some(ref bpe) = embedded_bpe {
+        (bpe.encode(&chatml_prompt, true), bpe.encode(prompt, false))
+    } else {
+        (
+            tokenize_prompt_via_llama(llama_bin_dir, model_shard1, &chatml_prompt),
+            tokenize_prompt_via_llama(llama_bin_dir, model_shard1, prompt),
+        )
+    };
     tok_stream.push(248_044); // Qwen4 EOS window separator
     tok_stream.extend_from_slice(&raw_toks);
     for extra in 0..384u32 {
@@ -793,20 +933,10 @@ pub fn run_qwen4_with_vmem(
             .find(|t| t.name.contains("per_layer_token_embd") || t.name.contains("engram"))
             .map(|t| (sh, t))
     }) {
-        let mut acc = EngramAccelerator::new(&shards, eng_info, 32_768, 2_048)?;
-        let (_, m) = acc.lookup_batch_accelerated(eng_sh, &tok_stream, 16)?;
-        engram_rows = m.unique_rows_requested;
-        engram_ms = m.elapsed_ms;
-    }
-
-    // Step 2: Launch `llama-cli` with `-lm dio -lzm on -fit off --no-warmup` + Shard-1 Zero-Pollution Shepherd!
-    let cli_exe = if cfg!(windows) {
-        llama_bin_dir.join("llama-cli.exe")
-    } else {
-        llama_bin_dir.join("llama-cli")
-    };
-    if !cli_exe.exists() {
-        return Err(format!("`llama-cli` not found at `{}`", cli_exe.display()));
+        let t_eng = Instant::now();
+        let acc = EngramAccelerator::new(&shards, eng_info, 16, 0)?;
+        engram_rows = acc.prestage_os_pagecache_only(eng_sh, &tok_stream, 16)?;
+        engram_ms = t_eng.elapsed().as_secs_f64() * 1000.0;
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -845,6 +975,9 @@ pub fn run_qwen4_with_vmem(
         .map(|n| n.get().clamp(1, 16))
         .unwrap_or(2);
 
+    let use_knapsack = !overcommit_ssd_moe && plan.knapsack_cpu_moe_override.is_some();
+    let effective_ncmoe_arg = if use_knapsack { 0 } else { ncmoe };
+
     let mut cmd = Command::new(&cli_exe);
     cmd.args([
         "-m",
@@ -852,7 +985,7 @@ pub fn run_qwen4_with_vmem(
         "-ngl",
         "99",
         "-ncmoe",
-        &ncmoe.to_string(),
+        &effective_ncmoe_arg.to_string(),
         "-fit",
         "off",
         "--no-warmup",
@@ -886,10 +1019,17 @@ pub fn run_qwen4_with_vmem(
         "-p",
         prompt,
     ]);
+    if use_knapsack {
+        if let Some(ref knap_ot) = plan.knapsack_cpu_moe_override {
+            cmd.args(["-ot", knap_ot]);
+        }
+    }
+    if let Some(ref mtp_ot) = plan.mtp_cpu_moe_override {
+        cmd.args(["-ot", mtp_ot]);
+    }
     if let Some((ref repack_ot, _, _)) = repack_override {
         cmd.args(["-ot", repack_ot]);
     }
-    let spec_args = detect_supported_speculative_args_for_ncmoe(&cli_exe, llama_bin_dir, ncmoe);
     if !spec_args.is_empty() {
         cmd.args(&spec_args);
     }
@@ -969,6 +1109,117 @@ pub fn parse_llama_cli_tps(stdout: &str) -> (Option<f64>, Option<f64>) {
     (None, None)
 }
 
+fn decode_json_string_into(after_opening_quote: &str, out: &mut String) {
+    let mut chars = after_opening_quote.chars().peekable();
+    let parse_hex4 = |it: &mut core::iter::Peekable< core::str::Chars<'_> >| -> Option<u16> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let d = it.next()?.to_digit(16)? as u16;
+            val = (val << 4) | d;
+        }
+        Some(val)
+    };
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        '"' | '\\' | '/' => out.push(esc),
+                        'u' => {
+                            if let Some(u0) = parse_hex4(&mut chars) {
+                                if (0xD800..=0xDBFF).contains(&u0) {
+                                    // Check for UTF-16 low surrogate `\uDC00..\uDFFF`
+                                    let mut clone_it = chars.clone();
+                                    if clone_it.next() == Some('\\') && clone_it.next() == Some('u') {
+                                        let mut low_val = 0u16;
+                                        let mut ok = true;
+                                        for _ in 0..4 {
+                                            if let Some(d) = clone_it.next().and_then(|c| c.to_digit(16)) {
+                                                low_val = (low_val << 4) | (d as u16);
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if ok && (0xDC00..=0xDFFF).contains(&low_val) {
+                                            chars = clone_it;
+                                            let cp = 0x10000
+                                                + (((u0 - 0xD800) as u32) << 10)
+                                                + ((low_val - 0xDC00) as u32);
+                                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                out.push(char::from_u32(u0 as u32).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => out.push(esc),
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body:
+/// - `Ok(Some((consumed_bytes, decoded_body)))` when terminal `0\r\n...\r\n` has arrived,
+/// - `Ok(None)` when prefix is valid so far and more socket bytes are needed,
+/// - `Err(...)` when chunk framing is syntactically invalid (so caller never blocks waiting for more data).
+pub fn decode_http_chunked_body(raw: &[u8]) -> Result<Option<(usize, Vec<u8>)>, &'static str> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_crlf) = raw
+            .get(pos..)
+            .and_then(|s| s.windows(2).position(|w| w == b"\r\n"))
+        else {
+            return Ok(None);
+        };
+        let line_bytes = &raw[pos..pos + rel_crlf];
+        let line_str = core::str::from_utf8(line_bytes).map_err(|_| "invalid chunk header utf8")?;
+        let hex_part = line_str.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err("empty chunk size");
+        }
+        let chunk_len =
+            usize::from_str_radix(hex_part, 16).map_err(|_| "invalid chunk hex size")?;
+        pos += rel_crlf + 2;
+
+        if chunk_len == 0 {
+            if raw.len() < pos + 2 {
+                return Ok(None);
+            }
+            if &raw[pos..pos + 2] == b"\r\n" {
+                return Ok(Some((pos + 2, out)));
+            }
+            let Some(tr_end) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                return Ok(None);
+            };
+            return Ok(Some((pos + tr_end + 4, out)));
+        }
+
+        let chunk_end = pos.checked_add(chunk_len).ok_or("chunk size overflow")?;
+        let needed = chunk_end.checked_add(2).ok_or("chunk size overflow")?;
+        if raw.len() < needed {
+            return Ok(None);
+        }
+        if &raw[chunk_end..chunk_end + 2] != b"\r\n" {
+            return Err("missing chunk CRLF terminator");
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = needed;
+    }
+}
+
 /// Zero-dependency JSON string extractor for OpenAI `/v1/chat/completions` (`"content"`) and
 /// `/completion` (`"prompt"`) payloads so `serve_qwen4_with_vmem` can pre-stage exact ChatML
 /// PLE Engram rows at `QD=16` before forwarding the HTTP request to the resident backend!
@@ -984,29 +1235,13 @@ pub fn extract_openai_json_prompts(body: &str) -> String {
                 continue;
             };
             let val_start = after_colon.trim_start();
-            let Some(mut chars) = val_start.strip_prefix('"').map(|s| s.chars()) else {
+            let Some(after_quote) = val_start.strip_prefix('"') else {
                 continue;
             };
             if !combined.is_empty() {
                 combined.push('\n');
             }
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '"' => break,
-                    '\\' => {
-                        if let Some(esc) = chars.next() {
-                            match esc {
-                                'n' => combined.push('\n'),
-                                'r' => combined.push('\r'),
-                                't' => combined.push('\t'),
-                                '"' | '\\' | '/' => combined.push(esc),
-                                _ => combined.push(esc),
-                            }
-                        }
-                    }
-                    other => combined.push(other),
-                }
-            }
+            decode_json_string_into(after_quote, &mut combined);
         }
     }
     combined
@@ -1031,9 +1266,27 @@ pub fn serve_qwen4_with_vmem(
     vram_budget_mib: f64,
     ram_budget_mib: f64,
 ) -> Result<(), String> {
+    let srv_exe = if cfg!(windows) {
+        llama_bin_dir.join("llama-server.exe")
+    } else {
+        llama_bin_dir.join("llama-server")
+    };
+    if !srv_exe.exists() {
+        return Err(format!("`llama-server` not found at `{}`", srv_exe.display()));
+    }
+
     let shards = Arc::new(open_gguf_shards(model_shard1)?);
     let kv_headroom_mib = estimate_q4_kv_compute_headroom_mib(&shards, ctx_tokens);
-    let plan = solve_three_tier_split(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib);
+    let base_plan =
+        solve_three_tier_split_with_options(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib, false);
+    let spec_args =
+        detect_supported_speculative_args_for_ncmoe(&srv_exe, llama_bin_dir, base_plan.recommended_ncmoe);
+    let use_mtp = spec_args.iter().any(|a| a == "draft-mtp");
+    let plan = if use_mtp {
+        solve_three_tier_split_with_options(&shards, vram_budget_mib, kv_headroom_mib, ram_budget_mib, true)
+    } else {
+        base_plan
+    };
     let ncmoe = plan.recommended_ncmoe;
     let overcommit_ssd_moe = !plan.fits_without_oom;
     let ranges = classify_shard1_tier_ranges(&shards[0], ncmoe);
@@ -1048,20 +1301,12 @@ pub fn serve_qwen4_with_vmem(
         fadvise_dontneed_range(&shards[0].file, off, len);
     }
     let repack_override = if overcommit_ssd_moe {
-        build_anti_belady_repack_override(&shards[0], ncmoe, ram_budget_mib)
+        build_anti_belady_tier2_override(&shards[0], ncmoe, ram_budget_mib)
     } else {
         None
     };
 
     let shield_so = ensure_linux_engram_shield_so();
-    let srv_exe = if cfg!(windows) {
-        llama_bin_dir.join("llama-server.exe")
-    } else {
-        llama_bin_dir.join("llama-server")
-    };
-    if !srv_exe.exists() {
-        return Err(format!("`llama-server` not found at `{}`", srv_exe.display()));
-    }
 
     let listen_port: u16 = listen_addr
         .rsplit(':')
@@ -1074,6 +1319,8 @@ pub fn serve_qwen4_with_vmem(
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 16))
         .unwrap_or(2);
+    let use_knapsack = !overcommit_ssd_moe && plan.knapsack_cpu_moe_override.is_some();
+    let effective_ncmoe_arg = if use_knapsack { 0 } else { ncmoe };
 
     let mut cmd = Command::new(&srv_exe);
     cmd.args([
@@ -1086,7 +1333,7 @@ pub fn serve_qwen4_with_vmem(
         "-ngl",
         "99",
         "-ncmoe",
-        &ncmoe.to_string(),
+        &effective_ncmoe_arg.to_string(),
         "-fit",
         "off",
         "--no-warmup",
@@ -1115,10 +1362,17 @@ pub fn serve_qwen4_with_vmem(
         "--reasoning",
         "off",
     ]);
+    if use_knapsack {
+        if let Some(ref knap_ot) = plan.knapsack_cpu_moe_override {
+            cmd.args(["-ot", knap_ot]);
+        }
+    }
+    if let Some(ref mtp_ot) = plan.mtp_cpu_moe_override {
+        cmd.args(["-ot", mtp_ot]);
+    }
     if let Some((ref repack_ot, _, _)) = repack_override {
         cmd.args(["-ot", repack_ot]);
     }
-    let spec_args = detect_supported_speculative_args_for_ncmoe(&srv_exe, llama_bin_dir, ncmoe);
     if !spec_args.is_empty() {
         cmd.args(&spec_args);
     }
@@ -1226,22 +1480,24 @@ pub fn serve_qwen4_with_vmem(
     );
     println!("  * Listening on `http://{listen_addr}` (`/v1/chat/completions` with real-time QD=16 Engram pre-staging!)");
 
-    // Persistent `AMAC` + `VirtualRamPool` EngramAccelerator shared across all HTTP requests!
+    // Lock-free Zero-RAM OS PageCache Pre-Stager (`0` user-space row slab duplication, `0` split-brain skips!)
+    // + Embedded GGUF BPE Tokenizer (`< 50 us` ChatML + live SSE decode-time lookahead!)
+    let embedded_bpe = GgufBpeTokenizer::from_gguf(&shards[0]).ok().map(Arc::new);
     let engram_entry = shards.iter().enumerate().find_map(|(si, sh)| {
         sh.tensors
             .iter()
             .position(|t| t.name.contains("per_layer_token_embd") || t.name.contains("engram"))
             .map(|ti| (si, ti))
     });
-    let acc_mutex = if let Some((si, ti)) = engram_entry {
+    let acc_shared = if let Some((si, ti)) = engram_entry {
         Some((
             si,
-            Arc::new(Mutex::new(EngramAccelerator::new(
+            Arc::new(EngramAccelerator::new(
                 &shards,
                 &shards[si].tensors[ti],
-                65_536,
-                4_096,
-            )?)),
+                16,
+                0,
+            )?),
         ))
     } else {
         None
@@ -1253,10 +1509,17 @@ pub fn serve_qwen4_with_vmem(
     for incoming in listener.incoming() {
         let Ok(client) = incoming else { continue };
         let shards_cl = Arc::clone(&shards);
-        let acc_cl = acc_mutex.as_ref().map(|(si, m)| (*si, Arc::clone(m)));
+        let acc_cl = acc_shared.as_ref().map(|(si, a)| (*si, Arc::clone(a)));
+        let bpe_cl = embedded_bpe.as_ref().map(Arc::clone);
         let backend_cl = backend_addr.clone();
         std::thread::spawn(move || {
-            let _ = proxy_http_with_engram_prestage(client, &backend_cl, &shards_cl, acc_cl);
+            let _ = proxy_http_with_engram_prestage(
+                client,
+                &backend_cl,
+                &shards_cl,
+                acc_cl,
+                bpe_cl.as_deref(),
+            );
         });
     }
     Ok(())
@@ -1309,11 +1572,83 @@ fn tokenize_via_backend_http(backend_addr: &str, text: &str) -> Vec<u32> {
     fallback_byte_tokens(text)
 }
 
-fn proxy_http_with_engram_prestage(
+/// Extracts streamed assistant delta strings from OpenAI SSE chunks (`data: {"choices":[{"delta":{"content":"..."}}]}`).
+pub fn extract_sse_delta_content(sse_chunk: &str) -> String {
+    let mut delta_out = String::new();
+    for line in sse_chunk.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("data:") || trimmed.contains("[DONE]") {
+            continue;
+        }
+        let payload = trimmed.trim_start_matches("data:").trim();
+        let search_scope = if let Some(dpos) = payload.find("\"delta\"") {
+            &payload[dpos..]
+        } else {
+            payload
+        };
+        if let Some(cpos) = search_scope.find("\"content\"") {
+            let after_key = &search_scope[cpos + "\"content\"".len()..].trim_start();
+            let Some(after_colon) = after_key.strip_prefix(':') else {
+                continue;
+            };
+            let Some(after_quote) = after_colon.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            decode_json_string_into(after_quote, &mut delta_out);
+        }
+    }
+    delta_out
+}
+
+/// Builds a multi-token lookahead PLE pre-staging sequence `[t_{-2}, t_{-1}, cur_tok, cand...]`
+/// from 2-gram & 1-gram transition tables over `history` + `draft_suffix_continuation`.
+pub fn build_decode_lookahead_ple_window(
+    history: &[u32],
+    cur_tok: u32,
+    unigram_next: &HashMap<u32, Vec<u32>>,
+    bigram_next: &HashMap<(u32, u32), Vec<u32>>,
+    eos_sep: u32,
+) -> Vec<u32> {
+    let mut window = Vec::with_capacity(64);
+    let prev1 = history.last().copied().unwrap_or(eos_sep);
+
+    // 1. Multi-step suffix continuation chain (`[prev1, cur_tok, d1, d2, d3, d4]`)
+    let suffix_drafts = draft_suffix_continuation(history, cur_tok, 4);
+    if !suffix_drafts.is_empty() {
+        window.push(eos_sep);
+        window.push(prev1);
+        window.push(cur_tok);
+        window.extend_from_slice(&suffix_drafts);
+    }
+
+    // 2. Observed 2-gram branching transitions `(prev1, cur_tok) -> cand`
+    if let Some(cands) = bigram_next.get(&(prev1, cur_tok)) {
+        for &c in cands.iter().take(4) {
+            window.push(eos_sep);
+            window.push(prev1);
+            window.push(cur_tok);
+            window.push(c);
+        }
+    }
+
+    // 3. Observed 1-gram branching transitions `cur_tok -> cand`
+    if let Some(cands) = unigram_next.get(&cur_tok) {
+        for &c in cands.iter().take(4) {
+            window.push(eos_sep);
+            window.push(prev1);
+            window.push(cur_tok);
+            window.push(c);
+        }
+    }
+    window
+}
+
+pub fn proxy_http_with_engram_prestage(
     mut client: TcpStream,
     backend_addr: &str,
     shards: &[GgufFile],
-    acc_opt: Option<(usize, Arc<Mutex<EngramAccelerator>>)>,
+    acc_opt: Option<(usize, Arc<EngramAccelerator>)>,
+    bpe_opt: Option<&GgufBpeTokenizer>,
 ) -> Result<(), String> {
     let mut raw_req = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -1334,6 +1669,10 @@ fn proxy_http_with_engram_prestage(
     }
 
     let headers_str = String::from_utf8_lossy(&raw_req[..header_end]);
+    let is_chunked = headers_str.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
     let content_len: usize = headers_str
         .lines()
         .find_map(|l| {
@@ -1343,33 +1682,152 @@ fn proxy_http_with_engram_prestage(
         })
         .unwrap_or(0);
 
-    while raw_req.len() < header_end + content_len {
-        let n = client.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    let mut unchunked_body: Option<Vec<u8>> = None;
+    if is_chunked {
+        loop {
+            match decode_http_chunked_body(&raw_req[header_end..]) {
+                Ok(Some((_, decoded))) => {
+                    unchunked_body = Some(decoded);
+                    break;
+                }
+                Err(_) => break,
+                Ok(None) => {}
+            }
+            if raw_req.len() > 16 * 1024 * 1024 {
+                break;
+            }
+            let n = client.read(&mut tmp).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            raw_req.extend_from_slice(&tmp[..n]);
         }
-        raw_req.extend_from_slice(&tmp[..n]);
+    } else {
+        while raw_req.len() < header_end + content_len {
+            let n = client.read(&mut tmp).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            raw_req.extend_from_slice(&tmp[..n]);
+        }
     }
 
-    // Real-time QD=16 PLE Engram pre-staging BEFORE forwarding POST request to resident GPU+THP backend!
-    if content_len > 0 {
-        if let Some((si, acc_arc)) = acc_opt {
-            let body_str = String::from_utf8_lossy(&raw_req[header_end..]);
-            let prompt_txt = extract_openai_json_prompts(&body_str);
-            if !prompt_txt.is_empty() {
-                let chatml = format!(
-                    "<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n<|thought|>\n\n<|end_thought|>\n\n"
-                );
-                let toks = tokenize_via_backend_http(backend_addr, &chatml);
-                if let Ok(mut acc) = acc_arc.lock() {
-                    let _ = acc.lookup_batch_accelerated(&shards[si], &toks, 16);
+    let mut live_history: Vec<u32> = Vec::new();
+    let mut unigram_next: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut bigram_next: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+
+    // Real-time Zero-RAM OS PageCache PLE Engram pre-staging BEFORE forwarding POST request!
+    let body_bytes_opt: Option<&[u8]> = if let Some(ref dec) = unchunked_body {
+        if dec.is_empty() {
+            None
+        } else {
+            Some(dec.as_slice())
+        }
+    } else if content_len > 0 {
+        let end = (header_end + content_len).min(raw_req.len());
+        Some(&raw_req[header_end..end])
+    } else {
+        None
+    };
+
+    if let (Some(body_bytes), Some((si, ref acc_arc))) = (body_bytes_opt, &acc_opt) {
+        let body_str = String::from_utf8_lossy(body_bytes);
+        let prompt_txt = extract_openai_json_prompts(&body_str);
+        if !prompt_txt.is_empty() {
+            let chatml = format!(
+                "<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n<|thought|>\n\n<|end_thought|>\n\n"
+            );
+            let toks = if let Some(bpe) = bpe_opt {
+                bpe.encode(&chatml, true)
+            } else {
+                tokenize_via_backend_http(backend_addr, &chatml)
+            };
+            let _ = acc_arc.prestage_os_pagecache_only(&shards[0..shards.len()][*si], &toks, 16);
+
+            // Seed decode-time N-gram transition predictor from prompt tokens
+            for i in 0..toks.len() {
+                if i + 1 < toks.len() {
+                    let nxt = toks[i + 1];
+                    let e1 = unigram_next.entry(toks[i]).or_default();
+                    if e1.len() < 4 && !e1.contains(&nxt) {
+                        e1.push(nxt);
+                    }
+                }
+                if i + 2 < toks.len() {
+                    let nxt = toks[i + 2];
+                    let e2 = bigram_next.entry((toks[i], toks[i + 1])).or_default();
+                    if e2.len() < 4 && !e2.contains(&nxt) {
+                        e2.push(nxt);
+                    }
                 }
             }
+            live_history = toks;
         }
     }
 
     let mut backend = TcpStream::connect(backend_addr).map_err(|e| e.to_string())?;
     backend.write_all(&raw_req).map_err(|e| e.to_string())?;
-    let _ = std::io::copy(&mut backend, &mut client);
+
+    // Stream response chunks with zero added TTFT latency while running Decode-Time N-Gram Lookahead
+    // PageCache pre-staging on SSE token deltas! Raw `Vec<u8>` carry preserves UTF-8 codepoints split
+    // across TCP packet boundaries (`b'\n'` never appears inside a multi-byte UTF-8 sequence!).
+    let mut stream_buf = [0u8; 8192];
+    let mut byte_carry: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        let n = match backend.read(&mut stream_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if client.write_all(&stream_buf[..n]).is_err() {
+            break;
+        }
+        let _ = client.flush();
+
+        if let Some((si, ref acc_arc)) = acc_opt {
+            byte_carry.extend_from_slice(&stream_buf[..n]);
+            if let Some(last_nl) = byte_carry.iter().rposition(|&b| b == b'\n') {
+                let complete_lines = String::from_utf8_lossy(&byte_carry[..=last_nl]);
+                let delta_txt = extract_sse_delta_content(&complete_lines);
+                if !delta_txt.is_empty() {
+                    let delta_toks = if let Some(bpe) = bpe_opt {
+                        bpe.encode(&delta_txt, false)
+                    } else {
+                        fallback_byte_tokens(&delta_txt)
+                    };
+                    let eos = acc_arc.ple.eos_token_id;
+                    for &dt in &delta_toks {
+                        let lookahead = build_decode_lookahead_ple_window(
+                            &live_history,
+                            dt,
+                            &unigram_next,
+                            &bigram_next,
+                            eos,
+                        );
+                        if !lookahead.is_empty() {
+                            let _ = acc_arc.prestage_os_pagecache_only(&shards[si], &lookahead, 4);
+                        }
+                        if let Some(&prev) = live_history.last() {
+                            let e1 = unigram_next.entry(prev).or_default();
+                            if e1.len() < 4 && !e1.contains(&dt) {
+                                e1.push(dt);
+                            }
+                            if live_history.len() >= 2 {
+                                let prev2 = live_history[live_history.len() - 2];
+                                let e2 = bigram_next.entry((prev2, prev)).or_default();
+                                if e2.len() < 4 && !e2.contains(&dt) {
+                                    e2.push(dt);
+                                }
+                            }
+                        }
+                        live_history.push(dt);
+                    }
+                }
+                byte_carry.drain(..=last_nl);
+            } else if byte_carry.len() > 65_536 {
+                byte_carry.clear();
+            }
+        }
+    }
     Ok(())
 }

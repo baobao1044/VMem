@@ -25,10 +25,13 @@ pub mod fused_expr_jit;
 pub mod split_plane_jit;
 pub mod wx_mem;
 
-pub use asm::{ConstId, Label, VolatileGpr, VolatileYmm, X64Assembler};
+pub use asm::{
+    Const512Id, ConstId, EvexCapabilities, Gpr, Label, Opmask, VolatileGpr, VolatileYmm,
+    Win64Frame, X64Assembler, Ymm, Zmm,
+};
 pub use fused_expr_jit::{
     scalar_fused_expr_u8, static_rust_fused_expr_u8, ExprBytecodeOp, FusedExprSpecU8,
-    FusedQueryResult, InterpretedExprBaseline, JitBitPackSum, JitFusedExprU8,
+    FusedProjection, FusedQueryResult, InterpretedExprBaseline, JitBitPackSum, JitFusedExprU8,
 };
 pub use split_plane_jit::{
     scalar_split_plane_filter_sum, JitSplitPlaneFilterSum, JitSplitPlaneQuery, SplitPlane8_4Blocks,

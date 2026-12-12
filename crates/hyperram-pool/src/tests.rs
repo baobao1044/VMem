@@ -571,3 +571,319 @@ fn test_8192_mixed_pages_capacity_and_500k_random_read_u64_benchmark() {
     assert!(pool.read_u64(PageId(0), 4089).is_none());
     assert!(!pool.write_page(PageId(NUM_PAGES as u32), &page_buf));
 }
+
+#[test]
+fn test_bdi_v2_mode6_zeromask8_16b_and_mode7_floatexpsplit_and_canary() {
+    let mut page = [0u8; 4096];
+
+    // Fill all 64 cache lines across Mode 6 (16 B) and all Mode 7 sub-modes (28, 36, 40, 48, 56 B):
+    for line_idx in 0..64usize {
+        let mut line = [0u8; 64];
+        match line_idx % 8 {
+            0 => {
+                // Mode 6 (`ZeroMask8Delta1` = 16 B): 64-bit heap pointers interleaved with NULL (`0u64`)
+                // within a 254-byte i8 span! Previously forced Raw64 (64 B); now 16 B (4.0x CR)!
+                let base_ptr = 0x0000_7FF8_8040_2000u64 + (line_idx as u64) * 512;
+                let words = [
+                    0u64,
+                    base_ptr,
+                    base_ptr + 24,
+                    0u64,
+                    base_ptr + 254,
+                    base_ptr + 120,
+                    0u64,
+                    base_ptr + 8,
+                ];
+                for k in 0..8 {
+                    line[k * 8..(k + 1) * 8].copy_from_slice(&words[k].to_le_bytes());
+                }
+            }
+            1 => {
+                // Mode 6 boundary: single non-zero 64-bit pointer + 7 NULL words -> 16 B!
+                let ptr = 0xFFFF_F801_2345_6780u64 + (line_idx as u64);
+                line[40..48].copy_from_slice(&ptr.to_le_bytes());
+            }
+            2 => {
+                // Mode 7 Sub-mode 0 (`ZeroMask8 + Base8Delta2` = 28 B): 64-bit pointers + NULL across +-32 KiB
+                // (also covers exact span=255 boundary that exceeds Mode 6's 254 sentinel span!)
+                let base_ptr = 0x0000_0210_5000_0000u64 + (line_idx as u64) * 4096;
+                let words = [
+                    base_ptr,
+                    0u64,
+                    base_ptr + 255,
+                    base_ptr + 40_000,
+                    0u64,
+                    base_ptr + 65_535,
+                    0u64,
+                    base_ptr + 12_345,
+                ];
+                for k in 0..8 {
+                    line[k * 8..(k + 1) * 8].copy_from_slice(&words[k].to_le_bytes());
+                }
+            }
+            3 => {
+                // Mode 7 Sub-mode 4 (`U32ConstHi16` = 36 B): 16 x u32 vocabulary/index span in [0x0042_0000 .. 0x0042_FFFF]
+                for j in 0..16usize {
+                    let val = 0x0042_0000u32 | (((j * 4099 + line_idx * 97) & 0xFFFF) as u32);
+                    line[j * 4..(j + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            4 => {
+                // Mode 7 Sub-mode 5 (`U32ConstLo16` / `BF16`-widened-to-`FP32` = 36 B): 16 x f32 with zero low 16 bits
+                let mut rng = 0xBEEF_1234u64 ^ (line_idx as u64);
+                for j in 0..16usize {
+                    let bf16_bits = (splitmix64(&mut rng) as u16) | 0x0100;
+                    let fp32_bits = (bf16_bits as u32) << 16;
+                    line[j * 4..(j + 1) * 4].copy_from_slice(&fp32_bits.to_le_bytes());
+                }
+            }
+            5 => {
+                // Mode 7 Sub-mode 1 (`ZeroMask16 + Base4Delta2` = 40 B): u32 +-32Ki span crossing 16-bit boundary + zeros
+                let anchor = 0x0080_FFF0u32;
+                for j in 0..16usize {
+                    let val = if j % 5 == 1 {
+                        0u32
+                    } else {
+                        anchor.wrapping_add(((j as u32) * 3000) % 60_000)
+                    };
+                    line[j * 4..(j + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            6 => {
+                // Mode 7 Sub-mode 2 (`Float16ExpSplit2b` = 48 B): 32 x BF16 activations in [-2.0, +2.0] + 0.0 + -0.0!
+                let mut rng = 0x1122_3344_5566_7788u64 ^ (line_idx as u64);
+                for m in 0..32usize {
+                    let r = splitmix64(&mut rng);
+                    let bf16: u16 = if m % 7 == 0 {
+                        0x0000 // +0.0
+                    } else if m % 13 == 0 {
+                        0x8000 // -0.0 (must roundtrip sign bit losslessly!)
+                    } else {
+                        let sign = ((r >> 63) as u16) << 15;
+                        let mag_hi = (0x3Eu16 + ((r as u16) % 3)) << 8; // 0x3E..=0x40 (span = 2)
+                        let mant = ((r >> 16) & 0xFF) as u16;
+                        sign | mag_hi | mant
+                    };
+                    line[m * 2..(m + 1) * 2].copy_from_slice(&bf16.to_le_bytes());
+                }
+            }
+            _ => {
+                // Mode 7 Sub-mode 3 (`Float16ExpSplit4b` = 56 B): 32 x FP16/BF16 spanning 15 mag_hi steps + zeros!
+                let mut rng = 0x8877_6655_4433_2211u64 ^ (line_idx as u64);
+                for m in 0..32usize {
+                    let r = splitmix64(&mut rng);
+                    let f16: u16 = if m % 6 == 0 {
+                        0x0000
+                    } else {
+                        let sign = ((r >> 63) as u16) << 15;
+                        let mag_hi = (0x34u16 + ((r as u16) % 15)) << 8; // 0x34..=0x42 (span = 14)
+                        let mant = ((r >> 20) & 0xFF) as u16;
+                        sign | mag_hi | mant
+                    };
+                    line[m * 2..(m + 1) * 2].copy_from_slice(&f16.to_le_bytes());
+                }
+            }
+        }
+        page[line_idx * 64..(line_idx + 1) * 64].copy_from_slice(&line);
+    }
+
+    // Exact expected compressed size:
+    // per 8 lines: 16 + 16 + 28 + 36 + 36 + 40 + 48 + 56 = 276 B -> 8 * 276 = 2,208 B + 128 B dir = 2,336 B (vs 4,096 B raw!)
+    let bdi = BdiPage::encode(&page).expect("Mode 6 + Mode 7 page must compress well under 4096 B");
+    assert_eq!(bdi.compressed_bytes(), 128 + 8 * (16 + 16 + 28 + 36 + 36 + 40 + 48 + 56));
+
+    for line_idx in 0..64usize {
+        let expected_mode = match line_idx % 8 {
+            0 | 1 => BdiLineMode::ZeroMask8Delta1,
+            _ => BdiLineMode::FloatExpSplit,
+        };
+        assert_eq!(bdi.line_mode(line_idx), expected_mode, "line {line_idx}");
+        assert_eq!(
+            bdi.decode_cache_line(line_idx),
+            page[line_idx * 64..(line_idx + 1) * 64],
+            "decode_cache_line mismatch at line {line_idx}"
+        );
+    }
+    assert_eq!(bdi.decode_full(), page);
+
+    // Exhaustive aligned, unaligned, and line-straddling `read_u64` verification across all 4,089 offsets
+    for byte_off in 0..=(4096 - 8) {
+        let expected = u64::from_le_bytes(page[byte_off..byte_off + 8].try_into().unwrap());
+        assert_eq!(bdi.read_u64(byte_off), expected, "offset {byte_off}");
+    }
+
+    // Constructive single-line O(1) isolation proof using out-of-bounds `word_offset` canary
+    // across ALL 64 Mode 6 & Mode 7 lines, PLUS positive proof that reading a poisoned line panics!
+    for keep_line in 0..64usize {
+        let mut isolated = bdi.clone();
+        isolated.poison_all_lines_except(keep_line);
+        assert_eq!(
+            &isolated.decode_cache_line(keep_line),
+            &page[keep_line * 64..(keep_line + 1) * 64]
+        );
+        for in_line in 0..=56 {
+            let off = keep_line * 64 + in_line;
+            let expected = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
+            assert_eq!(isolated.read_u64(off), expected);
+        }
+    }
+
+    let mut poisoned = bdi.clone();
+    poisoned.poison_all_lines_except(0);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = poisoned.read_u64(64); // line 1 is poisoned -> must panic!
+    }));
+    assert!(panic_res.is_err(), "accessing poisoned BDI directory entry must panic");
+}
+
+#[test]
+fn test_lazy_clock_interleaved_read_write_alloc_restore_causality_and_bdi_adversarial_fuzz() {
+    // 1. Regression test for MSB CLOCK inversion:
+    //    Interleave shared `&self` reads (`read_u64` / `read_cache_line`) with subsequent
+    //    `alloc_page`, `write_page`, and `restore_spilled_page` calls, then verify `evict_coldest_pages`
+    //    NEVER evicts freshly written/allocated/restored pages ahead of an old read-once page!
+    let mk_page = |tag: u64| -> [u8; 4096] {
+        let mut p = [0u8; 4096];
+        for i in 0..512usize {
+            let v = 0x0000_7FF0_0000_0000u64 + (tag << 20) + (i as u64) * 8;
+            p[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        p
+    };
+
+    let mut pool = VirtualRamPool::new();
+    let p_cold = pool.alloc_page(&mk_page(1)); // untouched oldest
+    let p_old_read = pool.alloc_page(&mk_page(2));
+    let p_to_write = pool.alloc_page(&mk_page(3));
+    let p_to_spill = pool.alloc_page(&mk_page(4));
+
+    // Evict 1 coldest right now -> must be `p_cold`
+    let ev0 = pool.evict_coldest_pages(1);
+    assert_eq!(ev0[0].0, p_cold);
+
+    // Read `p_old_read` via shared `&self` (`read_u64`)
+    assert!(pool.read_u64(p_old_read, 0).is_some());
+    assert!(pool.read_u64(p_to_spill, 0).is_some());
+
+    // Now perform NEWER mutations AFTER `p_old_read` was read:
+    // - `p_to_write` is overwritten
+    // - `p_new_alloc` is newly allocated
+    // - `p_cold` is fault-restored from swap!
+    assert!(pool.write_page(p_to_write, &mk_page(30)));
+    let p_new_alloc = pool.alloc_page(&mk_page(5));
+    assert!(pool.restore_spilled_page(p_cold, &mk_page(1)));
+
+    // At this point:
+    // `(p_old_read, p_to_spill)` were read BEFORE `p_to_write` (written), `p_new_alloc` (allocated),
+    // and `p_cold` (just restored from swap!).
+    // Evicting 2 coldest MUST evict `p_old_read` and `p_to_spill` — NEVER `p_to_write`, `p_new_alloc`, or `p_cold`!
+    let ev1 = pool.evict_coldest_pages(2);
+    let ev1_ids: Vec<PageId> = ev1.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ev1_ids, vec![p_old_read, p_to_spill]);
+
+    // Wave 2: surviving pages still retain exact relative order `p_to_write < p_new_alloc < p_cold`!
+    // Touch `p_to_write` in the new epoch -> now `p_new_alloc` must be the coldest!
+    assert!(pool.read_cache_line(p_to_write, 0).is_some());
+    let ev2 = pool.evict_coldest_pages(1);
+    assert_eq!(ev2[0].0, p_new_alloc);
+
+    // 2. Adversarial boundary fuzzing across 4,096 64-byte cache lines for all BDI v2 modes 0..=7
+    //    (specifically attacking -128 sentinel boundaries, u64::MAX/u32::MAX wraparound + 0, -0.0/subnormals/NaNs)
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+    let mut scratch = [0u8; 64];
+    for case in 0..4096usize {
+        let mut line = [0u8; 64];
+        match case % 6 {
+            0 => {
+                // Mode 6 -128/-127/+127/+128 boundary sweep around arbitrary 64-bit bases + NULLs
+                let base = splitmix64(&mut rng);
+                for k in 0..8usize {
+                    let r = splitmix64(&mut rng);
+                    let w = if (r & 3) == 0 {
+                        0u64
+                    } else {
+                        let d = ((r >> 8) % 260) as i64 - 130; // spans -130..=+129 across -128 sentinel!
+                        base.wrapping_add(d as u64)
+                    };
+                    line[k * 8..(k + 1) * 8].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            1 => {
+                // Mode 7 Sub 0 +-32768 boundary sweep + NULLs across u64::MAX wraparound
+                let base = u64::MAX.wrapping_sub(splitmix64(&mut rng) & 0xFFFF);
+                for k in 0..8usize {
+                    let r = splitmix64(&mut rng);
+                    let w = if (r & 3) == 0 {
+                        0u64
+                    } else {
+                        let d = ((r >> 8) % 66_000) as i64 - 33_000;
+                        base.wrapping_add(d as u64)
+                    };
+                    line[k * 8..(k + 1) * 8].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            2 => {
+                // Mode 7 Sub 1 u32::MAX wraparound + 0u32 across +-32768 boundaries
+                let base32 = u32::MAX.wrapping_sub((splitmix64(&mut rng) as u32) & 0x7FFF);
+                for j in 0..16usize {
+                    let r = splitmix64(&mut rng);
+                    let v = if (r & 3) == 0 {
+                        0u32
+                    } else {
+                        let d = (((r >> 8) % 66_000) as i32) - 33_000;
+                        base32.wrapping_add(d as u32)
+                    };
+                    line[j * 4..(j + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            3 => {
+                // Mode 7 Sub 2 & 3 adversarial FP16/BF16: +0.0, -0.0 (0x8000), +-subnormals (mh==0, lo!=0), NaNs (mh==0x7F)
+                let base_mh = ((splitmix64(&mut rng) as u8) % 125) + 1;
+                let max_span = if (case & 1) == 0 { 3u8 } else { 15u8 };
+                for m in 0..32usize {
+                    let r = splitmix64(&mut rng);
+                    let sign = ((r >> 63) as u16) << 15;
+                    let val16 = match r & 7 {
+                        0 => 0x0000,
+                        1 => 0x8000,
+                        2 => sign | ((r as u16) & 0x00FF), // subnormal with mh == 0, arbitrary sign & mantissa!
+                        _ => {
+                            let mh = (base_mh.saturating_add(((r >> 8) as u8) % max_span)).min(127) as u16;
+                            sign | (mh << 8) | ((r as u16) & 0x00FF)
+                        }
+                    };
+                    line[m * 2..(m + 1) * 2].copy_from_slice(&val16.to_le_bytes());
+                }
+            }
+            4 => {
+                // Constant upper/lower 16-bit u32 edge cases (0x0000, 0x8000, 0xFFFF)
+                let const16 = [0x0000u16, 0x8000, 0xFFFF, splitmix64(&mut rng) as u16][case & 3];
+                let hi_const = (case & 4) == 0;
+                for j in 0..16usize {
+                    let var16 = splitmix64(&mut rng) as u16;
+                    let u = if hi_const {
+                        ((const16 as u32) << 16) | (var16 as u32)
+                    } else {
+                        ((var16 as u32) << 16) | (const16 as u32)
+                    };
+                    line[j * 4..(j + 1) * 4].copy_from_slice(&u.to_le_bytes());
+                }
+            }
+            _ => {
+                for k in 0..8usize {
+                    line[k * 8..(k + 1) * 8].copy_from_slice(&splitmix64(&mut rng).to_le_bytes());
+                }
+            }
+        }
+
+        let (mode, plen) = crate::bdi::encode_line_into(&line, &mut scratch);
+        assert_eq!(plen & 3, 0);
+        let decoded = crate::bdi::decode_line_from_slice(&scratch[..plen], mode as u8, 0);
+        assert_eq!(decoded, line, "fuzz decode_line mismatch on case {case} ({mode:?})");
+        for w_idx in 0..8usize {
+            let expected_w = u64::from_le_bytes(line[w_idx * 8..(w_idx + 1) * 8].try_into().unwrap());
+            let got_w = crate::bdi::read_line_u64_from_slice(&scratch[..plen], mode as u8, 0, w_idx);
+            assert_eq!(got_w, expected_w, "fuzz read_u64 mismatch on case {case} word {w_idx} ({mode:?})");
+        }
+    }
+}

@@ -7,10 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use delta_lz::{reduce_chunk, restore_chunk, PayloadKind, SimilarityIndex};
+use delta_lz::{
+    compute_sketch, reduce_chunk_with_sketch, reduce_chunk_with_sketch_cold, PayloadKind,
+    SimilarityIndex,
+};
 use midas_store::{LearnedIndex, MidasClassifier, StreamTemp};
 use nand_womv::{NandConfig, QlcNandSimulator, UsbTransferSim};
-use vector_cdc::{chunk_bytes, ChunkConfig};
+use vector_cdc::{chunk_bytes, chunk_bytes_single_thread, execute_parallel, ChunkConfig};
 
 use crate::engine::{
     collect_files, hash_directory_sha256, pack_dir, sync_dir, unpack_container,
@@ -333,37 +336,43 @@ pub fn run_all_benchmarks(base_dir: &Path) -> Result<(), String> {
     let mut cpu_wire_bytes = 0u64;
     let mut cpu_bypassed = 0usize;
     let mut cpu_lz = 0usize;
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk_files in b3_mem.chunks(4) {
-            handles.push(s.spawn(move || {
-                let mut local_bytes = 0u64;
-                let mut local_bypass = 0usize;
-                let mut local_lz = 0usize;
-                for buf in chunk_files {
-                    let cuts = chunk_bytes(buf, &cfg);
-                    for c in cuts {
-                        let sl = &buf[c.offset..c.offset + c.length];
-                        let red = reduce_chunk(sl, None, DEFAULT_ENTROPY_THRESHOLD);
-                        if red.entropy > DEFAULT_ENTROPY_THRESHOLD {
-                            local_bypass += 1;
-                        }
-                        if matches!(red.kind, PayloadKind::LzCompressed) {
-                            local_lz += 1;
-                        }
-                        local_bytes += red.payload.len() as u64;
-                    }
+    {
+        let results: Vec<std::sync::Mutex<(u64, usize, usize)>> = (0..b3_mem.len())
+            .map(|_| std::sync::Mutex::new((0, 0, 0)))
+            .collect();
+        execute_parallel(b3_mem.len(), |idx| {
+            let buf = &b3_mem[idx];
+            let cuts = chunk_bytes_single_thread(buf, &cfg);
+            let mut local_bytes = 0u64;
+            let mut local_bypass = 0usize;
+            let mut local_lz = 0usize;
+            for c in cuts {
+                let sl = &buf[c.offset..c.offset + c.length];
+                let sk = compute_sketch(sl);
+                let red = reduce_chunk_with_sketch_cold(
+                    sl,
+                    sk,
+                    None,
+                    DEFAULT_ENTROPY_THRESHOLD,
+                    true,
+                );
+                if red.entropy > DEFAULT_ENTROPY_THRESHOLD {
+                    local_bypass += 1;
                 }
-                (local_bytes, local_bypass, local_lz)
-            }));
-        }
-        for h in handles {
-            let (b, bp, lz) = h.join().unwrap();
+                if matches!(red.kind, PayloadKind::LzCompressed) {
+                    local_lz += 1;
+                }
+                local_bytes += red.payload.len() as u64;
+            }
+            *results[idx].lock().unwrap() = (local_bytes, local_bypass, local_lz);
+        });
+        for r in results {
+            let (b, bp, lz) = r.into_inner().unwrap();
             cpu_wire_bytes += b;
             cpu_bypassed += bp;
             cpu_lz += lz;
         }
-    });
+    }
     let cpu_pipeline_sec = t_cpu.elapsed().as_secs_f64();
 
     // Also run full disk pack_dir for container verification
@@ -494,7 +503,7 @@ fn run_bench4_ablation() {
                 }
 
                 let payload: Vec<u8> = if use_delta_lz {
-                    let sketch = delta_lz::compute_sketch(slice);
+                    let sketch = compute_sketch(slice);
                     let base_id = sim_index.find_similar(&sketch);
                     if base_id.is_none() {
                         let bid = base_chunks.len() as u32;
@@ -502,12 +511,8 @@ fn run_bench4_ablation() {
                         base_chunks.push(slice.to_vec());
                     }
                     let base_lookup = base_id.map(|bid| (bid, base_chunks[bid as usize].as_slice()));
-                    let red = reduce_chunk(slice, base_lookup, DEFAULT_ENTROPY_THRESHOLD);
-                    if let Ok(r) = restore_chunk(red.kind, &red.payload, slice.len(), base_lookup.map(|(_, b)| b)) {
-                        if r == slice { red.payload } else { slice.to_vec() }
-                    } else {
-                        slice.to_vec()
-                    }
+                    let red = reduce_chunk_with_sketch(slice, sketch, base_lookup, DEFAULT_ENTROPY_THRESHOLD);
+                    red.payload
                 } else {
                     slice.to_vec()
                 };

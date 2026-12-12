@@ -138,3 +138,96 @@ fn test_structured_source_roundtrip() {
     pack_dir(&src, &fls).expect("pack");
     unpack_container(&fls, &out).expect("unpack");
 }
+
+#[test]
+fn test_large_file_streaming_cdc_carryover_and_unpack_tamper_detection() {
+    let base = std::env::temp_dir().join(format!("flashstream_test_large_stream_{}", std::process::id()));
+    let _guard = CleanDir(base.clone());
+    let _ = fs::remove_dir_all(&base);
+
+    let src_v1 = base.join("v1");
+    let src_v2 = base.join("v2");
+    let out_v1 = base.join("out_v1");
+    let out_v2 = base.join("out_v2");
+    let fls_v1 = base.join("v1.fls");
+    let fls_v2 = base.join("v2.fls");
+    fs::create_dir_all(&src_v1).unwrap();
+    fs::create_dir_all(&src_v2).unwrap();
+
+    // Build a > 9.5 MiB mixed-content single file (exercises multi-window > 4 MiB streaming CDC carry-over!)
+    let mut large_v1 = Vec::with_capacity(9_800_000);
+    large_v1.extend_from_slice(&b"fn streaming_header_block_v1() { return 42; }\n".repeat(30_000));
+    large_v1.extend_from_slice(&pseudo_random(3_200_000, 0xCAFE_1234));
+    large_v1.extend_from_slice(&b"{\"cold_archive_rans4\":true,\"tier\":4,\"ok\":1}\n".repeat(75_000));
+    fs::write(src_v1.join("giant_stream.dat"), &large_v1).unwrap();
+    fs::write(src_v1.join("small_meta.toml"), b"version = 5\niouring = true\n").unwrap();
+
+    let pack_rep = pack_dir(&src_v1, &fls_v1).expect("streaming pack_dir on >9.5MB file");
+    assert_eq!(pack_rep.files_packed, 2);
+    assert_eq!(pack_rep.total_logical_bytes, (large_v1.len() + 27) as u64);
+
+    let unpack_rep = unpack_container(&fls_v1, &out_v1).expect("streaming unpack_container");
+    assert_eq!(unpack_rep.files_restored, 2);
+    assert_eq!(unpack_rep.chunks_verified, pack_rep.unique_chunks);
+    assert_eq!(
+        hash_directory_sha256(&src_v1).unwrap(),
+        hash_directory_sha256(&out_v1).unwrap()
+    );
+
+    // Build v2 by inserting 19 bytes at the front of the >9.5 MiB file -> streaming sync_dir must reuse >90% chunks!
+    let mut large_v2 = b"// SHIFT_19_BYTES!\n".to_vec();
+    large_v2.extend_from_slice(&large_v1);
+    fs::write(src_v2.join("giant_stream.dat"), &large_v2).unwrap();
+    fs::write(src_v2.join("small_meta.toml"), b"version = 5\niouring = true\n").unwrap();
+
+    let sync_rep = sync_dir(&src_v2, &fls_v1, &fls_v2).expect("streaming sync_dir on >9.5MB file");
+    assert!(
+        sync_rep.reused_bytes * 10 > sync_rep.total_logical_bytes * 8,
+        "expected >80% byte reuse across 19-byte shifted >9.5MB stream, got {} / {}",
+        sync_rep.reused_bytes,
+        sync_rep.total_logical_bytes
+    );
+
+    unpack_container(&fls_v2, &out_v2).expect("unpack synced >9.5MB container");
+    assert_eq!(
+        hash_directory_sha256(&src_v2).unwrap(),
+        hash_directory_sha256(&out_v2).unwrap()
+    );
+
+    // 1. In-place `sync_dir` (`existing_container == updated_container`) must update atomically without self-truncation!
+    let inplace_rep =
+        sync_dir(&src_v2, &fls_v1, &fls_v1).expect("in-place sync_dir on same container path");
+    assert_eq!(inplace_rep.total_logical_bytes, sync_rep.total_logical_bytes);
+    let out_inplace = base.join("out_inplace");
+    unpack_container(&fls_v1, &out_inplace).expect("unpack in-place synced container");
+    assert_eq!(
+        hash_directory_sha256(&src_v2).unwrap(),
+        hash_directory_sha256(&out_inplace).unwrap()
+    );
+
+    // 2. Tamper test: single bit-flip in `.fls` chunk payload MUST fail `unpack_container`!
+    let mut tampered = fs::read(&fls_v2).unwrap();
+    tampered[64] ^= 0x80;
+    let bad_fls = base.join("tampered.fls");
+    fs::write(&bad_fls, &tampered).unwrap();
+    assert!(
+        unpack_container(&bad_fls, &base.join("out_bad")).is_err(),
+        "unpack_container must reject tampered chunk payload"
+    );
+
+    // 3. Zip-Slip path traversal in `.fls` manifest MUST be rejected before creating files outside `out_dir`!
+    let evil_fls = base.join("evil_traversal.fls");
+    {
+        let mut w = midas_store::SuperblockStreamWriter::create(&evil_fls).unwrap();
+        w.add_file_entry(midas_store::FileManifestEntry {
+            relative_path: "../escaped_pwn.txt".to_string(),
+            size: 0,
+            chunk_ids: Vec::new(),
+        });
+        w.finish().unwrap();
+    }
+    let jail_out = base.join("jail_out");
+    let err = unpack_container(&evil_fls, &jail_out).unwrap_err();
+    assert!(err.contains("unsafe path traversal"), "unexpected err: {err}");
+    assert!(!base.join("escaped_pwn.txt").exists());
+}

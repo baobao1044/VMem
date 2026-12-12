@@ -354,3 +354,218 @@ fn multi_epoch_gradual_regret_accumulation_before_ski_rental_trigger() {
     assert!(win_regret >= req_thresh);
     assert!(matches!(chosen, CodecKind::SplitPlane8_4 | CodecKind::BitSlice(12)));
 }
+
+#[test]
+fn v5_for_slope_wx_jit_and_hetero_device_ski_rental_routing() {
+    use crate::{
+        estimate_hetero_cost, rank_codecs_v5, rank_hetero_pareto, DataProfileV5,
+        HardwareCostParamsV5, HeteroBlockController, HeteroDevice, HeteroObjective,
+    };
+
+    // 1. Monotonic timestamp/ID column (`262,144` u32 = `1.0 MiB` logical) with 3-bit local jitter + 0.5% outliers:
+    let n = 262_144usize;
+    let mut trend_col = Vec::with_capacity(n);
+    for i in 0..n {
+        let jitter = ((i * 37) & 0x07) as u32;
+        let spike = if i % 200 == 0 { 16_384u32 } else { 0 };
+        trend_col.push(1_700_000_000u32 + (i as u32) * 5 + jitter + spike);
+    }
+    let prof_v5 = DataProfileV5::from_slice(&trend_col);
+    assert!(prof_v5.has_linear_trend);
+    assert!(prof_v5.sloped_block_ratio >= 0.90);
+    assert!(
+        prof_v5.slope_p99_bit_width <= 5,
+        "expected FOR+Slope residual width <= 5 bits, got {}",
+        prof_v5.slope_p99_bit_width
+    );
+
+    let hw_v5 = HardwareCostParamsV5::deterministic_i5_8250u_tri_engine();
+    let scan_filter_win = WorkloadWindow {
+        full_scans: 4,
+        selective_filters: 12,
+        avg_selectivity: 0.02,
+        random_point_reads: 0,
+        random_writes: 0,
+        ram_pressure_ratio: 0.40,
+    };
+
+    let ranked_v5 = rank_codecs_v5(&hw_v5, &prof_v5, &scan_filter_win, CodecKind::RawU32);
+    let best_v5 = ranked_v5[0];
+    assert!(
+        matches!(
+            best_v5.codec,
+            CodecKind::ForSlope(_) | CodecKind::VarWidthPfor(_) | CodecKind::WxJitFused
+        ),
+        "expected v5 codec (ForSlope / VarWidthPfor / WxJitFused) at rank 0, got {:?}",
+        best_v5.codec
+    );
+    let slope_est = ranked_v5
+        .iter()
+        .find(|e| matches!(e.codec, CodecKind::ForSlope(_)))
+        .expect("ForSlope candidate present");
+    let sp_est = ranked_v5
+        .iter()
+        .find(|e| e.codec == CodecKind::SplitPlane8_4)
+        .expect("SplitPlane8_4 candidate present");
+    assert!(
+        slope_est.physical_bytes * 2 < sp_est.physical_bytes,
+        "ForSlope ({}) must compress >2x smaller than fixed SplitPlane8_4 ({})",
+        slope_est.physical_bytes,
+        sp_est.physical_bytes
+    );
+
+    // 2. Heterogeneous `(CPU-SIMD, UMA-iGPU, Discrete-dGPU)` Pareto & 2-Competitive Ski-Rental:
+    let pareto_ranked = rank_hetero_pareto(
+        &hw_v5,
+        &prof_v5,
+        &scan_filter_win,
+        CodecKind::RawU32,
+        HeteroDevice::CpuSimd,
+        HeteroObjective::MinEdp,
+    );
+    assert!(pareto_ranked[0].is_pareto_optimal);
+
+    // Sustained heavy multi-scan batch on Cloud T4 (`244 GB/s` GDDR6) must amortize PCIe upload
+    // and migrate from `(RawU32, CpuSimd)` onto `DiscreteDgpu` (with compressed v5 format!),
+    // while alternating 1-write / 1-scan ping-pong must trigger 0 thrashing switches!
+    let hw_t4 = HardwareCostParamsV5::deterministic_cloud_t4();
+    let heavy_batch_scans = WorkloadWindow {
+        full_scans: 24,
+        selective_filters: 8,
+        avg_selectivity: 0.25,
+        random_point_reads: 0,
+        random_writes: 0,
+        ram_pressure_ratio: 0.45,
+    };
+    let mut het_ctrl = HeteroBlockController::with_defaults(
+        hw_t4,
+        prof_v5,
+        HeteroObjective::MinLatency,
+        (CodecKind::RawU32, HeteroDevice::CpuSimd),
+    );
+    for _ in 0..25 {
+        het_ctrl.observe_epoch(&heavy_batch_scans);
+    }
+    assert_eq!(
+        het_ctrl.current_state().1,
+        HeteroDevice::DiscreteDgpu,
+        "sustained 24-scan batches on Cloud T4 must amortize PCIe upload and migrate to DiscreteDgpu, got {:?}",
+        het_ctrl.current_state()
+    );
+    assert_ne!(het_ctrl.current_state().0, CodecKind::RawU32);
+
+    // Exact 2-competitive Ski-Rental (`gamma = 0.0, decay = 1.0`) under `MinEnergy` across horizons `1..=16`:
+    let uma_energy_win = WorkloadWindow {
+        full_scans: 8,
+        selective_filters: 0,
+        avg_selectivity: 1.0,
+        random_point_reads: 0,
+        random_writes: 0,
+        ram_pressure_ratio: 0.35,
+    };
+    let init_st = (CodecKind::RawU32, HeteroDevice::CpuSimd);
+    let init_cost = estimate_hetero_cost(
+        &hw_v5,
+        &prof_v5,
+        &uma_energy_win,
+        init_st.0,
+        init_st.1,
+        init_st.0,
+        init_st.1,
+    );
+    let best_e_cand = rank_hetero_pareto(
+        &hw_v5,
+        &prof_v5,
+        &uma_energy_win,
+        init_st.0,
+        init_st.1,
+        HeteroObjective::MinEnergy,
+    )[0];
+
+    for horizon in [1usize, 2, 4, 8, 16] {
+        let mut sr = HeteroBlockController::new(
+            hw_v5,
+            prof_v5,
+            HeteroObjective::MinEnergy,
+            init_st,
+            0.0,
+            1.0,
+        );
+        for _ in 0..horizon {
+            sr.observe_epoch(&uma_energy_win);
+        }
+        let online_e = sr.cumulative_e_nj();
+        // Compare against staying at `init_st` vs switching immediately to `best_e_cand`:
+        let stay_e = (horizon as f64) * init_cost.e_exec_nj;
+        let sw_e = best_e_cand.e_migration_nj + (horizon as f64) * best_e_cand.e_exec_nj;
+        let opt_two_e = stay_e.min(sw_e).max(1.0);
+        let discrete_bound = 2.0
+            + (init_cost.e_exec_nj - best_e_cand.e_exec_nj).max(0.0)
+                / best_e_cand.e_migration_nj.max(1.0);
+        assert!(
+            online_e <= discrete_bound * opt_two_e + 1e-3,
+            "HeteroBlockController 2-competitive energy bound violated at L={horizon}: online={online_e} > {discrete_bound} * {opt_two_e}"
+        );
+    }
+
+    // Emergency pressure > 0.90 must immediately spill off DiscreteDgpu to FlashStreamCold!
+    let evict = het_ctrl.observe_epoch(&WorkloadWindow {
+        full_scans: 0,
+        selective_filters: 0,
+        avg_selectivity: 0.0,
+        random_point_reads: 0,
+        random_writes: 0,
+        ram_pressure_ratio: 0.95,
+    });
+    assert!(evict.emergency_eviction);
+    assert_eq!(
+        het_ctrl.current_state(),
+        (CodecKind::FlashStreamCold, HeteroDevice::CpuSimd)
+    );
+
+    // 3. Verify `AdaptiveBlockController::with_v5_defaults` retains and applies `HardwareCostParamsV5`
+    //    (`varpfor_ns_per_elem`, `wx_jit_fused_ns_per_elem`) and `DataProfileV5` (`sloped_block_ratio`, `constant_block_ratio`):
+    let mut hw_slow_var = hw_v5;
+    hw_slow_var.varpfor_ns_per_elem = hw_v5.varpfor_ns_per_elem * 4.0;
+    let c_fast = crate::estimate_codec_cost_v5(
+        &hw_v5,
+        &prof_v5,
+        &scan_filter_win,
+        CodecKind::VarWidthPfor(4),
+        CodecKind::VarWidthPfor(4),
+    );
+    let c_slow = crate::estimate_codec_cost_v5(
+        &hw_slow_var,
+        &prof_v5,
+        &scan_filter_win,
+        CodecKind::VarWidthPfor(4),
+        CodecKind::VarWidthPfor(4),
+    );
+    assert!(
+        c_slow.t_compute_ns > c_fast.t_compute_ns * 2.5,
+        "estimate_codec_cost_v5 must reflect calibrated varpfor_ns_per_elem ({} vs {})",
+        c_slow.t_compute_ns,
+        c_fast.t_compute_ns
+    );
+
+    let mut ctrl_fast =
+        AdaptiveBlockController::with_v5_defaults(hw_v5, prof_v5, CodecKind::ForSlope(4));
+    let mut ctrl_slow =
+        AdaptiveBlockController::with_v5_defaults(hw_slow_var, prof_v5, CodecKind::ForSlope(4));
+    let d_fast = ctrl_fast.observe_epoch(&scan_filter_win);
+    let d_slow = ctrl_slow.observe_epoch(&scan_filter_win);
+    assert!(
+        d_slow.t_exec_ns > d_fast.t_exec_ns,
+        "AdaptiveBlockController::with_v5_defaults must evaluate v5 cost parameters ({} vs {})",
+        d_slow.t_exec_ns,
+        d_fast.t_exec_ns
+    );
+    let mut half_slope_prof = prof_v5;
+    half_slope_prof.sloped_block_ratio = 0.30;
+    let ctrl_half_slope =
+        AdaptiveBlockController::with_v5_defaults(hw_v5, half_slope_prof, CodecKind::ForSlope(4));
+    assert!(
+        ctrl_half_slope.current_physical_bytes() > ctrl_fast.current_physical_bytes(),
+        "Partially-sloped column must model higher ForSlope physical bytes than 99%-sloped column"
+    );
+}

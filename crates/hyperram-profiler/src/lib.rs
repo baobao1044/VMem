@@ -81,6 +81,10 @@ const COUNTER_PP0_ENERGY: &str = r"\Energy Meter(RAPL_Package0_PP0)\Energy";
 #[cfg(windows)]
 const COUNTER_PP0_POWER: &str = r"\Energy Meter(RAPL_Package0_PP0)\Power";
 #[cfg(windows)]
+const COUNTER_PP1_ENERGY: &str = r"\Energy Meter(RAPL_Package0_PP1)\Energy";
+#[cfg(windows)]
+const COUNTER_PP1_POWER: &str = r"\Energy Meter(RAPL_Package0_PP1)\Power";
+#[cfg(windows)]
 const COUNTER_PKG_ENERGY: &str = r"\Energy Meter(RAPL_Package0_PKG)\Energy";
 #[cfg(windows)]
 const COUNTER_PKG_POWER: &str = r"\Energy Meter(RAPL_Package0_PKG)\Power";
@@ -283,6 +287,8 @@ struct OwnedPdhQuery {
     dram_power: Option<PdhHCounter>,
     pp0_energy: Option<PdhHCounter>,
     pp0_power: Option<PdhHCounter>,
+    pp1_energy: Option<PdhHCounter>,
+    pp1_power: Option<PdhHCounter>,
     pkg_energy: Option<PdhHCounter>,
     pkg_power: Option<PdhHCounter>,
     proc_perf_pct: Option<PdhHCounter>,
@@ -307,6 +313,8 @@ impl OwnedPdhQuery {
             dram_power: None,
             pp0_energy: None,
             pp0_power: None,
+            pp1_energy: None,
+            pp1_power: None,
             pkg_energy: None,
             pkg_power: None,
             proc_perf_pct: None,
@@ -318,6 +326,8 @@ impl OwnedPdhQuery {
         guard.dram_power = add_english_counter(query, COUNTER_DRAM_POWER);
         guard.pp0_energy = add_english_counter(query, COUNTER_PP0_ENERGY);
         guard.pp0_power = add_english_counter(query, COUNTER_PP0_POWER);
+        guard.pp1_energy = add_english_counter(query, COUNTER_PP1_ENERGY);
+        guard.pp1_power = add_english_counter(query, COUNTER_PP1_POWER);
         guard.pkg_energy = add_english_counter(query, COUNTER_PKG_ENERGY);
         guard.pkg_power = add_english_counter(query, COUNTER_PKG_POWER);
         guard.proc_perf_pct = add_english_counter(query, COUNTER_PROC_PERF_PCT);
@@ -545,6 +555,7 @@ struct UnixRaplZone {
 struct UnixRaplReader {
     pkg: Option<UnixRaplZone>,
     core: Option<UnixRaplZone>,
+    uncore_pp1: Option<UnixRaplZone>,
     dram: Option<UnixRaplZone>,
 }
 
@@ -570,6 +581,7 @@ impl UnixRaplReader {
         });
 
         let mut core = None;
+        let mut uncore_pp1 = None;
         let mut dram = None;
         if let Ok(entries) = std::fs::read_dir(pkg_base) {
             for entry in entries.flatten() {
@@ -602,6 +614,7 @@ impl UnixRaplReader {
                 };
                 match sub_name.trim() {
                     "core" => core = Some(zone),
+                    "uncore" | "gpu" => uncore_pp1 = Some(zone),
                     "dram" => dram = Some(zone),
                     _ => {}
                 }
@@ -611,7 +624,12 @@ impl UnixRaplReader {
         // Only report `rapl_available = true` when package + core + dram subzones are all live
         // (matching `HardwareProfile::rapl_available` contract where PKG, PP0, and DRAM Joules > 0).
         if pkg.is_some() && core.is_some() && dram.is_some() {
-            Self { pkg, core, dram }
+            Self {
+                pkg,
+                core,
+                uncore_pp1,
+                dram,
+            }
         } else {
             Self::default()
         }
@@ -883,6 +901,19 @@ pub struct SustainedSample {
     pub page_faults: u64,
 }
 
+/// Heterogeneous RAPL breakdown capturing UMA-iGPU (`RAPL_Package0_PP1` / `uncore`) energy
+/// alongside CPU Core (`PP0`), DRAM, Package (`PKG`), and residual uncore/ring energy.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HeteroRaplSnapshot {
+    pub dram_joules: f64,
+    pub core_pp0_joules: f64,
+    pub igpu_pp1_joules: f64,
+    pub pkg_joules: f64,
+    pub uncore_residual_joules: f64,
+    pub avg_igpu_pp1_watts: f64,
+    pub pp1_live_available: bool,
+}
+
 #[cfg(windows)]
 #[derive(Clone, Copy, Default)]
 struct BaselineSnapshot {
@@ -891,6 +922,7 @@ struct BaselineSnapshot {
     thread_cycles_start: u64,
     dram_pwh_start: Option<i64>,
     pp0_pwh_start: Option<i64>,
+    pp1_pwh_start: Option<i64>,
     pkg_pwh_start: Option<i64>,
     mem_start: Option<ProcessMemoryCountersEx>,
     io_start: Option<IoCounters>,
@@ -905,6 +937,7 @@ struct UnixBaselineSnapshot {
     thread_cpu_ns_start: u64,
     pkg_uj_start: Option<u64>,
     core_uj_start: Option<u64>,
+    pp1_uj_start: Option<u64>,
     dram_uj_start: Option<u64>,
     proc_start: Option<ProcessOsSnapshot>,
 }
@@ -926,6 +959,7 @@ pub struct ProfilerSession {
     #[cfg(unix)]
     nominal_freq_ghz: f64,
     last_crosscheck: RaplPowerCrossCheck,
+    last_hetero: HeteroRaplSnapshot,
 }
 
 impl Default for ProfilerSession {
@@ -943,6 +977,7 @@ impl ProfilerSession {
             pdh,
             baseline: BaselineSnapshot::default(),
             last_crosscheck: RaplPowerCrossCheck::default(),
+            last_hetero: HeteroRaplSnapshot::default(),
         };
         session.begin();
         session
@@ -969,16 +1004,24 @@ impl ProfilerSession {
         self.last_crosscheck
     }
 
+    /// Returns the heterogeneous RAPL domain breakdown (including `PP1` UMA-iGPU energy if exposed)
+    /// from the most recent `finish` / `stop`.
+    #[inline]
+    pub fn last_hetero_rapl(&self) -> HeteroRaplSnapshot {
+        self.last_hetero
+    }
+
     /// Latches a fresh baseline snapshot across PDH RAPL, OS memory/I/O, thread cycles, wall clock, and RDTSCP.
     pub fn begin(&mut self) {
         let mut pdh_collected_ok = false;
-        let (mut dram_pj, mut pp0_pj, mut pkg_pj) = (None, None, None);
+        let (mut dram_pj, mut pp0_pj, mut pp1_pj, mut pkg_pj) = (None, None, None, None);
 
         if let Some(ref q) = self.pdh {
             if q.collect() {
                 pdh_collected_ok = true;
                 dram_pj = read_counter_i64(q.dram_energy);
                 pp0_pj = read_counter_i64(q.pp0_energy);
+                pp1_pj = read_counter_i64(q.pp1_energy);
                 pkg_pj = read_counter_i64(q.pkg_energy);
             }
         }
@@ -995,6 +1038,7 @@ impl ProfilerSession {
             thread_cycles_start,
             dram_pwh_start: dram_pj,
             pp0_pwh_start: pp0_pj,
+            pp1_pwh_start: pp1_pj,
             pkg_pwh_start: pkg_pj,
             mem_start,
             io_start,
@@ -1019,6 +1063,8 @@ impl ProfilerSession {
 
         let mut dram_joules = 0.0;
         let mut core_pp0_joules = 0.0;
+        let mut igpu_pp1_joules = 0.0;
+        let mut pp1_live_available = false;
         let mut pkg_joules = 0.0;
         let mut rapl_available = false;
         let mut crosscheck = RaplPowerCrossCheck::default();
@@ -1027,12 +1073,16 @@ impl ProfilerSession {
             if self.baseline.pdh_collected_ok && q.collect() {
                 let dram_end = read_counter_i64(q.dram_energy);
                 let pp0_end = read_counter_i64(q.pp0_energy);
+                let pp1_end = read_counter_i64(q.pp1_energy);
                 let pkg_end = read_counter_i64(q.pkg_energy);
 
                 let pdh_dram_w = read_counter_f64_uncapped(q.dram_power)
                     .map(|mw| mw.max(0.0) * MILLIWATTS_TO_WATTS)
                     .unwrap_or(0.0);
                 let pdh_pp0_w = read_counter_f64_uncapped(q.pp0_power)
+                    .map(|mw| mw.max(0.0) * MILLIWATTS_TO_WATTS)
+                    .unwrap_or(0.0);
+                let pdh_pp1_w = read_counter_f64_uncapped(q.pp1_power)
                     .map(|mw| mw.max(0.0) * MILLIWATTS_TO_WATTS)
                     .unwrap_or(0.0);
                 let pdh_pkg_w = read_counter_f64_uncapped(q.pkg_power)
@@ -1061,6 +1111,14 @@ impl ProfilerSession {
                     pdh_pp0_w,
                     wall_sec,
                 );
+                igpu_pp1_joules = compute_energy_joules(
+                    self.baseline.pp1_pwh_start,
+                    pp1_end,
+                    pdh_pp1_w,
+                    wall_sec,
+                );
+                pp1_live_available = (self.baseline.pp1_pwh_start.is_some() && pp1_end.is_some())
+                    || q.pp1_power.is_some();
                 pkg_joules = compute_energy_joules(
                     self.baseline.pkg_pwh_start,
                     pkg_end,
@@ -1074,6 +1132,20 @@ impl ProfilerSession {
             }
         }
         self.last_crosscheck = crosscheck;
+        let avg_igpu_pp1_watts = if wall_sec > 0.0 {
+            igpu_pp1_joules / wall_sec
+        } else {
+            0.0
+        };
+        self.last_hetero = HeteroRaplSnapshot {
+            dram_joules,
+            core_pp0_joules,
+            igpu_pp1_joules,
+            pkg_joules,
+            uncore_residual_joules: (pkg_joules - core_pp0_joules - igpu_pp1_joules).max(0.0),
+            avg_igpu_pp1_watts,
+            pp1_live_available,
+        };
 
         let (avg_dram_watts, avg_core_watts, avg_pkg_watts) = if wall_sec > 0.0 {
             (
@@ -1189,6 +1261,7 @@ impl ProfilerSession {
 
         let mut next_dram_pj = None;
         let mut next_pp0_pj = None;
+        let mut next_pp1_pj = None;
         let mut next_pkg_pj = None;
         let mut pdh_ok = false;
 
@@ -1197,6 +1270,7 @@ impl ProfilerSession {
                 pdh_ok = true;
                 next_dram_pj = read_counter_i64(q.dram_energy);
                 next_pp0_pj = read_counter_i64(q.pp0_energy);
+                next_pp1_pj = read_counter_i64(q.pp1_energy);
                 next_pkg_pj = read_counter_i64(q.pkg_energy);
 
                 let pdh_dram_w = read_counter_f64_uncapped(q.dram_power)
@@ -1264,6 +1338,7 @@ impl ProfilerSession {
             thread_cycles_start: thread_cycles_now,
             dram_pwh_start: next_dram_pj,
             pp0_pwh_start: next_pp0_pj,
+            pp1_pwh_start: next_pp1_pj,
             pkg_pwh_start: next_pkg_pj,
             mem_start: mem_now,
             io_start: io_now,
@@ -1293,6 +1368,7 @@ impl ProfilerSession {
             baseline: UnixBaselineSnapshot::default(),
             nominal_freq_ghz,
             last_crosscheck: RaplPowerCrossCheck::default(),
+            last_hetero: HeteroRaplSnapshot::default(),
         };
         session.begin();
         session
@@ -1316,10 +1392,18 @@ impl ProfilerSession {
         self.last_crosscheck
     }
 
+    /// Returns the heterogeneous RAPL domain breakdown (including `PP1` UMA-iGPU energy if exposed)
+    /// from the most recent `finish` / `stop`.
+    #[inline]
+    pub fn last_hetero_rapl(&self) -> HeteroRaplSnapshot {
+        self.last_hetero
+    }
+
     /// Latches a fresh baseline snapshot across Linux RAPL (if readable), `/proc/self`, `CLOCK_THREAD_CPUTIME_ID`, wall clock, and `RDTSCP`.
     pub fn begin(&mut self) {
         let pkg_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
         let core_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let pp1_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.uncore_pp1);
         let dram_uj_start = UnixRaplReader::read_zone_uj(&self.rapl.dram);
         let proc_start = read_unix_process_snapshot().ok();
         let thread_cpu_ns_start = read_thread_cpu_ns();
@@ -1332,6 +1416,7 @@ impl ProfilerSession {
             thread_cpu_ns_start,
             pkg_uj_start,
             core_uj_start,
+            pp1_uj_start,
             dram_uj_start,
             proc_start,
         };
@@ -1388,6 +1473,7 @@ impl ProfilerSession {
 
         let pkg_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
         let core_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let pp1_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.uncore_pp1);
         let dram_uj_end = UnixRaplReader::read_zone_uj(&self.rapl.dram);
 
         let rdtsc_cycles = rdtsc_end.saturating_sub(self.baseline.rdtsc_start);
@@ -1398,6 +1484,8 @@ impl ProfilerSession {
 
         let mut pkg_joules = 0.0;
         let mut core_pp0_joules = 0.0;
+        let mut igpu_pp1_joules = 0.0;
+        let mut pp1_live_available = false;
         let mut dram_joules = 0.0;
         let mut rapl_available = false;
 
@@ -1417,6 +1505,14 @@ impl ProfilerSession {
                 self.baseline.dram_uj_start,
                 dram_uj_end,
             );
+            if self.rapl.uncore_pp1.is_some() {
+                igpu_pp1_joules = UnixRaplReader::delta_joules(
+                    &self.rapl.uncore_pp1,
+                    self.baseline.pp1_uj_start,
+                    pp1_uj_end,
+                );
+                pp1_live_available = true;
+            }
             if pj > 0.0 && cj > 0.0 && dj > 0.0 {
                 pkg_joules = pj;
                 core_pp0_joules = cj;
@@ -1424,6 +1520,19 @@ impl ProfilerSession {
                 rapl_available = true;
             }
         }
+        self.last_hetero = HeteroRaplSnapshot {
+            dram_joules,
+            core_pp0_joules,
+            igpu_pp1_joules,
+            pkg_joules,
+            uncore_residual_joules: (pkg_joules - core_pp0_joules - igpu_pp1_joules).max(0.0),
+            avg_igpu_pp1_watts: if wall_sec > 0.0 {
+                igpu_pp1_joules / wall_sec
+            } else {
+                0.0
+            },
+            pp1_live_available,
+        };
 
         let (avg_dram_watts, avg_core_watts, avg_pkg_watts) = if wall_sec > 0.0 {
             (
@@ -1513,6 +1622,7 @@ impl ProfilerSession {
         let proc_now = read_unix_process_snapshot().ok();
         let pkg_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.pkg);
         let core_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.core);
+        let pp1_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.uncore_pp1);
         let dram_uj_now = UnixRaplReader::read_zone_uj(&self.rapl.dram);
 
         let dt = self
@@ -1567,6 +1677,7 @@ impl ProfilerSession {
             thread_cpu_ns_start: thread_cpu_ns_now,
             pkg_uj_start: pkg_uj_now,
             core_uj_start: core_uj_now,
+            pp1_uj_start: pp1_uj_now,
             dram_uj_start: dram_uj_now,
             proc_start: proc_now,
         };
@@ -1978,6 +2089,318 @@ pub fn query_volume_disk_perf(drive_letter: char) -> Result<DiskPerfSnapshot, St
     })
 }
 
+/// Maximum per-core Line-Fill-Buffer (`LFB`, Intel) / Miss-Address-Buffer (`MAB`, AMD Zen 4/5)
+/// capacity modeled across x86-64 microarchitectures.
+pub const MAX_LFB_MAB_PER_CORE: usize = 32;
+
+/// Detected x86-64 silicon vendor from `CPUID` leaf `0x00`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+/// Live x86-64 `CPUID` cache associativity, microarchitectural LFB/MAB concurrency capacity,
+/// and vector ISA feature snapshot (`0` syscalls, `< 100 ns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuMicroarchInfo {
+    pub vendor: CpuVendor,
+    pub display_family: u16,
+    pub display_model: u16,
+    pub stepping: u8,
+    pub uarch_name: &'static str,
+    pub l1d_bytes_per_core: usize,
+    pub l1d_ways: usize,
+    pub l1d_sets: usize,
+    pub l1d_line_bytes: usize,
+    pub l2_bytes_per_core: usize,
+    pub l2_ways: usize,
+    pub l2_sets: usize,
+    pub l3_bytes_shared: usize,
+    pub l3_ways: usize,
+    pub l3_sets: usize,
+    /// Per-core Line-Fill-Buffers (`LFB` on Intel, `10..=20`) or Miss-Address-Buffers (`MAB` on AMD, `20..=32`).
+    pub lfb_mab_per_core: usize,
+    pub has_avx2: bool,
+    pub has_fma: bool,
+    pub has_f16c: bool,
+    pub has_bmi2: bool,
+    pub has_avx512f: bool,
+    pub has_avx512vnni: bool,
+    pub has_avx512vpopcntdq: bool,
+}
+
+/// Maps `(vendor, display_family, display_model, l1d_ways, l1d_bytes_per_core)` to exact hardware
+/// per-core L1d miss concurrency (`LFB` on Intel, `MAB` on AMD), spanning `8..=32`.
+pub const fn infer_lfb_mab_entries(
+    vendor: CpuVendor,
+    display_family: u16,
+    display_model: u16,
+    l1d_ways: usize,
+    l1d_bytes_per_core: usize,
+) -> (&'static str, usize) {
+    match vendor {
+        CpuVendor::Intel => {
+            if display_family == 0x06 {
+                match display_model {
+                    // Haswell / Broadwell (8-way 32 KiB L1d, 10 LFBs)
+                    0x3C | 0x3F | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56 => ("Haswell/Broadwell", 10),
+                    // Skylake / Kaby Lake / Coffee Lake / Whiskey Lake / Comet Lake (8-way 32 KiB L1d, 10 LFBs)
+                    0x4E | 0x5E | 0x8E | 0x9E | 0xA5 | 0xA6 => ("Skylake/KabyLake", 10),
+                    // Skylake-SP / Cascade Lake-SP / Cooper Lake
+                    0x55 => ("Skylake-X/CascadeLake", 12),
+                    // Sunny Cove / Willow Cove / Cypress Cove (Ice Lake / Tiger Lake / Rocket Lake: 12-way 48 KiB L1d, 12 LFBs)
+                    0x6A | 0x6C | 0x7D | 0x7E | 0x8C | 0x8D | 0xA7 => ("Sunny/WillowCove", 12),
+                    // Golden Cove / Raptor Cove (Alder Lake / Raptor Lake / Sapphire Rapids / Emerald Rapids: 12-way 48 KiB L1d, 16 LFBs)
+                    0x8F | 0x97 | 0x9A | 0xB7 | 0xBA | 0xBF | 0xCF => ("Golden/RaptorCove", 16),
+                    // Redwood Cove / Lion Cove / Granite Rapids (12-way 48 KiB L1d, 16..20 LFBs)
+                    0xAA | 0xAC | 0xAD | 0xAE | 0xBD | 0xC5 | 0xC6 => ("Redwood/LionCove", 20),
+                    // Tremont / Gracemont / Crestmont E-core clusters
+                    0x86 | 0x96 | 0x9C | 0xBE => ("IntelAtom/Gracemont", 12),
+                    _ => {
+                        if l1d_ways >= 16 || l1d_bytes_per_core >= 64 * 1024 {
+                            ("IntelWide16Way", 24)
+                        } else if l1d_ways >= 12 || l1d_bytes_per_core >= 48 * 1024 {
+                            ("Intel12WayModern", 16)
+                        } else {
+                            ("Intel8WayCore", 10)
+                        }
+                    }
+                }
+            } else {
+                ("IntelGeneric", 12)
+            }
+        }
+        CpuVendor::Amd => match display_family {
+            // Zen 1 / Zen+ / Zen 2 (8-way 32 KiB L1d, 22 MABs)
+            0x17 => ("AMD-Zen1/Zen2", 22),
+            // Zen 3 (24 MABs) vs Zen 4 (32 MABs)
+            0x19 => match display_model {
+                0x10..=0x1F | 0x60..=0x7F | 0xA0..=0xAF => ("AMD-Zen4", 32),
+                _ => ("AMD-Zen3", 24),
+            },
+            // Zen 5 (12-way 48 KiB L1d, 32 MABs)
+            0x1A => ("AMD-Zen5", 32),
+            _ => {
+                if display_family > 0x1A || l1d_ways >= 12 {
+                    ("AMD-ZenNext", 32)
+                } else {
+                    ("AMD-x86_64", 20)
+                }
+            }
+        },
+        CpuVendor::Other => {
+            if l1d_ways >= 16 || l1d_bytes_per_core >= 64 * 1024 {
+                ("Generic16Way", 24)
+            } else if l1d_ways >= 12 || l1d_bytes_per_core >= 48 * 1024 {
+                ("Generic12Way", 16)
+            } else {
+                ("Generic8Way", 12)
+            }
+        }
+    }
+}
+
+/// Queries live hardware cache associativity (`8-way` / `12-way` / `16-way`), cache geometry,
+/// microarchitectural `LFB`/`MAB` concurrency (`up to 32`), and SIMD ISA capabilities directly
+/// via `x86_64` `CPUID` leaves `0x00`, `0x01`, `0x04` (Intel), `0x07`, and `0x8000_001D` (AMD).
+pub fn query_cpu_microarch_and_caches() -> CpuMicroarchInfo {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+    {
+        let leaf0 = __cpuid(0);
+        let max_basic_leaf = leaf0.eax;
+        let mut vendor_bytes = [0u8; 12];
+        vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+
+        let vendor = if &vendor_bytes == b"GenuineIntel" {
+            CpuVendor::Intel
+        } else if &vendor_bytes == b"AuthenticAMD" {
+            CpuVendor::Amd
+        } else {
+            CpuVendor::Other
+        };
+
+        let mut display_family = 0u16;
+        let mut display_model = 0u16;
+        let mut stepping = 0u8;
+        let mut has_fma = false;
+        let mut has_f16c = false;
+
+        if max_basic_leaf >= 1 {
+            let leaf1 = __cpuid(1);
+            let eax = leaf1.eax;
+            stepping = (eax & 0x0F) as u8;
+            let base_model = ((eax >> 4) & 0x0F) as u16;
+            let base_family = ((eax >> 8) & 0x0F) as u16;
+            let ext_model = ((eax >> 16) & 0x0F) as u16;
+            let ext_family = ((eax >> 20) & 0xFF) as u16;
+
+            display_family = if base_family == 0x0F {
+                base_family + ext_family
+            } else {
+                base_family
+            };
+            display_model = if base_family == 0x06 || base_family == 0x0F {
+                (ext_model << 4) | base_model
+            } else {
+                base_model
+            };
+            has_fma = (leaf1.ecx & (1 << 12)) != 0;
+            has_f16c = (leaf1.ecx & (1 << 29)) != 0;
+        }
+
+        let mut has_avx2 = false;
+        let mut has_bmi2 = false;
+        let mut has_avx512f = false;
+        let mut has_avx512vnni = false;
+        let mut has_avx512vpopcntdq = false;
+        if max_basic_leaf >= 7 {
+            let leaf7 = __cpuid_count(7, 0);
+            has_avx2 = (leaf7.ebx & (1 << 5)) != 0;
+            has_bmi2 = (leaf7.ebx & (1 << 8)) != 0;
+            has_avx512f = (leaf7.ebx & (1 << 16)) != 0;
+            has_avx512vnni = (leaf7.ecx & (1 << 11)) != 0;
+            has_avx512vpopcntdq = (leaf7.ecx & (1 << 14)) != 0;
+        }
+
+        // Cross-check with OS XSAVE enabled state via `is_x86_feature_detected!` so disabled YMM/ZMM
+        // states under OS boot flags are never misreported as usable.
+        has_avx2 = has_avx2 && std::is_x86_feature_detected!("avx2");
+        has_fma = has_fma && std::is_x86_feature_detected!("fma");
+        has_f16c = has_f16c && std::is_x86_feature_detected!("f16c");
+        has_bmi2 = has_bmi2 && std::is_x86_feature_detected!("bmi2");
+        has_avx512f = has_avx512f && std::is_x86_feature_detected!("avx512f");
+        has_avx512vnni = has_avx512vnni && std::is_x86_feature_detected!("avx512vnni");
+        has_avx512vpopcntdq =
+            has_avx512vpopcntdq && std::is_x86_feature_detected!("avx512vpopcntdq");
+
+        // Query Deterministic Cache Parameters:
+        // - Intel / Generic: leaf `0x04`
+        // - AMD: leaf `0x8000_001D` (falls back to `0x04` if unavailable)
+        let ext0 = __cpuid(0x8000_0000);
+        let cache_leaf = if vendor == CpuVendor::Amd && ext0.eax >= 0x8000_001D {
+            0x8000_001D
+        } else if max_basic_leaf >= 4 {
+            0x04
+        } else {
+            0
+        };
+
+        let mut l1d_bytes_per_core = 0usize;
+        let mut l1d_ways = 0usize;
+        let mut l1d_sets = 0usize;
+        let mut l1d_line_bytes = 64usize;
+
+        let mut l2_bytes_per_core = 0usize;
+        let mut l2_ways = 0usize;
+        let mut l2_sets = 0usize;
+
+        let mut l3_bytes_shared = 0usize;
+        let mut l3_ways = 0usize;
+        let mut l3_sets = 0usize;
+
+        if cache_leaf != 0 {
+            for sub in 0..16u32 {
+                let c = __cpuid_count(cache_leaf, sub);
+                let cache_type = c.eax & 0x1F;
+                if cache_type == 0 {
+                    break;
+                }
+                // `1` = Data Cache, `3` = Unified Cache (`2` = Instruction Cache skipped).
+                if cache_type != 1 && cache_type != 3 {
+                    continue;
+                }
+                let level = (c.eax >> 5) & 0x07;
+                let line_size = ((c.ebx & 0x0FFF) as usize) + 1;
+                let partitions = (((c.ebx >> 12) & 0x03FF) as usize) + 1;
+                let ways = (((c.ebx >> 22) & 0x03FF) as usize) + 1;
+                let sets = (c.ecx as usize) + 1;
+                let size_bytes = ways
+                    .saturating_mul(partitions)
+                    .saturating_mul(line_size)
+                    .saturating_mul(sets);
+
+                match level {
+                    1 if cache_type == 1 => {
+                        l1d_bytes_per_core = size_bytes;
+                        l1d_ways = ways;
+                        l1d_sets = sets;
+                        l1d_line_bytes = line_size.max(64);
+                    }
+                    2 => {
+                        l2_bytes_per_core = size_bytes;
+                        l2_ways = ways;
+                        l2_sets = sets;
+                    }
+                    3 => {
+                        l3_bytes_shared = size_bytes;
+                        l3_ways = ways;
+                        l3_sets = sets;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Safe architectural defaults if running inside a hypervisor masking leaf 0x04 / 0x8000_001D.
+        if l1d_bytes_per_core == 0 || l1d_ways == 0 {
+            l1d_bytes_per_core = 32 * 1024;
+            l1d_ways = 8;
+            l1d_sets = 64;
+            l1d_line_bytes = 64;
+        }
+        if l2_bytes_per_core == 0 || l2_ways == 0 {
+            l2_bytes_per_core = 256 * 1024;
+            l2_ways = 4;
+            l2_sets = 1024;
+        }
+        if l3_bytes_shared == 0 || l3_ways == 0 {
+            l3_bytes_shared = 6 * 1024 * 1024;
+            l3_ways = 12;
+            l3_sets = 8192;
+        }
+
+        let (uarch_name, raw_lfb) = infer_lfb_mab_entries(
+            vendor,
+            display_family,
+            display_model,
+            l1d_ways,
+            l1d_bytes_per_core,
+        );
+        let lfb_mab_per_core = raw_lfb.clamp(8, MAX_LFB_MAB_PER_CORE);
+
+        CpuMicroarchInfo {
+            vendor,
+            display_family,
+            display_model,
+            stepping,
+            uarch_name,
+            l1d_bytes_per_core,
+            l1d_ways,
+            l1d_sets,
+            l1d_line_bytes,
+            l2_bytes_per_core,
+            l2_ways,
+            l2_sets,
+            l3_bytes_shared,
+            l3_ways,
+            l3_sets,
+            lfb_mab_per_core,
+            has_avx2,
+            has_fma,
+            has_f16c,
+            has_bmi2,
+            has_avx512f,
+            has_avx512vnni,
+            has_avx512vpopcntdq,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,5 +2798,45 @@ mod tests {
 
         // Invalid drive character must reject cleanly without leaking handles.
         assert!(query_volume_disk_perf('7').is_err());
+    }
+
+    #[test]
+    fn test_cpuid_microarch_dynamic_associativity_and_lfb_range() {
+        let info = query_cpu_microarch_and_caches();
+        println!(
+            "[CPUID Microarch] vendor={:?} uarch={} fam=0x{:02X} model=0x{:02X} | L1d={} KiB ({}-way, {} sets, {}B line) | L2={} KiB ({}-way) | L3={} KiB ({}-way) | LFB/MAB={} | AVX2={} F16C={} AVX512VNNI={}",
+            info.vendor,
+            info.uarch_name,
+            info.display_family,
+            info.display_model,
+            info.l1d_bytes_per_core / 1024,
+            info.l1d_ways,
+            info.l1d_sets,
+            info.l1d_line_bytes,
+            info.l2_bytes_per_core / 1024,
+            info.l2_ways,
+            info.l3_bytes_shared / 1024,
+            info.l3_ways,
+            info.lfb_mab_per_core,
+            info.has_avx2,
+            info.has_f16c,
+            info.has_avx512vnni,
+        );
+        assert!(info.l1d_ways >= 4 && info.l1d_ways <= 32);
+        assert!(info.l1d_sets >= 32);
+        assert_eq!(info.l1d_line_bytes, 64);
+        assert!(info.lfb_mab_per_core >= 8 && info.lfb_mab_per_core <= MAX_LFB_MAB_PER_CORE);
+
+        // Verify cross-microarchitecture LFB/MAB lookup table across 8-way, 12-way, and 16-way/32-MAB designs:
+        let (_, lfb_skl) = infer_lfb_mab_entries(CpuVendor::Intel, 0x06, 0x8E, 8, 32 * 1024);
+        let (_, lfb_icl) = infer_lfb_mab_entries(CpuVendor::Intel, 0x06, 0x7E, 12, 48 * 1024);
+        let (_, lfb_adl) = infer_lfb_mab_entries(CpuVendor::Intel, 0x06, 0x97, 12, 48 * 1024);
+        let (_, mab_zen4) = infer_lfb_mab_entries(CpuVendor::Amd, 0x19, 0x61, 8, 32 * 1024);
+        let (_, mab_zen5) = infer_lfb_mab_entries(CpuVendor::Amd, 0x1A, 0x20, 12, 48 * 1024);
+        assert_eq!(lfb_skl, 10);
+        assert_eq!(lfb_icl, 12);
+        assert_eq!(lfb_adl, 16);
+        assert_eq!(mab_zen4, 32);
+        assert_eq!(mab_zen5, 32);
     }
 }

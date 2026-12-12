@@ -13,6 +13,7 @@ pub mod wom_v;
 
 pub use ftl::{EnduranceReport, NandConfig, QlcNandSimulator};
 pub use usb::{TransferMetrics, UsbTransferSim};
+pub use wom_v::{WomCodingMode, WomVPage};
 
 #[cfg(test)]
 mod tests {
@@ -218,5 +219,145 @@ mod tests {
 
         assert!(fs.effective_throughput_mb_s > 2000.0);
         assert!(fs.wall_time_sec < raw.wall_time_sec / 10.0);
+    }
+
+    #[test]
+    fn test_oob_coset_4c1m_and_8c1m_9_to_11_plus_whole_4kb_generations() {
+        let page_len = 4096;
+
+        // 1. Worst-case adversarial whole-4KB-page torture on 4c+1m+OOB:
+        // Advance the 4 data symbols of EVERY byte by +(0, 1, 2, 3) mod 4 on every generation
+        // so no uniform coset shift `dm` can cancel all 4 data cells simultaneously!
+        let mut adv_page = WomVPage::new_oob_coset_4c1m(page_len);
+        let mut s = [0u8, 0, 0, 0];
+        let mut adv_gens = 0usize;
+        let mut last_valid_payload = vec![0u8; page_len];
+
+        for g in 0..16 {
+            s[0] = (s[0] + 0) & 3;
+            s[1] = (s[1] + 1) & 3;
+            s[2] = (s[2] + 2) & 3;
+            s[3] = (s[3] + 3) & 3;
+            let pat = s[0] | (s[1] << 2) | (s[2] << 4) | (s[3] << 6);
+            let payload: Vec<u8> = (0..page_len)
+                .map(|i| pat.rotate_left(((i & 3) * 2) as u32))
+                .collect();
+            let prev_cells = adv_page.cells().to_vec();
+            if adv_page.write_in_place(&payload) {
+                adv_gens += 1;
+                assert_eq!(adv_page.read(), payload, "4c1m adversarial read mismatch at gen {}", g + 1);
+                for (&old_v, &new_v) in prev_cells.iter().zip(adv_page.cells().iter()) {
+                    assert!(new_v >= old_v && new_v <= 15, "QLC monotonic invariant violated: {old_v} -> {new_v}");
+                }
+                last_valid_payload = payload;
+            } else {
+                // Failed write must preserve previous generation & physical cell voltages untouched!
+                assert_eq!(adv_page.cells(), prev_cells.as_slice());
+                assert_eq!(adv_page.read(), last_valid_payload);
+                break;
+            }
+        }
+        println!("[WOM-v 4c+1m+OOB] Whole-4KB adversarial page sustained {adv_gens} erase-free generations");
+        assert!(
+            adv_gens >= 9,
+            "expected >= 9 guaranteed adversarial whole-4KB-page generations, got {adv_gens}"
+        );
+
+        // 2. Random whole-4KB-page Monte Carlo across 16 independent 4096-byte pages:
+        let trials = 16usize;
+        let mut sum_gens_4c1m = 0usize;
+        let mut min_gens_4c1m = usize::MAX;
+        for t in 0..trials {
+            let mut page = WomVPage::new_oob_coset_4c1m(page_len);
+            let mut gens = 0usize;
+            for g in 0..20 {
+                let payload = pseudo_random_bytes(((t * 1000 + g + 1) as u64) * 0x517C_C1B7, page_len);
+                let prev_cells = page.cells().to_vec();
+                if page.write_in_place(&payload) {
+                    gens += 1;
+                    assert_eq!(page.read(), payload);
+                    for (&old_v, &new_v) in prev_cells.iter().zip(page.cells().iter()) {
+                        assert!(new_v >= old_v && new_v <= 15);
+                    }
+                } else {
+                    assert_eq!(page.cells(), prev_cells.as_slice());
+                    break;
+                }
+            }
+            sum_gens_4c1m += gens;
+            min_gens_4c1m = min_gens_4c1m.min(gens);
+        }
+        let mean_4c1m = sum_gens_4c1m as f64 / trials as f64;
+        println!(
+            "[WOM-v 4c+1m+OOB] Whole-4KB random pages: mean = {mean_4c1m:.2} gens, min = {min_gens_4c1m} gens"
+        );
+        assert!(
+            min_gens_4c1m >= 10 && mean_4c1m >= 10.5,
+            "expected >= 10.5 mean random whole-4KB generations on 4c+1m+OOB, got mean={mean_4c1m:.2}, min={min_gens_4c1m}"
+        );
+
+        // 3. Compact 8c+1m+OOB mode (including odd byte length 513 B & full 4096 B page)
+        let mut sum_gens_8c1m = 0usize;
+        for t in 0..8usize {
+            let mut page8 = WomVPage::new_oob_coset_8c1m(page_len);
+            let mut gens = 0usize;
+            for g in 0..16 {
+                let payload = pseudo_random_bytes(((t * 777 + g + 5) as u64) * 0x9E37_79B9, page_len);
+                let prev_cells = page8.cells().to_vec();
+                if page8.write_in_place(&payload) {
+                    gens += 1;
+                    assert_eq!(page8.read(), payload);
+                    for (&old_v, &new_v) in prev_cells.iter().zip(page8.cells().iter()) {
+                        assert!(new_v >= old_v && new_v <= 15);
+                    }
+                } else {
+                    break;
+                }
+            }
+            sum_gens_8c1m += gens;
+        }
+        let mean_8c1m = sum_gens_8c1m as f64 / 8.0;
+        println!("[WOM-v 8c+1m+OOB] Whole-4KB random pages: mean = {mean_8c1m:.2} gens");
+        assert!(mean_8c1m >= 9.0, "expected >= 9.0 mean gens on 8c+1m+OOB, got {mean_8c1m:.2}");
+
+        // Odd byte length test on 8c+1m+OOB + Native 16-level Cold QLC (4.0 b/cell, 2 cells/byte)
+        let mut odd_page = WomVPage::new_oob_coset_8c1m(513);
+        for g in 0..9 {
+            let p = pseudo_random_bytes(9000 + g, 513);
+            assert!(odd_page.write_in_place(&p));
+            assert_eq!(odd_page.read(), p);
+        }
+
+        let mut cold_qlc = WomVPage::new_native_qlc(4096);
+        assert_eq!(cold_qlc.cells().len(), 4096 * 2); // 4.0 bits/cell!
+        let cold_data = pseudo_random_bytes(0xC01D_CAFE, 4096);
+        assert!(cold_qlc.write_in_place(&cold_data));
+        assert_eq!(cold_qlc.read(), cold_data);
+
+        // 4. Regression test for 131,073-byte (`pairs == 65536` + odd tail byte) OOB redirect boundary on 8c+1m+OOB:
+        // Saturate ONLY the final odd byte `data[131_072]` across 10 writes while keeping `data[0..2]` intact!
+        let boundary_len = 131_073;
+        let mut boundary_page = WomVPage::new_oob_coset_8c1m(boundary_len);
+        let mut buf = vec![0xA5u8; boundary_len];
+        let mut s = [0u8, 0, 0, 0];
+        for g in 0..12 {
+            s[1] = (s[1] + 1) & 3;
+            s[2] = (s[2] + 2) & 3;
+            s[3] = (s[3] + 3) & 3;
+            buf[boundary_len - 1] = s[0] | (s[1] << 2) | (s[2] << 4) | (s[3] << 6);
+            assert!(
+                boundary_page.write_in_place(&buf),
+                "131,073B odd-tail OOB redirect must succeed at gen {}",
+                g + 1
+            );
+            let got = boundary_page.read();
+            assert_eq!(got[0], 0xA5);
+            assert_eq!(got[1], 0xA5);
+            assert_eq!(got[boundary_len - 1], buf[boundary_len - 1]);
+        }
+        assert!(
+            boundary_page.oob_redirects_used() > 0,
+            "odd tail byte at index 131072 must exercise OOB spare redirect"
+        );
     }
 }

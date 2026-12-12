@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bdi::{BdiPage, CACHE_LINES_PER_PAGE, CACHE_LINE_SIZE, PAGE_SIZE};
 
+/// Low-bit lazy CLOCK read flag (`bit 0 = 1`) paired with even mutation epochs (`clock += 2`),
+/// enabling zero-RMW shared `&self` read tracking while preserving strict chronological causality
+/// across interleaved reads, writes, allocations, swap restorations, and multi-wave evictions.
+const CLOCK_READ_OFFSET: u64 = 1;
+const CLOCK_EPOCH_STEP: u64 = 2;
+
 /// Handle identifying a logical 4 KB virtual page inside [`VirtualRamPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageId(pub u32);
@@ -74,7 +80,7 @@ impl FrameData {
     fn equals_raw_page(&self, data: &[u8; PAGE_SIZE]) -> bool {
         match self {
             Self::Bdi(bdi) => bdi.equals_raw_page(data),
-            Self::Raw(raw) => &**raw == data,
+            Self::Raw(raw) => hyperram_simd::pages_equal(&**raw, data),
         }
     }
 }
@@ -118,58 +124,13 @@ enum DedupBucket {
 
 #[inline]
 fn is_zero_page(page: &[u8; PAGE_SIZE]) -> bool {
-    let mut offset = 0;
-    while offset < PAGE_SIZE {
-        let w0 = u64::from_le_bytes(page[offset..offset + 8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(page[offset + 8..offset + 16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(page[offset + 16..offset + 24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(page[offset + 24..offset + 32].try_into().unwrap());
-        if (w0 | w1 | w2 | w3) != 0 {
-            return false;
-        }
-        offset += 32;
-    }
-    true
+    hyperram_simd::is_zero_page(page)
 }
 
-/// High-throughput 4-lane 64-bit hash over all 4,096 bytes of a page.
+/// High-throughput 16-lane AVX2 64-bit hash over all 4,096 bytes of a page (with bit-identical scalar fallback).
 #[inline]
 fn hash_page_4k(page: &[u8; PAGE_SIZE]) -> u64 {
-    const K0: u64 = 0x9E37_79B1_85EB_CA87;
-    const K1: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const K2: u64 = 0x1656_67B1_9E37_79F9;
-    const K3: u64 = 0x85EB_CA77_C2B2_AE63;
-
-    let mut h0 = K0;
-    let mut h1 = K1;
-    let mut h2 = K2;
-    let mut h3 = K3;
-
-    let mut offset = 0;
-    while offset < PAGE_SIZE {
-        let w0 = u64::from_le_bytes(page[offset..offset + 8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(page[offset + 8..offset + 16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(page[offset + 16..offset + 24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(page[offset + 24..offset + 32].try_into().unwrap());
-
-        h0 = h0.wrapping_add(w0.wrapping_mul(K1)).rotate_left(31).wrapping_mul(K0);
-        h1 = h1.wrapping_add(w1.wrapping_mul(K2)).rotate_left(31).wrapping_mul(K1);
-        h2 = h2.wrapping_add(w2.wrapping_mul(K3)).rotate_left(31).wrapping_mul(K2);
-        h3 = h3.wrapping_add(w3.wrapping_mul(K0)).rotate_left(31).wrapping_mul(K3);
-        offset += 32;
-    }
-
-    let mut h = h0
-        .rotate_left(1)
-        .wrapping_add(h1.rotate_left(7))
-        .wrapping_add(h2.rotate_left(12))
-        .wrapping_add(h3.rotate_left(18));
-    h ^= h >> 33;
-    h = h.wrapping_mul(K1);
-    h ^= h >> 29;
-    h = h.wrapping_mul(K2);
-    h ^= h >> 32;
-    h
+    hyperram_simd::fast_page_hash64(page)
 }
 
 /// 4 KB Virtual RAM Pool supporting Zero-Page elision, Exact CoW Page Deduplication,
@@ -222,7 +183,7 @@ impl VirtualRamPool {
     #[inline]
     fn next_tick_mut(&mut self) -> u64 {
         let clock = self.clock.get_mut();
-        *clock += 1;
+        *clock += CLOCK_EPOCH_STEP;
         *clock
     }
 
@@ -232,17 +193,26 @@ impl VirtualRamPool {
         *self.pages[idx].last_access_tick.get_mut() = tick;
     }
 
+    /// Lazy CLOCK epoch update: performs **zero** atomic RMW (`fetch_add`) on `self.clock`
+    /// and **zero** cache-line writes once the page has been marked at `epoch | 1`,
+    /// keeping hot read cache lines in MESI Shared (`S`) state across all CPU cores while
+    /// strictly ordering reads after prior `<= epoch` writes/allocations and before future
+    /// `>= epoch + 2` writes/allocations/restorations.
     #[inline]
     fn touch_slot_shared(&self, idx: usize) {
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.pages[idx].last_access_tick.store(tick, Ordering::Relaxed);
+        let slot_tick = &self.pages[idx].last_access_tick;
+        let cur = slot_tick.load(Ordering::Relaxed);
+        let target = self.clock.load(Ordering::Relaxed) | CLOCK_READ_OFFSET;
+        if cur < target {
+            slot_tick.store(target, Ordering::Relaxed);
+        }
     }
 
     fn target_equals(&self, target: DedupTarget, data: &[u8; PAGE_SIZE]) -> bool {
         match target {
             DedupTarget::UniquePage(pid) => match &self.pages[pid.0 as usize].kind {
                 SlotKind::Bdi { page, .. } => page.equals_raw_page(data),
-                SlotKind::Raw { page, .. } => &**page == data,
+                SlotKind::Raw { page, .. } => hyperram_simd::pages_equal(&**page, data),
                 _ => unreachable!("dedup_index UniquePage must reference Bdi or Raw slot"),
             },
             DedupTarget::CowFrame(fid) => {
@@ -538,6 +508,37 @@ impl VirtualRamPool {
         Some(page)
     }
 
+    /// Reads and reconstructs the full 4 KB page under a shared `&self` reference using lazy CLOCK tracking.
+    pub fn read_page_shared(&self, id: PageId) -> Option<[u8; PAGE_SIZE]> {
+        let idx = id.0 as usize;
+        if idx >= self.pages.len() {
+            return None;
+        }
+        let page = self.decode_resident_slot(idx)?;
+        self.touch_slot_shared(idx);
+        Some(page)
+    }
+
+    /// Reconstructs the full 4 KB page under `&self` without modifying its CLOCK access timestamp
+    /// (ideal for bulk arena snapshotting without perturbing cold-page eviction order).
+    pub fn peek_page(&self, id: PageId) -> Option<[u8; PAGE_SIZE]> {
+        let idx = id.0 as usize;
+        if idx >= self.pages.len() {
+            return None;
+        }
+        self.decode_resident_slot(idx)
+    }
+
+    /// Returns `true` in O(1) iff `id` currently shares a refcounted Copy-on-Write (`CowFrame`) slot.
+    #[inline]
+    pub fn is_page_cow_shared(&self, id: PageId) -> bool {
+        let idx = id.0 as usize;
+        matches!(
+            self.pages.get(idx).map(|s| &s.kind),
+            Some(SlotKind::Cow { .. })
+        )
+    }
+
     /// Reads ONLY a single 64-byte cache line (`line_idx < 64`) in O(1) without full-page decompression.
     pub fn read_cache_line(&self, id: PageId, line_idx: usize) -> Option<[u8; CACHE_LINE_SIZE]> {
         let idx = id.0 as usize;
@@ -651,6 +652,10 @@ impl VirtualRamPool {
             self.detach_to_spilled(pid);
             evicted.push((pid, bytes));
         }
+
+        // Advance CLOCK epoch in O(1) so surviving pages preserve their exact historical order
+        // while any page accessed after this eviction wave promotes to the new epoch (`clock | 1`).
+        let _ = self.next_tick_mut();
 
         evicted
     }

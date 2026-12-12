@@ -225,8 +225,9 @@ fn cmd_bench_engram(path: &str, n_tokens: usize, io_threads: usize) {
         m_warm.coalesced_io_syscalls
     );
     println!(
-        "\nVirtualRamPool 4 KiB Page Cache Stats: {:?}",
-        acc.vram_pool.stats()
+        "\nS3-FIFO 64B-Aligned Row-Granular Slab: {} hot rows cached ({:.2}x density vs 4 KiB pages; 0 page amplification!)",
+        acc.hot_cached_rows(),
+        acc.row_density_vs_4k_page()
     );
 }
 
@@ -340,6 +341,36 @@ fn cmd_run_opencl(path: &PathBuf, gen_len: usize, ncmoe: usize) {
         );
     }
 
+    if gpus.len() >= 2 {
+        let mut tri_llm = OpenClMoELlm::load_tri_engine(
+            core::slice::from_ref(&gguf),
+            Some(&gpus[0]),
+            Some(&gpus[1]),
+            1,
+            ncmoe,
+        )
+        .expect("Tri-Engine LLM load failed");
+        let p_tri = tri_llm.generate_greedy(&gguf, &prompt, 0).unwrap();
+        let cos_tri = cosine_similarity(&p_tri.last_logits, &ref_logits);
+        let rep_tri = tri_llm.generate_greedy(&gguf, &prompt, gen_len).unwrap();
+        let rep_tri_spec = tri_llm
+            .generate_greedy_speculative(&gguf, &prompt, gen_len, 6)
+            .unwrap();
+        assert_eq!(rep_tri_spec.generated_tokens, rep_tri.generated_tokens);
+        println!(
+            "| {} | {} | {} | {:.1} | {:.1} | {:.1} (`+{} drafts`) | {:.6} | {:?} |",
+            rep_tri.device_name,
+            rep_tri.vram_weights_bytes / 1024,
+            rep_tri.cpu_moe_ram_bytes / 1024,
+            rep_tri.prefill_tok_per_sec,
+            rep_tri.decode_tok_per_sec,
+            rep_tri_spec.decode_tok_per_sec,
+            rep_tri_spec.speculative_accepted_drafts,
+            cos_tri,
+            rep_tri.generated_tokens
+        );
+    }
+
     let mut cpu_llm = OpenClMoELlm::load(&gguf, None, ncmoe).expect("CPU AVX2 LLM load failed");
     let p_cpu = cpu_llm.generate_greedy(&gguf, &prompt, 0).unwrap();
     let cos_cpu = cosine_similarity(&p_cpu.last_logits, &ref_logits);
@@ -378,7 +409,9 @@ fn cmd_demo_opencl() {
     println!();
     cmd_bench_engram(&s, 512, 4);
     println!();
-    cmd_run_opencl(&tmp, 24, 1); // ncmoe=1 proves 3-tier VRAM + CPU RAM MoE + SSD Engram split!
+    cmd_run_opencl(&tmp, 24, 0); // Pure On-Device OpenCL Graph (`0` KV DMA + `4-byte` device argmax!)
+    println!();
+    cmd_run_opencl(&tmp, 24, 1); // ncmoe=1 proves 3/4-tier VRAM + iGPU UMA + CPU RAM MoE + SSD Engram split!
     let _ = std::fs::remove_file(&tmp);
 }
 

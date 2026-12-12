@@ -451,3 +451,223 @@ fn test_energy_scheduler_ski_rental_2_competitive_and_anti_thrash() {
         );
     }
 }
+
+#[test]
+fn test_amac_dynamic_associativity_8_12_16_way_and_lfb_up_to_32() {
+    use crate::amac_tuner::AmacAnalyticModel;
+    use hyperram_win11::CpuCacheTopology;
+
+    // 1. 8-way 32 KiB L1d / core, LFB = 10 (Skylake / Kaby Lake) -> VIPT bound 42, MSHR bound 20 -> G_max = 16
+    let topo_8w = CpuCacheTopology {
+        physical_cores: 4,
+        logical_cpus: 8,
+        l1d_total_kb: 4 * 32,
+        l2_total_kb: 4 * 256,
+        l3_total_kb: 6 * 1024,
+    };
+    let m8 = AmacAnalyticModel::from_explicit_microarch(topo_8w, 8, 4, 12, 10, "Skylake-8Way");
+    assert_eq!(m8.l1d_ways, 8);
+    assert_eq!(m8.l1d_vipt_sets, 64);
+    assert_eq!(m8.lfb_entries_per_core, 10);
+    assert_eq!(m8.l1d_vipt_set_bound, 42);
+    assert_eq!(m8.g_max_analytic, 16);
+
+    // 2. 12-way 48 KiB L1d / core, LFB = 16 (Golden Cove / Alder Lake / Raptor Lake) -> G_max = 32!
+    let topo_12w = CpuCacheTopology {
+        physical_cores: 8,
+        logical_cpus: 16,
+        l1d_total_kb: 8 * 48,
+        l2_total_kb: 8 * 1280,
+        l3_total_kb: 24 * 1024,
+    };
+    let m12 =
+        AmacAnalyticModel::from_explicit_microarch(topo_12w.clone(), 12, 10, 12, 16, "GoldenCove-12Way");
+    assert_eq!(m12.l1d_ways, 12);
+    assert_eq!(m12.l1d_vipt_sets, 64);
+    assert_eq!(m12.lfb_entries_per_core, 16);
+    assert_eq!(m12.l1d_vipt_set_bound, 85);
+    assert_eq!(m12.g_max_analytic, 32);
+    assert!(m12.littles_law_mlp > m8.littles_law_mlp);
+
+    // Also verify `from_topology` dynamically infers 12-way from 48 KiB/core synthetic override!
+    let m12_auto = AmacAnalyticModel::from_topology(topo_12w);
+    assert_eq!(m12_auto.l1d_ways, 12);
+    assert!(m12_auto.lfb_entries_per_core >= 16);
+
+    // 3. 16-way 64 KiB L1d / core, MAB = 32 (Wide Core / Zen 4-5 MAB ceiling = 32) -> G_max = 32, MLP > 16!
+    let topo_16w = CpuCacheTopology {
+        physical_cores: 8,
+        logical_cpus: 16,
+        l1d_total_kb: 8 * 64,
+        l2_total_kb: 8 * 2048,
+        l3_total_kb: 32 * 1024,
+    };
+    let m16 =
+        AmacAnalyticModel::from_explicit_microarch(topo_16w.clone(), 16, 16, 16, 32, "WideCore-16Way-32MAB");
+    assert_eq!(m16.l1d_ways, 16);
+    assert_eq!(m16.l1d_vipt_sets, 64);
+    assert_eq!(m16.lfb_entries_per_core, 32);
+    assert_eq!(m16.l1d_vipt_set_bound, 128);
+    assert_eq!(m16.g_max_analytic, 32);
+    assert!(m16.littles_law_mlp > 16.0 && m16.littles_law_mlp <= 32.0);
+
+    let m16_auto = AmacAnalyticModel::from_topology(topo_16w);
+    assert_eq!(m16_auto.l1d_ways, 16);
+    assert_eq!(m16_auto.lfb_entries_per_core, 32);
+}
+
+#[test]
+fn test_v5_varpfor_slope_wx_jit_and_hetero_rapl_ski_rental() {
+    use crate::energy_sched::{
+        profile_hetero_corpus_grid_live, ComputeBackend, HeteroConfigPoint, HeteroEnergyScheduler,
+    };
+    use crate::v5_kernels::{WX_FORBIDDEN_RWX, WX_PAGE_EXECUTE_READ};
+
+    // Non-multiple-of-16 length (`65,543` elems across 7 segments -> exercises every AVX2 + scalar tail loop!)
+    // with monotonic linear trend (`+3 * i`) + 4-bit jitter + 0.5% outliers (`+20,000`)!
+    let n = 65_543usize;
+    let mut raw = Vec::with_capacity(n);
+    for i in 0..n {
+        let jitter = (splitmix64(i as u64 ^ 0x5109_E555) & 0x0F) as u32;
+        let spike = if i % 211 == 0 { 20_000u32 } else { 0 };
+        raw.push(50_000u32 + (i as u32) * 3 + jitter + spike);
+    }
+
+    let corpus = CodecCorpus::from_u32_slice(&raw, 7);
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+        assert_eq!(corpus.wx_protect_flags(), WX_PAGE_EXECUTE_READ);
+        assert_ne!(corpus.wx_protect_flags(), WX_FORBIDDEN_RWX);
+    }
+    assert!(
+        corpus.sloped_blocks_total() >= 50,
+        "expected FOR + Linear Slope to win on monotonic + outlier column, got {} sloped blocks",
+        corpus.sloped_blocks_total()
+    );
+    assert!(
+        corpus.physical_bytes_of(CodecVariant::VarWidthPforSlope) * 2
+            < corpus.physical_bytes_of(CodecVariant::VarWidthPfor),
+        "FOR + Slope ({}) must compress monotonic column >2x smaller than flat VarWidthPfor ({})",
+        corpus.physical_bytes_of(CodecVariant::VarWidthPforSlope),
+        corpus.physical_bytes_of(CodecVariant::VarWidthPfor),
+    );
+
+    let queries = [
+        CodecQueryKind::FullSum,
+        CodecQueryKind::SelectiveCountGe { threshold: 50_000 },
+        CodecQueryKind::SelectiveCountGe { threshold: 180_000 },
+        CodecQueryKind::SelectiveCountGe { threshold: 245_000 },
+        CodecQueryKind::SelectiveCountGe { threshold: 999_999 },
+    ];
+    let v5_codecs = [
+        CodecVariant::RawU32,
+        CodecVariant::FastLanesBitPack,
+        CodecVariant::SplitPlane8_4,
+        CodecVariant::BitSlice,
+        CodecVariant::VarWidthPfor,
+        CodecVariant::VarWidthPforSlope,
+        CodecVariant::WxJitFused,
+    ];
+    for &q in &queries {
+        let truth = corpus.execute_query(CodecVariant::RawU32, 1, q);
+        for &c in &v5_codecs {
+            for &t in &[1usize, 4] {
+                assert_eq!(
+                    corpus.execute_query(c, t, q),
+                    truth,
+                    "v5 bit-exact mismatch on {:?} ({}T) for {:?}",
+                    c,
+                    t,
+                    q
+                );
+            }
+        }
+    }
+
+    // Profile heterogeneous `(CPU-SIMD, UMA-iGPU, Discrete-dGPU, TriHeteroSplit)` grid live:
+    let backends = [
+        ComputeBackend::CpuSimd,
+        ComputeBackend::UmaIgpu,
+        ComputeBackend::DiscreteDgpu,
+        ComputeBackend::TriHeteroSplit,
+    ];
+    let subset_codecs = [
+        CodecVariant::RawU32,
+        CodecVariant::VarWidthPfor,
+        CodecVariant::VarWidthPforSlope,
+        CodecVariant::WxJitFused,
+    ];
+    let (topo, het_pts) = profile_hetero_corpus_grid_live(
+        &corpus,
+        CodecQueryKind::SelectiveCountGe { threshold: 200_000 },
+        &subset_codecs,
+        &backends,
+        &[1, 4],
+        false,
+        15,
+    );
+    println!(
+        "[HeteroTopology] opencl_live={} | UMA={} ({} CUs) | dGPU={} ({} CUs) | points={}",
+        topo.opencl_live_probed,
+        topo.uma_igpu_name,
+        topo.uma_igpu_compute_units,
+        topo.discrete_dgpu_name,
+        topo.discrete_dgpu_compute_units,
+        het_pts.len(),
+    );
+    assert!(het_pts.len() >= 8);
+
+    let start_cfg = HeteroConfigPoint {
+        codec: CodecVariant::RawU32,
+        backend: ComputeBackend::CpuSimd,
+        threads: 1,
+    };
+    let hsched = HeteroEnergyScheduler::from_points(
+        het_pts.clone(),
+        EnergyPolicy::MinEdp,
+        Some(start_cfg),
+        0.0,
+        1.0,
+    );
+    let (opt_edp, ok) = hsched.select_static_optimal(EnergyPolicy::MinEdp);
+    assert!(ok && opt_edp.is_pareto_optimal);
+    assert!(!hsched.pareto_frontier().is_empty());
+
+    // Verify 2-competitive Ski-Rental bound on `MinEnergy` across horizons `1..=20`:
+    let (opt_min_e, _) = hsched.select_static_optimal(EnergyPolicy::MinEnergy);
+    let start_pt = het_pts.iter().find(|p| p.config == start_cfg).copied().unwrap();
+    let two_pts = if start_pt.config == opt_min_e.config {
+        vec![start_pt]
+    } else {
+        vec![start_pt, opt_min_e]
+    };
+    for horizon in [1usize, 2, 4, 8, 16] {
+        let mut sr = HeteroEnergyScheduler::from_points(
+            two_pts.clone(),
+            EnergyPolicy::MinEnergy,
+            Some(start_cfg),
+            0.0,
+            1.0,
+        );
+        let (_, e_mig) = sr.estimate_transition_cost(&start_pt, &opt_min_e);
+        for _ in 0..horizon {
+            sr.observe_epoch(&two_pts);
+        }
+        let online_j = sr.cumulative_sys_joules();
+        let stay_j = (horizon as f64) * start_pt.sys_total_joules;
+        let sw_j = if start_pt.config == opt_min_e.config {
+            stay_j
+        } else {
+            e_mig + (horizon as f64) * opt_min_e.sys_total_joules
+        };
+        let opt_j = stay_j.min(sw_j).max(1e-12);
+        let bound = if e_mig > 0.0 {
+            2.0 + (start_pt.sys_total_joules - opt_min_e.sys_total_joules).max(0.0) / e_mig
+        } else {
+            1.0
+        };
+        assert!(
+            online_j <= bound * opt_j + 1e-9,
+            "Hetero Ski-Rental bound violated at L={horizon}: online={online_j} > {bound} * {opt_j}"
+        );
+    }
+}

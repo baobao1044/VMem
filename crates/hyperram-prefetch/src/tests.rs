@@ -389,3 +389,191 @@ fn concurrent_ram_pool_sharded_cow_correctness_and_scaling() {
     );
     println!("  Read_u64 Multi-Thread Scaling: {:?}", thread_mops);
 }
+
+#[test]
+fn test_v5_content_routed_cross_thread_100pct_cow_and_bounded_latency_ring_and_mode67_arena() {
+    use crate::sharded_pool::MAX_WRITE_LATENCY_SAMPLES_PER_SHARD;
+
+    // 1. Cross-thread `alloc_page` CoW deduplication test:
+    //    8 threads allocate 128 copies each (= 1,024 logical pages) of ONLY 4 distinct templates
+    //    using `pool.alloc_page(&tpl)` (NOT `alloc_page_in_shard`!).
+    //    Old round-robin lost 63/64 = 98.4% of CoW dedup (creating up to 256 frames);
+    //    Content-hash shard routing MUST deduplicate 100% into EXACTLY 4 unique CoW frames!
+    let pool = ConcurrentRamPool::new();
+    let templates: Vec<[u8; PAGE_SIZE]> = (0..4u64)
+        .map(|t| {
+            let mut p = [0u8; PAGE_SIZE];
+            // Include Mode 6 (NULL + 64-bit pointers) & Mode 7 (BF16 / u32 spans) lines!
+            for line_idx in 0..64usize {
+                let s = line_idx * 64;
+                if line_idx % 2 == 0 {
+                    // Mode 6: NULL + 64-bit pointers
+                    let base_ptr = 0x0000_7FF9_1000_0000u64 + (t << 20) + (line_idx as u64) * 64;
+                    for k in 0..8usize {
+                        let w = if k % 3 == 0 { 0u64 } else { base_ptr + (k as u64) * 8 };
+                        p[s + k * 8..s + (k + 1) * 8].copy_from_slice(&w.to_le_bytes());
+                    }
+                } else {
+                    // Mode 7: BF16 FloatExpSplit activations
+                    for m in 0..32usize {
+                        let bf16: u16 = if m % 5 == 0 {
+                            0x0000
+                        } else {
+                            (0x3Eu16 + ((m as u16) % 3)) << 8 | (((m * 17 + t as usize) & 0xFF) as u16)
+                        };
+                        p[s + m * 2..s + (m + 1) * 2].copy_from_slice(&bf16.to_le_bytes());
+                    }
+                }
+            }
+            p
+        })
+        .collect();
+
+    let all_pids: std::sync::Mutex<Vec<(usize, PageId)>> = std::sync::Mutex::new(Vec::new());
+    thread::scope(|s| {
+        for tid in 0..8usize {
+            let pool_ref = &pool;
+            let tpls_ref = &templates;
+            let out_ref = &all_pids;
+            s.spawn(move || {
+                let mut local = Vec::with_capacity(128);
+                for i in 0..128usize {
+                    let tpl_idx = (tid + i) & 3;
+                    let pid = pool_ref.alloc_page(&tpls_ref[tpl_idx]);
+                    local.push((tpl_idx, pid));
+                }
+                out_ref.lock().unwrap().extend(local);
+            });
+        }
+    });
+
+    let recorded = all_pids.into_inner().unwrap();
+    assert_eq!(recorded.len(), 1024);
+    assert_eq!(pool.allocated_page_count(), 1024);
+
+    // Verify lock-free PageShardDirectory resolves every ordinal 0..1024
+    for ord in 0..1024usize {
+        let (sh, pid) = pool
+            .resolve_allocated_ordinal(ord)
+            .expect("directory ordinal must resolve");
+        assert_eq!(sh, ConcurrentRamPool::decode_page_id(pid).0);
+    }
+
+    let m = pool.metrics();
+    assert_eq!(m.logical_pages, 1024);
+    assert_eq!(
+        m.unique_cow_frames, 4,
+        "Expected 100% cross-thread CoW dedup into 4 unique frames, got {}",
+        m.unique_cow_frames
+    );
+    assert_eq!(m.cow_shared_pages, 1024);
+    assert_eq!(m.bdi_compressed_pages, 0);
+    assert_eq!(m.raw_pages, 0);
+
+    // Verify bit-exact reads on all 1,024 CoW pages
+    for &(tpl_idx, pid) in &recorded {
+        assert_eq!(pool.read_page(pid).unwrap(), templates[tpl_idx]);
+    }
+
+    // 2. Verify `CompactBdiArena` lockstep with Mode 6 & Mode 7 + 2 MiB HugePage alignment!
+    let mut single_pool = VirtualRamPool::new();
+    for i in 0..512usize {
+        let mut p = templates[i & 3];
+        p[8..16].copy_from_slice(&(0x0000_7FF9_1000_0008u64 + (i as u64) * 8).to_le_bytes());
+        single_pool.alloc_page(&p);
+    }
+    let arena = CompactBdiArena::from_pool(&single_pool);
+    assert!(
+        arena.is_2m_aligned(),
+        "CompactBdiArena slab must be 2 MiB HugePage-aligned"
+    );
+    assert!(arena.slab_backing().is_some());
+    let starts: Vec<usize> = (0..32).map(|c| c * 113 + 7).collect();
+    let (chk_ser, _) = chase_serial_dependent(&single_pool, &starts, 64);
+    let (chk_amac, _) = chase_amac_prefetched::<8>(&arena, &starts, 64);
+    assert_eq!(chk_ser, chk_amac, "CompactBdiArena Mode 6/7 AMAC parity mismatch");
+
+    // 3. Verify `write_latencies_ns` ring-buffer cap prevents unbounded RAM growth!
+    let ring_pid = pool.alloc_page_in_shard(0, &[0u8; PAGE_SIZE]);
+    let mut tiny_mut = [0u8; PAGE_SIZE];
+    let total_writes = MAX_WRITE_LATENCY_SAMPLES_PER_SHARD * 3 + 137;
+    for w in 0..total_writes {
+        tiny_mut[0..8].copy_from_slice(&(w as u64).to_le_bytes());
+        assert!(pool.write_page(ring_pid, &tiny_mut));
+    }
+    let samples = pool.write_latency_samples_ns();
+    assert_eq!(
+        samples.len(),
+        MAX_WRITE_LATENCY_SAMPLES_PER_SHARD,
+        "write_latencies_ns must be strictly capped at {MAX_WRITE_LATENCY_SAMPLES_PER_SHARD}"
+    );
+    assert_eq!(pool.metrics().write_ops, total_writes as u64);
+
+    // 4. Edge cases: empty CompactBdiArena (0 pages) and out-of-bounds PageId on ConcurrentRamPool
+    let empty_arena = CompactBdiArena::from_pages(&[]);
+    assert_eq!(empty_arena.logical_pages(), 0);
+    assert_eq!(empty_arena.physical_bytes(), 0);
+    assert!(empty_arena.is_2m_aligned());
+    assert_eq!(chase_amac_prefetched::<8>(&empty_arena, &[0], 16).0, 0);
+    assert_eq!(chase_serial_arena(&empty_arena, &[0], 16).0, 0);
+
+    let bogus_pid = ConcurrentRamPool::encode_page_id(7, PageId(999_999));
+    assert!(pool.read_u64(bogus_pid, 0).is_none());
+    assert!(pool.read_cache_line(bogus_pid, 0).is_none());
+    assert!(pool.read_page(bogus_pid).is_none());
+    assert!(!pool.write_page(bogus_pid, &tiny_mut));
+    assert!(pool.resolve_allocated_ordinal(999_999).is_none());
+
+    // 5. Concurrent directory linearizability race test:
+    //    4 writer threads rapidly call `alloc_page` across chunk boundaries while 4 reader threads
+    //    continuously poll `0..pool.allocated_page_count()` -> `resolve_allocated_ordinal` MUST NEVER return `None`!
+    let race_pool = ConcurrentRamPool::new();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|s| {
+        for w_tid in 0..4usize {
+            let p_ref = &race_pool;
+            let tpls_ref = &templates;
+            let done_ref = &done;
+            s.spawn(move || {
+                for i in 0..512usize {
+                    let _ = p_ref.alloc_page(&tpls_ref[(w_tid + i) & 3]);
+                }
+                if w_tid == 3 {
+                    done_ref.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
+        for _ in 0..4usize {
+            let p_ref = &race_pool;
+            let done_ref = &done;
+            s.spawn(move || {
+                while !done_ref.load(std::sync::atomic::Ordering::Acquire) {
+                    let n = p_ref.allocated_page_count();
+                    if n > 0 {
+                        let probe = n - 1;
+                        assert!(
+                            p_ref.resolve_allocated_ordinal(probe).is_some(),
+                            "linearizability violation: ordinal {probe} < count {n} resolved to None!"
+                        );
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(race_pool.allocated_page_count(), 2048);
+
+    // 6. Verify `encode_page_id` guards against 26-bit shard-local PageId truncation overflow
+    let overflow_res = std::panic::catch_unwind(|| {
+        let _ = ConcurrentRamPool::encode_page_id(0, PageId(1u32 << 26));
+    });
+    assert!(overflow_res.is_err(), "encode_page_id must reject >= 2^26 shard-local PageId");
+
+    // 7. Verify `CompactBdiArena::from_pool` does NOT pollute `VirtualRamPool`'s CLOCK eviction state
+    let mut ev_pool = VirtualRamPool::new();
+    let p_a = ev_pool.alloc_page(&make_bdi_compressible_page(1));
+    let p_b = ev_pool.alloc_page(&make_bdi_compressible_page(2));
+    assert!(ev_pool.read_u64(p_a, 0).is_some()); // p_a is HOT, p_b is COLD
+    let _snap = CompactBdiArena::from_pool(&ev_pool);
+    let evicted = ev_pool.evict_coldest_pages(1);
+    assert_eq!(evicted[0].0, p_b, "from_pool snapshot must not clobber CLOCK eviction order");
+}

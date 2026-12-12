@@ -11,6 +11,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+hyperram_simd = { path = "../hyperram-simd" }
 
 [lints]
 workspace = true

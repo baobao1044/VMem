@@ -9,7 +9,8 @@ pub mod superblock;
 pub use classifier::{MidasClassifier, StreamTemp};
 pub use learned_index::{LearnedIndex, LearnedSegment};
 pub use superblock::{
-    FileManifestEntry, StoreStats, StoredChunkMeta, SuperblockStore, SUPERBLOCK_SIZE,
+    read_exact_at, FileManifestEntry, StoreStats, StoredChunkMeta, SuperblockFileReader,
+    SuperblockStore, SuperblockStreamWriter, SUPERBLOCK_SIZE,
 };
 
 #[cfg(test)]
@@ -354,5 +355,289 @@ mod tests {
         assert_eq!(merged_loaded.get_chunk(0).unwrap().1, p0.as_slice());
         assert_eq!(merged_loaded.get_chunk(1).unwrap().1, p1.as_slice());
         assert_eq!(merged_loaded.files().len(), 2);
+    }
+
+    #[test]
+    fn test_learned_index_serialization_and_corrupt_rejection() {
+        let mut entries = Vec::with_capacity(4000);
+        let mut off = 16u64;
+        for id in 0..4000u32 {
+            let cid = if id < 3990 { id } else { id * 17 + 100_000 };
+            entries.push((cid, off));
+            off += 4096 + ((id % 5) as u64) * 7;
+        }
+        let idx = LearnedIndex::build(&entries, 64);
+        let bytes = idx.to_bytes();
+        assert_eq!(bytes.len(), idx.serialized_bytes());
+
+        let restored = LearnedIndex::from_bytes(&bytes).expect("LearnedIndex::from_bytes");
+        assert_eq!(restored.segment_count(), idx.segment_count());
+        assert_eq!(restored.entry_count(), idx.entry_count());
+        for &(cid, expected) in &entries {
+            assert_eq!(restored.lookup(cid), Some(expected));
+        }
+        assert_eq!(restored.lookup(3995), None);
+
+        // Corrupt magic and truncated payload must fail cleanly
+        let mut bad = bytes.clone();
+        bad[0] ^= 0xFF;
+        assert!(LearnedIndex::from_bytes(&bad).is_err());
+        assert!(LearnedIndex::from_bytes(&bytes[..bytes.len() - 3]).is_err());
+
+        // Extreme error_bound > i32::MAX as u32 and duplicate IDs must not wrap i32 residuals or fail deserialization!
+        let extreme_entries = [
+            (0u32, 0u64),
+            (1, 3_000_000_000),
+            (1, 3_200_000_000),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+        ];
+        let ext_idx = LearnedIndex::build(&extreme_entries, u32::MAX);
+        assert_eq!(ext_idx.lookup(1), Some(3_200_000_000));
+        let ext_restored = LearnedIndex::from_bytes(&ext_idx.to_bytes()).expect("from_bytes with dup/u32::MAX");
+        assert_eq!(ext_restored.lookup(1), Some(3_200_000_000));
+    }
+
+    #[test]
+    fn test_streaming_writer_ioring_and_o1_mount_positioned_file_reader() {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let stream_path = tmp_dir.join(format!("midas_v5_stream_{pid}.fls"));
+        let empty_path = tmp_dir.join(format!("midas_v5_empty_{pid}.fls"));
+
+        // 1. Empty container roundtrip through StreamWriter -> FileReader & SuperblockStore
+        {
+            let empty_writer = SuperblockStreamWriter::create(&empty_path).unwrap();
+            let (empty_len, empty_stats) = empty_writer.finish().unwrap();
+            assert_eq!(empty_stats.superblocks_written, 0);
+            assert!(empty_len > 64);
+            let empty_reader = SuperblockFileReader::open(&empty_path).unwrap();
+            assert_eq!(empty_reader.chunk_count(), 0);
+            assert_eq!(empty_reader.read_chunk(0).unwrap(), None);
+            assert!(empty_reader.read_manifest().unwrap().is_empty());
+            let empty_loaded = SuperblockStore::load_from_file(&empty_path).unwrap();
+            assert!(empty_loaded.files().is_empty());
+            let _ = std::fs::remove_file(&empty_path);
+        }
+
+        // 2. Multi-superblock multi-stream write (> 10 MiB across 4 streams) verifying <= 16 MiB ring RAM
+        //    AND bit-for-bit container equivalence with in-memory SuperblockStore!
+        let mut writer = SuperblockStreamWriter::create(&stream_path).unwrap();
+        let backend = writer.io_backend_name();
+        let mut mem_store = SuperblockStore::new();
+
+        let num_chunks = 2600u32; // 2600 * 4096 B = ~10.65 MiB -> 6+ superblocks flushed across streams
+        for cid in 0..num_chunks {
+            let stream = match cid % 8 {
+                0 => StreamTemp::HotMetadata,
+                1 => StreamTemp::WarmMutable,
+                2 => StreamTemp::CoolData,
+                _ => StreamTemp::ColdArchive,
+            };
+            let mut payload = vec![0u8; 4096];
+            for (k, slot) in payload.chunks_exact_mut(4).enumerate() {
+                let v = cid.wrapping_mul(0x9E37_79B9).wrapping_add(k as u32);
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
+            let meta = StoredChunkMeta {
+                chunk_id: cid,
+                sha256: test_sha256_stub(cid),
+                kind_tag: (cid % 4) as u8,
+                base_id: cid / 2,
+                original_len: 4096,
+                payload_len: 4096,
+                stream,
+            };
+            let off_w = writer.put_chunk(meta.clone(), &payload).unwrap();
+            let off_m = mem_store.put_chunk(meta, &payload);
+            assert_eq!(off_w, off_m);
+            assert!(
+                writer.buffered_superblock_ram_bytes() <= 16 * 1024 * 1024,
+                "writer superblock ring exceeded 16 MiB: {}",
+                writer.buffered_superblock_ram_bytes()
+            );
+        }
+        writer.add_file_entry(FileManifestEntry {
+            relative_path: "swap_bundle.bin".to_string(),
+            size: (num_chunks as u64) * 4096,
+            chunk_ids: (0..num_chunks).collect(),
+        });
+        mem_store.add_file_entry(FileManifestEntry {
+            relative_path: "swap_bundle.bin".to_string(),
+            size: (num_chunks as u64) * 4096,
+            chunk_ids: (0..num_chunks).collect(),
+        });
+
+        let (written_bytes, stream_stats) = writer.finish().unwrap();
+        let expected_container = mem_store.finalize_to_bytes();
+        assert_eq!(written_bytes, expected_container.len() as u64);
+        assert_eq!(stream_stats, mem_store.stats());
+
+        let disk_bytes = std::fs::read(&stream_path).unwrap();
+        assert_eq!(
+            disk_bytes, expected_container,
+            "SuperblockStreamWriter ({backend}) output diverged from SuperblockStore!"
+        );
+
+        // 3. O(M) < 1 ms Positioned-I/O SuperblockFileReader mount & 4 KiB point lookups!
+        let t_mount = std::time::Instant::now();
+        let reader = SuperblockFileReader::open(&stream_path).expect("SuperblockFileReader::open");
+        let mount_us = t_mount.elapsed().as_secs_f64() * 1e6;
+        let mount_ram = reader.mount_ram_bytes();
+        println!(
+            "[SuperblockFileReader] backend={backend}, container={:.2} MiB, mount_time={:.1} us, mount_ram={} B (LearnedIndex segments={})",
+            written_bytes as f64 / (1024.0 * 1024.0),
+            mount_us,
+            mount_ram,
+            reader.learned_index().segment_count()
+        );
+        assert!(
+            mount_ram < 64 * 1024,
+            "expected compact O(M) mount RAM << container size, got {mount_ram} B"
+        );
+        assert_eq!(reader.chunk_count(), num_chunks as usize);
+        assert_eq!(reader.read_chunk(num_chunks + 99).unwrap(), None);
+
+        // Spot-check random 4 KiB chunks via positioned read
+        for &probe_cid in &[0u32, 1, 7, 137, 1024, 2048, num_chunks - 1] {
+            let (meta, payload) = reader
+                .read_chunk(probe_cid)
+                .unwrap()
+                .expect("chunk must exist");
+            assert_eq!(meta.chunk_id, probe_cid);
+            assert_eq!(meta.sha256, test_sha256_stub(probe_cid));
+            let (_, expected_slice) = mem_store.get_chunk(probe_cid).unwrap();
+            assert_eq!(payload.as_slice(), expected_slice);
+        }
+
+        // 4. Flip 1 bit inside chunk 1024's payload on disk -> positioned read of chunk 1024 MUST detect checksum mismatch,
+        //    while untouched chunk 0 continues to read cleanly!
+        let c1024_off = reader.lookup_offset(1024).unwrap() as usize;
+        drop(reader);
+        let mut tampered = disk_bytes;
+        tampered[c1024_off + 19] ^= 0x80;
+        std::fs::write(&stream_path, &tampered).unwrap();
+
+        let tampered_reader = SuperblockFileReader::open(&stream_path).unwrap();
+        assert!(tampered_reader.read_chunk(0).unwrap().is_some());
+        let err = tampered_reader.read_chunk(1024).unwrap_err();
+        assert!(
+            err.contains("checksum mismatch"),
+            "expected per-chunk checksum mismatch, got: {err}"
+        );
+        drop(tampered_reader);
+
+        let _ = std::fs::remove_file(&stream_path);
+
+        // 5. Test unbuffered Direct-DMA (`create_unbuffered`), duplicate chunk_id overwrite in StreamWriter,
+        //    oversized > 2 MiB spanned chunk mixed with 2 MiB IoRing writes, early drop safety,
+        //    and unfinalized `SuperblockStore::lookup_chunk_offset`!
+        let direct_path = tmp_dir.join(format!("midas_v5_direct_{pid}.fls"));
+        let drop_path = tmp_dir.join(format!("midas_v5_early_drop_{pid}.fls"));
+        {
+            let mut drop_w = SuperblockStreamWriter::create_unbuffered(&drop_path).unwrap();
+            let p4k = vec![0x77u8; 4096];
+            for cid in 0..600u32 {
+                drop_w
+                    .put_chunk(
+                        StoredChunkMeta {
+                            chunk_id: cid,
+                            sha256: test_sha256_stub(cid),
+                            kind_tag: 0,
+                            base_id: 0,
+                            original_len: 4096,
+                            payload_len: 4096,
+                            stream: StreamTemp::ColdArchive,
+                        },
+                        &p4k,
+                    )
+                    .unwrap();
+            }
+            // Drop `drop_w` without calling `finish()` while 2 MiB IoRing DMA is in flight!
+        }
+        let _ = std::fs::remove_file(&drop_path);
+
+        {
+            let mut dw = SuperblockStreamWriter::create_unbuffered(&direct_path).unwrap();
+            let d_backend = dw.io_backend_name();
+            println!(
+                "[SuperblockStreamWriter Direct] backend={d_backend}, unbuffered_direct={}",
+                dw.is_unbuffered_direct()
+            );
+            let mut ms = SuperblockStore::new();
+
+            // Write chunk 0 (v1), overwrite chunk 0 (v2), write an oversized 2.5 MiB chunk 1, and 520 x 4KB chunks!
+            let v1 = vec![0x11u8; 4096];
+            let v2 = vec![0x22u8; 4096];
+            let m0_v1 = StoredChunkMeta {
+                chunk_id: 0,
+                sha256: test_sha256_stub(100),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: 4096,
+                payload_len: 4096,
+                stream: StreamTemp::WarmMutable,
+            };
+            let m0_v2 = StoredChunkMeta {
+                chunk_id: 0,
+                sha256: test_sha256_stub(200),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: 4096,
+                payload_len: 4096,
+                stream: StreamTemp::WarmMutable,
+            };
+            dw.put_chunk(m0_v1.clone(), &v1).unwrap();
+            ms.put_chunk(m0_v1, &v1);
+            let off_v2 = dw.put_chunk(m0_v2.clone(), &v2).unwrap();
+            let off_v2_m = ms.put_chunk(m0_v2, &v2);
+            assert_eq!(off_v2, off_v2_m);
+            // Unfinalized `lookup_chunk_offset` must reflect latest pending overwrite!
+            assert_eq!(ms.lookup_chunk_offset(0), Some(off_v2_m));
+
+            let big_payload = vec![0xCCu8; 2 * 1024 * 1024 + 512 * 1024];
+            let m_big = StoredChunkMeta {
+                chunk_id: 1,
+                sha256: test_sha256_stub(1),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: big_payload.len() as u32,
+                payload_len: big_payload.len() as u32,
+                stream: StreamTemp::ColdArchive,
+            };
+            dw.put_chunk(m_big.clone(), &big_payload).unwrap();
+            ms.put_chunk(m_big, &big_payload);
+
+            for cid in 2..530u32 {
+                let p = vec![(cid & 0xFF) as u8; 4096];
+                let m = StoredChunkMeta {
+                    chunk_id: cid,
+                    sha256: test_sha256_stub(cid),
+                    kind_tag: 0,
+                    base_id: 0,
+                    original_len: 4096,
+                    payload_len: 4096,
+                    stream: StreamTemp::ColdArchive,
+                };
+                dw.put_chunk(m.clone(), &p).unwrap();
+                ms.put_chunk(m, &p);
+                assert!(dw.buffered_superblock_ram_bytes() <= 16 * 1024 * 1024);
+            }
+
+            let (d_len, _) = dw.finish().unwrap();
+            let m_bytes = ms.finalize_to_bytes();
+            assert_eq!(d_len, m_bytes.len() as u64);
+            assert_eq!(std::fs::read(&direct_path).unwrap(), m_bytes);
+
+            let dr = SuperblockFileReader::open(&direct_path).expect("open direct_path");
+            assert_eq!(dr.read_chunk(0).unwrap().unwrap().1, v2);
+            assert_eq!(dr.read_chunk(1).unwrap().unwrap().1.len(), big_payload.len());
+            let dl = SuperblockStore::load_from_file(&direct_path).expect("load direct_path");
+            assert_eq!(dl.get_chunk(0).unwrap().1, v2.as_slice());
+            drop(dr);
+            let _ = std::fs::remove_file(&direct_path);
+        }
     }
 }

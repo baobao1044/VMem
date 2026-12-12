@@ -520,6 +520,95 @@ pub fn estimate_q4_kv_compute_headroom_mib(shards: &[GgufFile], ctx_tokens: usiz
     base_mib + extra_toks * per_tok_mib
 }
 
+/// Resolves a named tensor across a single or multi-shard `&[GgufFile]` slice.
+pub fn find_tensor_across_shards<'a>(
+    shards: &'a [GgufFile],
+    name: &str,
+) -> Option<(&'a GgufFile, &'a GgufTensorInfo)> {
+    for sh in shards {
+        if let Some(info) = sh.tensor(name) {
+            return Some((sh, info));
+        }
+    }
+    None
+}
+
+/// Exact 0-1 Knapsack solver over heterogeneous per-block MoE byte sizes:
+/// Finds the subset of MoE blocks maximizing GPU-resident MoE bytes within `gpu_moe_budget_bytes`,
+/// returning `(cpu_spilled_block_ids_sorted, packed_gpu_moe_bytes)`.
+pub fn solve_knapsack_moe_placement(
+    moe_per_blk: &BTreeMap<usize, u64>,
+    gpu_moe_budget_bytes: u64,
+) -> (Vec<usize>, u64) {
+    let items: Vec<(usize, u64)> = moe_per_blk.iter().map(|(&bid, &sz)| (bid, sz)).collect();
+    if items.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let total_moe: u64 = items.iter().map(|&(_, sz)| sz).sum();
+    if total_moe <= gpu_moe_budget_bytes {
+        return (Vec::new(), total_moe);
+    }
+    if gpu_moe_budget_bytes == 0 {
+        return (items.into_iter().map(|(bid, _)| bid).collect(), 0);
+    }
+
+    // Discretize capacity into <= 8,192 conservative upper-bound units (`div_ceil(unit)`) so any
+    // feasible DP state is guaranteed `<= gpu_moe_budget_bytes` to the exact byte!
+    let unit = (gpu_moe_budget_bytes / 8192).max(65_536);
+    let cap_u = (gpu_moe_budget_bytes / unit) as usize;
+    let n = items.len();
+    let weights_u: Vec<usize> = items
+        .iter()
+        .map(|&(_, sz)| sz.div_ceil(unit) as usize)
+        .collect();
+
+    let stride = cap_u + 1;
+    let mut dp = vec![0u64; stride];
+    let mut take = vec![false; n * stride];
+
+    for i in 0..n {
+        let wu = weights_u[i];
+        let val = items[i].1;
+        if wu <= cap_u {
+            for w in (wu..=cap_u).rev() {
+                let cand = dp[w - wu] + val;
+                if cand > dp[w] {
+                    dp[w] = cand;
+                    take[i * stride + w] = true;
+                }
+            }
+        }
+    }
+
+    let mut cur_w = 0usize;
+    let mut best_val = 0u64;
+    for (w, &v) in dp.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            cur_w = w;
+        }
+    }
+
+    let mut on_gpu = vec![false; n];
+    for i in (0..n).rev() {
+        if take[i * stride + cur_w] {
+            on_gpu[i] = true;
+            cur_w -= weights_u[i];
+        }
+    }
+
+    let mut spilled_bids = Vec::new();
+    let mut exact_gpu_bytes = 0u64;
+    for (i, &(bid, sz)) in items.iter().enumerate() {
+        if on_gpu[i] && exact_gpu_bytes + sz <= gpu_moe_budget_bytes {
+            exact_gpu_bytes += sz;
+        } else {
+            spilled_bids.push(bid);
+        }
+    }
+    (spilled_bids, exact_gpu_bytes)
+}
+
 /// Analytical 3-Tier (`VRAM <-> Locked Host RAM CPU-MoE <-> SSD Lazy Engram`) Memory Placement Plan.
 #[derive(Debug, Clone)]
 pub struct ThreeTierPlacementPlan {
@@ -534,6 +623,17 @@ pub struct ThreeTierPlacementPlan {
     pub predicted_vram_weights_gib: f64,
     pub predicted_cpu_moe_ram_gib: f64,
     pub fits_without_oom: bool,
+    /// True when trailing Multi-Token Prediction (`blk.40` `--spec-type draft-mtp`) weights were budgeted.
+    pub mtp_head_included: bool,
+    pub mtp_non_moe_mib: f64,
+    pub mtp_moe_mib: f64,
+    /// Optional `-ot` override pinning `blk.40` MoE experts to CPU (`^blk\.40\..*_exps\.=CPU_REPACK` or `=CPU`)
+    /// so enabling `--spec-type draft-mtp` NEVER overflows GPU VRAM!
+    pub mtp_cpu_moe_override: Option<String>,
+    /// Optional 0-1 Knapsack `-ot` override (`^blk\.(...)\..*_exps\.=CPU`) when heterogeneous MoE block sizes
+    /// pack strictly more MoE weights onto GPU VRAM than contiguous prefix `-ncmoe`.
+    pub knapsack_cpu_moe_override: Option<String>,
+    pub knapsack_extra_vram_moe_mib: f64,
 }
 
 /// Computes the exact `-ncmoe` 3-tier split across GPU VRAM, Locked Host RAM (`-lm dio` CPU-MoE),
@@ -544,25 +644,107 @@ pub fn solve_three_tier_split(
     kv_and_compute_headroom_mib: f64,
     host_ram_budget_mib: f64,
 ) -> ThreeTierPlacementPlan {
+    solve_three_tier_split_with_options(
+        shards,
+        vram_budget_mib,
+        kv_and_compute_headroom_mib,
+        host_ram_budget_mib,
+        false,
+    )
+}
+
+/// MTP-aware & 0-1 Knapsack-coupled 3-tier memory solver:
+/// - When `include_mtp == false`, skips trailing `qwen4exp` MTP block (`blk.40` when `block_count > 40`).
+/// - When `include_mtp == true` (`--spec-type draft-mtp`), budgets `blk.40`'s non-MoE draft head into
+///   GPU VRAM and either fits `blk.40`'s MoE experts in remaining VRAM slack or pins `blk.40.*_exps.`
+///   onto Host CPU RAM (`mtp_cpu_moe_override`) so `--spec-type draft-mtp` NEVER triggers CUDA OOM!
+pub fn solve_three_tier_split_with_options(
+    shards: &[GgufFile],
+    vram_budget_mib: f64,
+    kv_and_compute_headroom_mib: f64,
+    host_ram_budget_mib: f64,
+    include_mtp: bool,
+) -> ThreeTierPlacementPlan {
     let mut total_bytes = 0u64;
     let mut engram_bytes = 0u64;
     let mut cpu_fixed_bytes = 0u64;
     let mut non_moe_bytes = 0u64;
     let mut moe_per_blk: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut mtp_non_moe_bytes = 0u64;
+    let mut mtp_moe_bytes = 0u64;
+    let mut mtp_moe_repackable = true;
 
-    // Detect `qwen4exp` trailing Multi-Token Prediction (MTP) block (`blk.40` when `block_count == 41`),
-    // which standard autoregressive inference skips (`load_mtp = false`).
-    let skipped_mtp_blk: Option<usize> = shards.first().and_then(|sh0| {
+    let trailing_mtp_blk: Option<usize> = shards.first().and_then(|sh0| {
         let arch = match sh0.metadata.get("general.architecture") {
             Some(GgufValue::Str(s)) => s.as_str(),
             _ => "",
         };
-        if arch == "qwen4exp" {
-            if let Some(GgufValue::U64(bc)) = sh0.metadata.get("qwen4exp.block_count") {
-                if *bc > 40 {
-                    return Some((*bc - 1) as usize);
+        let meta_bc = sh0
+            .metadata
+            .get(&format!("{arch}.block_count"))
+            .and_then(|v| v.as_u64())
+            .map(|x| x as usize);
+        if let Some(bc) = meta_bc {
+            // `llama.cpp` MTP architectures (`qwen*`, `deepseek*`, or explicit `nextn_predict_layers > 0`)
+            // store trailing MTP heads either at `blk_id >= block_count` (e.g. `block_count = 40` + `blk.40.*`)
+            // or inside `qwen4exp.block_count = 41 > 40`.
+            let nextn = sh0
+                .metadata
+                .get(&format!("{arch}.nextn_predict_layers"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let is_mtp_arch = nextn > 0
+                || (bc >= 8 && (arch.starts_with("qwen") || arch.starts_with("deepseek")));
+            if is_mtp_arch {
+                let max_extra_blk = shards
+                    .iter()
+                    .flat_map(|s| s.tensors.iter())
+                    .filter_map(|t| {
+                        if t.name.starts_with("blk.") {
+                            t.name.split('.').nth(1)?.parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|&bid| bid >= bc)
+                    .max();
+                if max_extra_blk.is_some() {
+                    return max_extra_blk;
                 }
             }
+            if arch == "qwen4exp" && bc > 40 {
+                return Some(bc - 1);
+            }
+        }
+        // Also detect explicit `mtp.` / trailing MTP head tensors if present in other architectures
+        let has_mtp_tensor = shards.iter().any(|s| {
+            s.tensors
+                .iter()
+                .any(|t| t.name.contains(".eh_proj.") || t.name.contains("mtp"))
+        });
+        if has_mtp_tensor {
+            let max_blk_seen = shards
+                .iter()
+                .flat_map(|s| s.tensors.iter())
+                .filter_map(|t| {
+                    if t.name.starts_with("blk.")
+                        && (t.name.contains(".eh_proj.") || t.name.contains("mtp"))
+                    {
+                        t.name.split('.').nth(1)?.parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .max();
+            if max_blk_seen.is_some() {
+                return max_blk_seen;
+            }
+            return sh0
+                .metadata
+                .get(&format!("{arch}.block_count"))
+                .and_then(|v| v.as_u64())
+                .filter(|&bc| bc > 1)
+                .map(|bc| (bc - 1) as usize);
         }
         None
     });
@@ -575,13 +757,36 @@ pub fn solve_three_tier_split(
             } else {
                 None
             };
-            if skipped_mtp_blk.is_some() && blk_id == skipped_mtp_blk {
+            if trailing_mtp_blk.is_some() && blk_id == trailing_mtp_blk {
+                if include_mtp {
+                    if t.name.contains("_exps.") {
+                        mtp_moe_bytes += t.byte_len;
+                        if !matches!(
+                            t.ggml_type,
+                            GgmlType::Q4_0
+                                | GgmlType::Q4_1
+                                | GgmlType::Q5_0
+                                | GgmlType::Q5_1
+                                | GgmlType::Q4K
+                                | GgmlType::Q5K
+                                | GgmlType::Q6K
+                                | GgmlType::Q8_0
+                                | GgmlType::Q2K
+                                | GgmlType::Iq4Nl
+                                | GgmlType::Iq4Xs
+                                | GgmlType::Mxfp4
+                        ) {
+                            mtp_moe_repackable = false;
+                        }
+                    } else {
+                        mtp_non_moe_bytes += t.byte_len;
+                    }
+                }
                 continue;
             }
             if t.name.contains("per_layer_token_embd") || t.name.contains("engram") {
                 engram_bytes += t.byte_len;
             } else if t.name == "token_embd.weight" {
-                // `token_embd.weight` is always placed in Host CPU input buffer (`buft_list_input`), never GPU VRAM.
                 cpu_fixed_bytes += t.byte_len;
             } else if let Some(bid) = blk_id.filter(|_| t.name.contains("_exps.")) {
                 *moe_per_blk.entry(bid).or_insert(0) += t.byte_len;
@@ -589,6 +794,10 @@ pub fn solve_three_tier_split(
                 non_moe_bytes += t.byte_len;
             }
         }
+    }
+
+    if include_mtp {
+        non_moe_bytes += mtp_non_moe_bytes;
     }
 
     let gib = (1024.0_f64).powi(3);
@@ -602,15 +811,13 @@ pub fn solve_three_tier_split(
     };
 
     let usable_vram_mib = (vram_budget_mib - kv_and_compute_headroom_mib).max(0.0);
+    let usable_vram_bytes = (usable_vram_mib * mib) as u64;
     let max_ncmoe = moe_per_blk
         .keys()
         .next_back()
         .map(|&max_bid| max_bid + 1)
         .unwrap_or(0);
 
-    // Exact prefix-sum solver over individual `moe_per_blk` sizes (`bid < ncmoe` spilled to CPU,
-    // `bid >= ncmoe` + `non_moe_bytes` mapped to GPU), guaranteeing 1:1 byte parity with `-ncmoe`
-    // and `classify_shard1_tier_ranges` even on arbitrarily heterogeneous MoE block sizes!
     let mut recommended_ncmoe = max_ncmoe;
     let mut spilled_moe_bytes = moe_total_bytes;
     for candidate_ncmoe in 0..=max_ncmoe {
@@ -623,8 +830,40 @@ pub fn solve_three_tier_split(
         }
     }
 
-    let gpu_weights_bytes = non_moe_bytes + moe_total_bytes.saturating_sub(spilled_moe_bytes);
-    let spilled_moe_mib = spilled_moe_bytes as f64 / mib;
+    let mut gpu_weights_bytes = non_moe_bytes + moe_total_bytes.saturating_sub(spilled_moe_bytes);
+    let mut extra_cpu_mtp_moe_bytes = 0u64;
+    let mut mtp_cpu_moe_override = None;
+
+    if include_mtp && mtp_moe_bytes > 0 {
+        if let Some(mtp_bid) = trailing_mtp_blk {
+            if ((gpu_weights_bytes + mtp_moe_bytes) as f64 / mib) <= usable_vram_mib {
+                gpu_weights_bytes += mtp_moe_bytes;
+            } else {
+                // Pin `blk.40` MoE experts onto CPU so GPU VRAM never OOMs when `--spec-type draft-mtp` is enabled!
+                extra_cpu_mtp_moe_bytes = mtp_moe_bytes;
+                let target = if mtp_moe_repackable { "CPU_REPACK" } else { "CPU" };
+                mtp_cpu_moe_override = Some(format!("^blk\\.{mtp_bid}\\..*_exps\\.={target}"));
+            }
+        }
+    }
+
+    // Evaluate 0-1 Knapsack heterogeneous placement against contiguous `-ncmoe` prefix split
+    let prefix_gpu_moe_bytes = moe_total_bytes.saturating_sub(spilled_moe_bytes);
+    let gpu_moe_budget = usable_vram_bytes.saturating_sub(non_moe_bytes);
+    let (knap_spilled, knap_gpu_moe_bytes) =
+        solve_knapsack_moe_placement(&moe_per_blk, gpu_moe_budget);
+    let (knapsack_cpu_moe_override, knapsack_extra_vram_moe_mib) =
+        if knap_gpu_moe_bytes > prefix_gpu_moe_bytes && !knap_spilled.is_empty() {
+            let ids: Vec<String> = knap_spilled.iter().map(|b| b.to_string()).collect();
+            (
+                Some(format!("^blk\\.({})\\..*_exps\\.=CPU", ids.join("|"))),
+                (knap_gpu_moe_bytes - prefix_gpu_moe_bytes) as f64 / mib,
+            )
+        } else {
+            (None, 0.0)
+        };
+
+    let spilled_moe_mib = (spilled_moe_bytes + extra_cpu_mtp_moe_bytes) as f64 / mib;
     let cpu_total_mib = spilled_moe_mib + (cpu_fixed_bytes as f64 / mib);
     let vram_weights_mib = gpu_weights_bytes as f64 / mib;
     let fits_without_oom =
@@ -634,7 +873,9 @@ pub fn solve_three_tier_split(
         total_disk_gib: total_bytes as f64 / gib,
         active_non_moe_gib: non_moe_bytes as f64 / gib,
         cpu_fixed_input_gib: cpu_fixed_bytes as f64 / gib,
-        total_routed_moe_gib: moe_total_bytes as f64 / gib,
+        total_routed_moe_gib: (moe_total_bytes + if include_mtp { mtp_moe_bytes } else { 0 })
+            as f64
+            / gib,
         engram_ple_ssd_gib: engram_bytes as f64 / gib,
         moe_block_count: n_blks,
         avg_moe_block_mib: avg_moe_mib,
@@ -642,6 +883,12 @@ pub fn solve_three_tier_split(
         predicted_vram_weights_gib: vram_weights_mib / 1024.0,
         predicted_cpu_moe_ram_gib: cpu_total_mib / 1024.0,
         fits_without_oom,
+        mtp_head_included: include_mtp && (mtp_non_moe_bytes + mtp_moe_bytes) > 0,
+        mtp_non_moe_mib: mtp_non_moe_bytes as f64 / mib,
+        mtp_moe_mib: mtp_moe_bytes as f64 / mib,
+        mtp_cpu_moe_override,
+        knapsack_cpu_moe_override,
+        knapsack_extra_vram_moe_mib,
     }
 }
 
@@ -652,11 +899,14 @@ pub struct GgufBuilder {
 }
 
 enum GgufBuilderVal {
+    Bool(bool),
     U32(u32),
     U64(u64),
     F32(f32),
     Str(String),
     U64Arr(Vec<u64>),
+    I32Arr(Vec<i32>),
+    StrArr(Vec<String>),
 }
 
 impl Default for GgufBuilder {
@@ -671,6 +921,10 @@ impl GgufBuilder {
             kvs: Vec::new(),
             tensors: Vec::new(),
         }
+    }
+
+    pub fn add_bool(&mut self, k: &str, v: bool) {
+        self.kvs.push((k.to_string(), GgufBuilderVal::Bool(v)));
     }
 
     pub fn add_str(&mut self, k: &str, v: &str) {
@@ -691,6 +945,14 @@ impl GgufBuilder {
 
     pub fn add_u64_array(&mut self, k: &str, v: Vec<u64>) {
         self.kvs.push((k.to_string(), GgufBuilderVal::U64Arr(v)));
+    }
+
+    pub fn add_i32_array(&mut self, k: &str, v: Vec<i32>) {
+        self.kvs.push((k.to_string(), GgufBuilderVal::I32Arr(v)));
+    }
+
+    pub fn add_str_array(&mut self, k: &str, v: Vec<String>) {
+        self.kvs.push((k.to_string(), GgufBuilderVal::StrArr(v)));
     }
 
     pub fn add_tensor(&mut self, name: &str, dims: Vec<u64>, ggml_type: GgmlType, bytes: Vec<u8>) {
@@ -717,6 +979,10 @@ impl GgufBuilder {
         for (k, v) in &self.kvs {
             write_gguf_str(&mut out, k);
             match v {
+                GgufBuilderVal::Bool(b) => {
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.push(if *b { 1u8 } else { 0u8 });
+                }
                 GgufBuilderVal::U32(x) => {
                     out.extend_from_slice(&4u32.to_le_bytes());
                     out.extend_from_slice(&x.to_le_bytes());
@@ -739,6 +1005,22 @@ impl GgufBuilder {
                     out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
                     for &x in arr {
                         out.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                GgufBuilderVal::I32Arr(arr) => {
+                    out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+                    out.extend_from_slice(&5u32.to_le_bytes()); // INT32
+                    out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for &x in arr {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                GgufBuilderVal::StrArr(arr) => {
+                    out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+                    out.extend_from_slice(&8u32.to_le_bytes()); // STRING
+                    out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for s in arr {
+                        write_gguf_str(&mut out, s);
                     }
                 }
             }

@@ -23,13 +23,15 @@
 //!   sparse additive `(u16_idx, u32_extra_delta)` outlier patching.
 
 pub mod kernels;
+pub mod pool;
 pub mod varpfor;
 
 pub use kernels::{
     alu_cost_bias, max_packed_value, packed_block_bytes, select_optimal_width, CANDIDATE_WIDTHS,
     VARPFOR_BLOCK_LEN,
 };
-pub use varpfor::{VarPforBlockMeta, VarWidthPforColumn};
+pub use pool::{global_pool, SpinParkPool, MAX_POOL_THREADS};
+pub use varpfor::{BlockMaskKind, SlopeBlockMeta, VarPforBlockMeta, VarWidthPforColumn};
 
 #[cfg(test)]
 mod tests;

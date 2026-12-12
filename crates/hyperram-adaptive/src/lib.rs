@@ -21,11 +21,17 @@ pub mod calibrate;
 pub mod controller;
 pub mod cost_model;
 
-pub use calibrate::HardwareCostParams;
-pub use controller::{AdaptiveBlockController, EpochDecision};
+pub use calibrate::{HardwareCostParams, HardwareCostParamsV5};
+pub use controller::{
+    AdaptiveBlockController, EpochDecision, HeteroBlockController, HeteroBlockDecision,
+    EMERGENCY_RAM_PRESSURE_THRESHOLD,
+};
 pub use cost_model::{
-    candidate_codecs_for_profile, estimate_codec_cost, estimate_migration_cost_ns, rank_codecs,
-    CodecKind, CostEstimate, DataProfile, WorkloadWindow,
+    candidate_codecs_for_profile, candidate_codecs_for_profile_v5, estimate_codec_cost,
+    estimate_codec_cost_v5, estimate_hetero_cost, estimate_migration_cost_ns,
+    estimate_physical_bytes, estimate_physical_bytes_v5, is_codec_lossless, rank_codecs,
+    rank_codecs_v5, rank_hetero_pareto, CodecKind, CostEstimate, DataProfile, DataProfileV5,
+    HeteroCostEstimate, HeteroDevice, HeteroObjective, WorkloadWindow,
 };
 
 #[cfg(test)]

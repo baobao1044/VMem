@@ -2,6 +2,8 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
+use std::collections::HashMap;
+
 const SECRET0: u64 = 0xa076_1d64_78bd_642f;
 const SECRET1: u64 = 0xe703_7ed1_a0b4_28db;
 const SECRET2: u64 = 0x8ebc_6af0_9c88_c6e3;
@@ -86,6 +88,286 @@ pub fn fast_hash64(data: &[u8]) -> u64 {
     )
 }
 
+/// Scalar reference for `simd_checksum64` (4-lane 64-bit vector polynomial accumulator).
+pub fn simd_checksum64_scalar(data: &[u8]) -> u64 {
+    let mut acc = [
+        0x243F_6A88_85A3_08D3u64 ^ (data.len() as u64),
+        0x1319_8A2E_0370_7344u64,
+        0xA409_3822_299F_31D0u64,
+        0x082E_FA98_EC4E_6C89u64,
+    ];
+    let mut i = 0usize;
+    while i + 32 <= data.len() {
+        for lane in 0..4 {
+            let w = read_u64_le(&data[i + lane * 8..]);
+            let mixed = acc[lane].wrapping_add(w);
+            acc[lane] = (mixed << 19) | (mixed >> 45);
+            acc[lane] ^= w.wrapping_shr(29);
+        }
+        i += 32;
+    }
+    let mut h = mum(acc[0] ^ SECRET0, acc[1] ^ SECRET1) ^ mum(acc[2] ^ SECRET2, acc[3] ^ SECRET3);
+    while i + 8 <= data.len() {
+        h = mum(h ^ read_u64_le(&data[i..]), SECRET1);
+        i += 8;
+    }
+    let mut tail = 0u64;
+    let mut shift = 0u32;
+    while i < data.len() {
+        tail |= (data[i] as u64) << shift;
+        shift += 8;
+        i += 1;
+    }
+    mum(h ^ tail ^ (data.len() as u64), SECRET2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn simd_checksum64_avx2(data: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+
+    let mut acc = _mm256_set_epi64x(
+        0x082E_FA98_EC4E_6C89u64 as i64,
+        0xA409_3822_299F_31D0u64 as i64,
+        0x1319_8A2E_0370_7344u64 as i64,
+        (0x243F_6A88_85A3_08D3u64 ^ (data.len() as u64)) as i64,
+    );
+    let ptr = data.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= data.len() {
+        let w = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let mixed = _mm256_add_epi64(acc, w);
+        let rot = _mm256_or_si256(_mm256_slli_epi64(mixed, 19), _mm256_srli_epi64(mixed, 45));
+        acc = _mm256_xor_si256(rot, _mm256_srli_epi64(w, 29));
+        i += 32;
+    }
+    let mut lanes = [0u64; 4];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+
+    let mut h = mum(lanes[0] ^ SECRET0, lanes[1] ^ SECRET1)
+        ^ mum(lanes[2] ^ SECRET2, lanes[3] ^ SECRET3);
+    while i + 8 <= data.len() {
+        h = mum(h ^ read_u64_le(&data[i..]), SECRET1);
+        i += 8;
+    }
+    let mut tail = 0u64;
+    let mut shift = 0u32;
+    while i < data.len() {
+        tail |= (data[i] as u64) << shift;
+        shift += 8;
+        i += 1;
+    }
+    mum(h ^ tail ^ (data.len() as u64), SECRET2)
+}
+
+/// High-throughput 64-bit SIMD integrity checksum (`>25 GB/s` on AVX2, bit-identical to scalar).
+pub fn simd_checksum64(data: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { simd_checksum64_avx2(data) };
+        }
+    }
+    simd_checksum64_scalar(data)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CuckooSlot {
+    hash: u64,
+    chunk_id: u32,
+}
+
+impl CuckooSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        chunk_id: u32::MAX,
+    };
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.chunk_id == u32::MAX
+    }
+}
+
+/// 4-Way Set-Associative Cache-Line Cuckoo Table (`64` bytes = 1 cache line per bucket)
+/// mapping 64-bit chunk fingerprints (`fast_hash64`) to `chunk_id`.
+///
+/// Acts as a fast L1/L2-resident pre-gate in front of full 32-byte SHA-256 verification,
+/// with dynamic resizing and an exact overflow map guaranteeing 0% false negatives.
+#[derive(Debug, Clone)]
+pub struct CuckooDedupTable {
+    buckets: Vec<[CuckooSlot; 4]>,
+    mask: usize,
+    len: usize,
+    overflow: HashMap<u64, Vec<u32>>,
+}
+
+impl Default for CuckooDedupTable {
+    fn default() -> Self {
+        Self::with_capacity(4096)
+    }
+}
+
+impl CuckooDedupTable {
+    /// Creates a Cuckoo dedup index sized for `expected_entries` chunks.
+    pub fn with_capacity(expected_entries: usize) -> Self {
+        let raw_buckets = (expected_entries / 2).max(64).next_power_of_two();
+        Self {
+            buckets: vec![[CuckooSlot::EMPTY; 4]; raw_buckets],
+            mask: raw_buckets - 1,
+            len: 0,
+            overflow: HashMap::new(),
+        }
+    }
+
+    /// Number of entries currently stored in the table.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no entries have been inserted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn indices_for_mask(fast_hash: u64, mask: usize) -> (usize, usize) {
+        let i1 = (fast_hash as usize) & mask;
+        let alt = (fast_hash >> 32)
+            .wrapping_mul(0x5BD1_E995_9E37_79B9)
+            ^ fast_hash.rotate_right(17);
+        let i2 = (i1 ^ (((alt >> 12) as usize) | 1)) & mask;
+        (i1, i2)
+    }
+
+    /// Quickly tests whether `fast_hash` has EVER been inserted (`0%` false negatives).
+    #[inline]
+    pub fn may_contain(&self, fast_hash: u64) -> bool {
+        let (i1, i2) = Self::indices_for_mask(fast_hash, self.mask);
+        for s in &self.buckets[i1] {
+            if !s.is_empty() && s.hash == fast_hash {
+                return true;
+            }
+        }
+        for s in &self.buckets[i2] {
+            if !s.is_empty() && s.hash == fast_hash {
+                return true;
+            }
+        }
+        self.overflow.contains_key(&fast_hash)
+    }
+
+    /// Calls `verify_fn(candidate_chunk_id)` for every stored candidate matching `fast_hash`,
+    /// returning `Some(chunk_id)` if `verify_fn` confirms an exact match (e.g. SHA-256 equality).
+    #[inline]
+    pub fn find_verified<F>(&self, fast_hash: u64, mut verify_fn: F) -> Option<u32>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let (i1, i2) = Self::indices_for_mask(fast_hash, self.mask);
+        for s in &self.buckets[i1] {
+            if !s.is_empty() && s.hash == fast_hash && verify_fn(s.chunk_id) {
+                return Some(s.chunk_id);
+            }
+        }
+        if i2 != i1 {
+            for s in &self.buckets[i2] {
+                if !s.is_empty() && s.hash == fast_hash && verify_fn(s.chunk_id) {
+                    return Some(s.chunk_id);
+                }
+            }
+        }
+        if let Some(ov) = self.overflow.get(&fast_hash) {
+            for &cid in ov {
+                if verify_fn(cid) {
+                    return Some(cid);
+                }
+            }
+        }
+        None
+    }
+
+    /// Inserts `(fast_hash, chunk_id)` into the 4-way Cuckoo table.
+    pub fn insert(&mut self, fast_hash: u64, chunk_id: u32) {
+        assert_ne!(chunk_id, u32::MAX, "u32::MAX is reserved sentinel");
+        if (self.len + 1) * 4 >= self.buckets.len() * 4 * 3 {
+            self.grow();
+        }
+        self.len += 1;
+        self.insert_raw(CuckooSlot {
+            hash: fast_hash,
+            chunk_id,
+        });
+    }
+
+    fn insert_raw(&mut self, mut cur: CuckooSlot) {
+        let (i1, i2) = Self::indices_for_mask(cur.hash, self.mask);
+        for slot in &mut self.buckets[i1] {
+            if slot.is_empty() {
+                *slot = cur;
+                return;
+            }
+        }
+        for slot in &mut self.buckets[i2] {
+            if slot.is_empty() {
+                *slot = cur;
+                return;
+            }
+        }
+
+        let mut cur_idx = i1;
+        let mut rng = cur.hash ^ 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let victim_way = (rng as usize) & 3;
+            std::mem::swap(&mut self.buckets[cur_idx][victim_way], &mut cur);
+            let (a1, a2) = Self::indices_for_mask(cur.hash, self.mask);
+            cur_idx = if cur_idx == a1 { a2 } else { a1 };
+            for slot in &mut self.buckets[cur_idx] {
+                if slot.is_empty() {
+                    *slot = cur;
+                    return;
+                }
+            }
+        }
+
+        self.overflow
+            .entry(cur.hash)
+            .or_default()
+            .push(cur.chunk_id);
+    }
+
+    fn grow(&mut self) {
+        let new_bucket_count = (self.buckets.len() * 2).max(64);
+        let old_buckets = std::mem::replace(
+            &mut self.buckets,
+            vec![[CuckooSlot::EMPTY; 4]; new_bucket_count],
+        );
+        self.mask = new_bucket_count - 1;
+        let old_overflow = std::mem::take(&mut self.overflow);
+
+        for b in old_buckets {
+            for s in b {
+                if !s.is_empty() {
+                    self.insert_raw(s);
+                }
+            }
+        }
+        for (h, cids) in old_overflow {
+            for cid in cids {
+                self.insert_raw(CuckooSlot {
+                    hash: h,
+                    chunk_id: cid,
+                });
+            }
+        }
+    }
+}
+
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -153,7 +435,7 @@ const H0: [u32; 8] = [
 ];
 
 #[inline(always)]
-fn sha256_finish_tail(mut state: [u32; 8], tail: &[u8], total_len: usize) -> [u8; 32] {
+fn sha256_finish_tail(mut state: [u32; 8], tail: &[u8], total_len: u64) -> [u8; 32] {
     let mut offset = 0usize;
     while offset + 64 <= tail.len() {
         let block: &[u8; 64] = tail[offset..offset + 64].try_into().unwrap();
@@ -166,7 +448,7 @@ fn sha256_finish_tail(mut state: [u32; 8], tail: &[u8], total_len: usize) -> [u8
     pad[..rem].copy_from_slice(&tail[offset..]);
     pad[rem] = 0x80;
 
-    let total_bits = (total_len as u64).wrapping_mul(8);
+    let total_bits = total_len.wrapping_mul(8);
     let block_count = if rem < 56 { 1 } else { 2 };
     let len_offset = block_count * 64 - 8;
     pad[len_offset..len_offset + 8].copy_from_slice(&total_bits.to_be_bytes());
@@ -187,18 +469,17 @@ fn sha256_finish_tail(mut state: [u32; 8], tail: &[u8], total_len: usize) -> [u8
 
 /// Portable pure-Rust scalar FIPS 180-4 SHA-256 reference.
 pub fn sha256_scalar(data: &[u8]) -> [u8; 32] {
-    sha256_finish_tail(H0, data, data.len())
+    sha256_finish_tail(H0, data, data.len() as u64)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sha,sse4.1,ssse3")]
-unsafe fn sha256_shani(data: &[u8]) -> [u8; 32] {
+unsafe fn sha256_compress_blocks_shani(state: &mut [u32; 8], data: &[u8]) -> usize {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let mut state = H0;
     let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
     let mut abef = _mm_set_epi32(state[0] as i32, state[1] as i32, state[4] as i32, state[5] as i32);
     let mut cdgh = _mm_set_epi32(state[2] as i32, state[3] as i32, state[6] as i32, state[7] as i32);
@@ -280,13 +561,97 @@ unsafe fn sha256_shani(data: &[u8]) -> [u8; 32] {
     state[5] = _mm_extract_epi32(abef, 0) as u32;
     state[6] = _mm_extract_epi32(cdgh, 1) as u32;
     state[7] = _mm_extract_epi32(cdgh, 0) as u32;
-
-    sha256_finish_tail(state, &data[offset..], data.len())
+    offset
 }
 
-/// 8-Way Multi-Buffer AVX2 Vectorized FIPS 180-4 SHA-256: hashes 8 independent chunks in parallel
-/// across the 8 `u32` lanes of 256-bit `YMM` registers (`~4.5x-6x` faster per core on AVX2 CPUs
-/// lacking hardware `SHA-NI`, such as Intel Skylake / Kaby Lake).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sha,sse4.1,ssse3")]
+unsafe fn sha256_shani(data: &[u8]) -> [u8; 32] {
+    let mut state = H0;
+    let offset = sha256_compress_blocks_shani(&mut state, data);
+    sha256_finish_tail(state, &data[offset..], data.len() as u64)
+}
+
+/// Constant-RAM streaming FIPS 180-4 SHA-256 hasher (`SHA-NI` accelerated when available).
+#[derive(Debug, Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            state: H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            sha256_compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+
+        if data.len() >= 64 {
+            let consumed = 'blk: {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if std::is_x86_feature_detected!("sha")
+                        && std::is_x86_feature_detected!("sse4.1")
+                        && std::is_x86_feature_detected!("ssse3")
+                    {
+                        break 'blk unsafe { sha256_compress_blocks_shani(&mut self.state, data) };
+                    }
+                }
+                let mut off = 0usize;
+                while off + 64 <= data.len() {
+                    let block: &[u8; 64] = data[off..off + 64].try_into().unwrap();
+                    sha256_compress(&mut self.state, block);
+                    off += 64;
+                }
+                off
+            };
+            data = &data[consumed..];
+        }
+
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    #[inline]
+    pub fn finalize(self) -> [u8; 32] {
+        sha256_finish_tail(self.state, &self.buf[..self.buf_len], self.total_len)
+    }
+}
+
+/// 8-Way Multi-Buffer AVX2 Vectorized FIPS 180-4 SHA-256 with in-register 8x8 `YMM` matrix transpose.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn sha256_8way_avx2(slices: [&[u8]; 8]) -> [[u8; 32]; 8] {
@@ -310,6 +675,11 @@ pub unsafe fn sha256_8way_avx2(slices: [&[u8]; 8]) -> [[u8; 32]; 8] {
         return out;
     }
 
+    let bswap256 = _mm256_set_epi8(
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+    );
+
     let mut s0 = _mm256_set1_epi32(H0[0] as i32);
     let mut s1 = _mm256_set1_epi32(H0[1] as i32);
     let mut s2 = _mm256_set1_epi32(H0[2] as i32);
@@ -321,17 +691,51 @@ pub unsafe fn sha256_8way_avx2(slices: [&[u8]; 8]) -> [[u8; 32]; 8] {
 
     let mut w = [_mm256_setzero_si256(); 64];
 
+    macro_rules! load_transpose_8x8 {
+        ($byte_off:expr, $w_base:expr) => {{
+            let off = $byte_off;
+            let r0 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[0].as_ptr().add(off) as *const __m256i), bswap256);
+            let r1 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[1].as_ptr().add(off) as *const __m256i), bswap256);
+            let r2 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[2].as_ptr().add(off) as *const __m256i), bswap256);
+            let r3 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[3].as_ptr().add(off) as *const __m256i), bswap256);
+            let r4 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[4].as_ptr().add(off) as *const __m256i), bswap256);
+            let r5 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[5].as_ptr().add(off) as *const __m256i), bswap256);
+            let r6 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[6].as_ptr().add(off) as *const __m256i), bswap256);
+            let r7 = _mm256_shuffle_epi8(_mm256_loadu_si256(slices[7].as_ptr().add(off) as *const __m256i), bswap256);
+
+            let t0 = _mm256_unpacklo_epi32(r0, r1);
+            let t1 = _mm256_unpackhi_epi32(r0, r1);
+            let t2 = _mm256_unpacklo_epi32(r2, r3);
+            let t3 = _mm256_unpackhi_epi32(r2, r3);
+            let t4 = _mm256_unpacklo_epi32(r4, r5);
+            let t5 = _mm256_unpackhi_epi32(r4, r5);
+            let t6 = _mm256_unpacklo_epi32(r6, r7);
+            let t7 = _mm256_unpackhi_epi32(r6, r7);
+
+            let u0 = _mm256_unpacklo_epi64(t0, t2);
+            let u1 = _mm256_unpackhi_epi64(t0, t2);
+            let u2 = _mm256_unpacklo_epi64(t1, t3);
+            let u3 = _mm256_unpackhi_epi64(t1, t3);
+            let u4 = _mm256_unpacklo_epi64(t4, t6);
+            let u5 = _mm256_unpackhi_epi64(t4, t6);
+            let u6 = _mm256_unpacklo_epi64(t5, t7);
+            let u7 = _mm256_unpackhi_epi64(t5, t7);
+
+            w[$w_base + 0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+            w[$w_base + 1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+            w[$w_base + 2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+            w[$w_base + 3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+            w[$w_base + 4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+            w[$w_base + 5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+            w[$w_base + 6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+            w[$w_base + 7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+        }};
+    }
+
     for blk in 0..min_blocks {
         let base = blk * 64;
-        for word_i in 0..16 {
-            let off = base + word_i * 4;
-            let mut lanes = [0i32; 8];
-            for l in 0..8 {
-                let p = slices[l];
-                lanes[l] = u32::from_be_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]) as i32;
-            }
-            w[word_i] = _mm256_loadu_si256(lanes.as_ptr() as *const __m256i);
-        }
+        load_transpose_8x8!(base, 0);
+        load_transpose_8x8!(base + 32, 8);
 
         for i in 16..64 {
             let w15 = w[i - 15];
@@ -400,7 +804,8 @@ pub unsafe fn sha256_8way_avx2(slices: [&[u8]; 8]) -> [[u8; 32]; 8] {
     let consumed = min_blocks * 64;
     let mut out = [[0u8; 32]; 8];
     for lane in 0..8 {
-        out[lane] = sha256_finish_tail(st[lane], &slices[lane][consumed..], slices[lane].len());
+        out[lane] =
+            sha256_finish_tail(st[lane], &slices[lane][consumed..], slices[lane].len() as u64);
     }
     out
 }
@@ -420,7 +825,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Computes FIPS 180-4 SHA-256 for a batch of slices using `SHA-NI` (if present) or length-grouped
-/// `AVX2 8-Way` multi-buffer vectorization (`~5x` faster per core on AVX2 CPUs without `SHA-NI`).
+/// `AVX2 8-Way` multi-buffer vectorization (`~5x-7x` faster per core on AVX2 CPUs without `SHA-NI`).
 pub fn sha256_batch(slices: &[&[u8]]) -> Vec<[u8; 32]> {
     let n = slices.len();
     let mut out = vec![[0u8; 32]; n];

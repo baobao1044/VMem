@@ -327,3 +327,113 @@ fn probe_spill_page_4k(src: &[u8], dst: &mut [u8; 4096], hash_tab: &mut [u16; 25
     }
     chk.wrapping_add(matches)
 }
+
+/// Extended HyperRAM v5 hardware cost & RAPL/power calibration parameters covering
+/// `VarWidthPfor` (+ `FOR-Slope`), strict `W^X` fused JIT, and heterogeneous
+/// `(CPU-SIMD, UMA-iGPU, Discrete-dGPU)` routing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardwareCostParamsV5 {
+    pub base: HardwareCostParams,
+    /// Per-element variable-width PFOR / sub-byte `vpshufb` + transposed AVX2 lane decode cost (ns/elem).
+    pub varpfor_ns_per_elem: f64,
+    /// Per-element `W^X` `PAGE_EXECUTE_READ` fused JIT filter+projection cost (`0` materialization, ns/elem).
+    pub wx_jit_fused_ns_per_elem: f64,
+    /// One-time `W^X` `VirtualAlloc(RW) + emit + VirtualProtect(RX) + FlushInstructionCache` cost (ns).
+    pub wx_jit_compile_ns: f64,
+    /// UMA integrated GPU (`OpenCL 3.0 SVM` zero-copy shared DDR4) streaming transfer time (ns/byte).
+    pub uma_igpu_ns_per_byte: f64,
+    /// Fast-queue (non-profiling) UMA-iGPU command dispatch overhead (ns).
+    pub uma_igpu_dispatch_ns: f64,
+    /// Active UMA-iGPU (`RAPL PP1`) power draw in Watts (`J/s` == `nJ/ns`).
+    pub uma_igpu_active_watts: f64,
+    /// Discrete GPU (`GDDR5/GDDR6`) VRAM streaming transfer time (ns/byte).
+    pub dgpu_vram_ns_per_byte: f64,
+    /// PCIe H2D/D2H DMA transfer time (ns/byte).
+    pub pcie_dma_ns_per_byte: f64,
+    /// Fast-queue discrete GPU kernel launch + WDDM/driver fence overhead (ns).
+    pub dgpu_dispatch_ns: f64,
+    /// Active discrete GPU board power draw in Watts (`J/s` == `nJ/ns`).
+    pub dgpu_active_watts: f64,
+    /// Host CPU package (`RAPL PKG`) active SIMD power draw in Watts.
+    pub cpu_pkg_active_watts: f64,
+    /// Host CPU idle power while waiting on offloaded GPU work in Watts.
+    pub cpu_host_idle_watts: f64,
+    /// DRAM dynamic power coefficient in Watts per `GB/s` of DDR traffic.
+    pub dram_watts_per_gbps: f64,
+}
+
+impl Default for HardwareCostParamsV5 {
+    fn default() -> Self {
+        Self::deterministic_i5_8250u_tri_engine()
+    }
+}
+
+impl HardwareCostParamsV5 {
+    /// Deterministic reference profile for the reference Tri-Engine workstation
+    /// (`Intel Core i5-8250U` + `Intel UHD 620` UMA-iGPU + `AMD Radeon 520` Discrete-dGPU).
+    pub const fn deterministic_i5_8250u_tri_engine() -> Self {
+        let base = HardwareCostParams::deterministic_i5_8250u();
+        Self {
+            base,
+            varpfor_ns_per_elem: 0.048,
+            wx_jit_fused_ns_per_elem: 0.022,
+            wx_jit_compile_ns: 18_000.0,
+            uma_igpu_ns_per_byte: 0.046, // ~21.7 GB/s SVM zero-copy DDR4
+            uma_igpu_dispatch_ns: 18_000.0,
+            uma_igpu_active_watts: 4.8,
+            dgpu_vram_ns_per_byte: 0.024, // ~41.6 GB/s GDDR5
+            pcie_dma_ns_per_byte: 0.295,  // ~3.39 GB/s mobile PCIe Gen3 x4 link
+            dgpu_dispatch_ns: 32_000.0,
+            dgpu_active_watts: 15.5,
+            cpu_pkg_active_watts: 12.2,
+            cpu_host_idle_watts: 1.45,
+            dram_watts_per_gbps: 0.14,
+        }
+    }
+
+    /// Deterministic cloud accelerator profile (`Xeon` + `NVIDIA Tesla T4` GDDR6 `260 GB/s`).
+    pub const fn deterministic_cloud_t4() -> Self {
+        let base = HardwareCostParams::new_deterministic(0.028, 0.009, 0.075, 0.024, 68.0, 2600.0);
+        Self {
+            base,
+            varpfor_ns_per_elem: 0.032,
+            wx_jit_fused_ns_per_elem: 0.015,
+            wx_jit_compile_ns: 15_000.0,
+            uma_igpu_ns_per_byte: 0.028,
+            uma_igpu_dispatch_ns: 16_000.0,
+            uma_igpu_active_watts: 6.0,
+            dgpu_vram_ns_per_byte: 0.0041, // ~244 GB/s sustained ECC-on GDDR6
+            pcie_dma_ns_per_byte: 0.082,   // ~12.2 GB/s PCIe Gen3 x16
+            dgpu_dispatch_ns: 14_000.0,
+            dgpu_active_watts: 68.0,
+            cpu_pkg_active_watts: 38.0,
+            cpu_host_idle_watts: 4.5,
+            dram_watts_per_gbps: 0.12,
+        }
+    }
+
+    /// Runs live `<= 15 ms` empirical CPU/DRAM calibration and couples v5 JIT/VarPFOR & accelerator ratios.
+    pub fn calibrate_v5() -> Self {
+        let base = HardwareCostParams::calibrate();
+        let varpfor_ns_per_elem = (base.algebra_ns_per_elem * 1.32)
+            .min(base.simd_unpack_ns_per_elem * 0.72)
+            .max(0.006);
+        let wx_jit_fused_ns_per_elem = (base.algebra_ns_per_elem * 0.62).max(0.004);
+        Self {
+            base,
+            varpfor_ns_per_elem,
+            wx_jit_fused_ns_per_elem,
+            wx_jit_compile_ns: 18_000.0,
+            uma_igpu_ns_per_byte: (base.dram_ns_per_byte * 0.84).max(0.010),
+            uma_igpu_dispatch_ns: 18_000.0,
+            uma_igpu_active_watts: 4.8,
+            dgpu_vram_ns_per_byte: (base.dram_ns_per_byte * 0.42).max(0.003),
+            pcie_dma_ns_per_byte: 0.295,
+            dgpu_dispatch_ns: 32_000.0,
+            dgpu_active_watts: 15.5,
+            cpu_pkg_active_watts: 12.2,
+            cpu_host_idle_watts: 1.45,
+            dram_watts_per_gbps: 0.14,
+        }
+    }
+}

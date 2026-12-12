@@ -26,6 +26,7 @@ dependencies = [
  "hyperram_win11",
  "midas_store",
  "nand_womv",
+ "vector_cdc",
 ]
 
 [[package]]
@@ -86,16 +87,24 @@ version = "0.1.0"
 [[package]]
 name = "hyperram_jit_fusion"
 version = "0.1.0"
+dependencies = [
+ "hyperram_varpfor",
+]
 
 [[package]]
 name = "hyperram_pool"
 version = "0.1.0"
+dependencies = [
+ "hyperram_simd",
+]
 
 [[package]]
 name = "hyperram_prefetch"
 version = "0.1.0"
 dependencies = [
  "hyperram_pool",
+ "hyperram_simd",
+ "hyperram_win11",
 ]
 
 [[package]]

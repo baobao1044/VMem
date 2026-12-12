@@ -2,37 +2,43 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! `VarWidthPforColumn`: Adaptive Variable-Width Patched Frame-of-Reference Column.
+//! `VarWidthPforColumn`: Adaptive Variable-Width Patched Frame-of-Reference Column
+//! with Cost-Optimal Homomorphic `FOR + Slope` Linear-Trend Blocks and Persistent
+//! `< 80 ns` `SpinParkPool` Multi-Threading.
 //!
 //! Mathematical Decomposition per 1024-tuple block `B`:
-//! $$x_i = \text{base}_B + s_i + P_i$$
-//! where $\delta_i = x_i - \text{base}_B \ge 0$, $M_{b^*} = 2^{b^*} - 1$ (or `u32::MAX` for $b^* = 32$,
-//! `0` for $b^* = 0$):
-//! - Packed slot stores saturated value $s_i = \min(\delta_i, M_{b^*}) \in [0, M_{b^*}]$
-//!   (tail padding slots $i \in [\text{blen}, 1024)$ store $0$).
-//! - Sparse outlier ($\delta_i > M_{b^*}$) appends `(i as u16, extra_delta = delta_i - M_{b^*})`
-//!   to Struct-of-Arrays `(patch_indices: Vec<u16>, patch_extra_deltas: Vec<u32>)` (`6 B/outlier`,
-//!   zero struct alignment padding!).
-//!
-//! Consequently:
-//! - `sum_u64`: $\text{blen} \cdot \text{base}_B + \sum_{i=0}^{1023} s_i + \sum_{p \in B} P_p$.
-//! - `count_ge(thr)`:
-//!   - `thr <= base_B` -> `blen` (O(1) ZoneMap hit)
-//!   - `T = thr - base_B > max_delta_B` -> `0` (O(1) ZoneMap prune)
-//!   - `1 <= T <= M_{b^*}` -> `#{ i in 0..1024 : s_i >= T }` (outliers have $s_i = M_{b^*} \ge T$ and
-//!     automatically pass with ZERO patch fixups; tail slots have $s_i = 0 < T$ and never match!)
-//!   - `T > M_{b^*}` -> skips entire packed payload (`0` bytes read!) and scans only sparse patches
-//!     with $P_p \ge T - M_{b^*}$.
-//! - `count_between(lo, hi)`: single-pass ZoneMap + saturated-sentinel range scan.
+//! - **Flat PFOR block (`is_sloped == false`)**:
+//!   $$x_i = \text{base}_B + s_i + P_i$$
+//! - **Linear-Trend `FOR + Slope` PFOR block (`is_sloped == true`)**:
+//!   $$x_i = \text{base}_B + \left((m_B \cdot i) \gg 10\right) + s_i + P_i$$
+//!   where $s_i = \min(\delta_i, M_{b^*}) \in [0, M_{b^*}]$ and sparse outlier $P_i = \delta_i - M_{b^*}$
+//!   use the identical 13-width transposed/sub-byte layout and SoA `(u16_idx, u32_extra_delta)` patches.
+//!   Because $\text{trend\_sum}_B = \sum_{i=0}^{\text{blen}-1} (\text{base}_B + ((m_B \cdot i) \gg 10))$
+//!   is precomputed once at build time and tail slots $i \in [\text{blen}, 1024)$ store $s_i = 0$,
+//!   `sum_u64` remains **100% homomorphic** ($\text{trend\_sum}_B + \sum s_i + \sum P_p$) with zero
+//!   per-element trend multiplication!
+
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 use crate::kernels::{
-    count_between_block_scalar, count_ge_block_scalar, get_packed_slot, max_packed_value,
-    pack_block_1024, packed_block_bytes, select_optimal_width, sum_block_scalar,
-    VARPFOR_BLOCK_LEN,
+    alu_cost_bias, count_between_block_scalar, count_ge_block_scalar, get_packed_slot,
+    max_packed_value, pack_block_1024, packed_block_bytes, select_optimal_width, sum_block_scalar,
+    unpack_slots_1024_scalar, VARPFOR_BLOCK_LEN,
 };
+use crate::pool::global_pool;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::kernels::{count_ge_block_avx2, count_range_block_avx2, sum_block_avx2};
+use crate::kernels::{
+    count_ge_block_avx2, count_range_block_avx2, hsum_u64_avx2, sum_block_avx2,
+    unpack_slots_1024_avx2,
+};
+
+const META_FLAG_SLOPED: u8 = 0x01;
+const MAX_ABS_SLOPE_Q10: i64 = 2_000_000;
+const SLOPE_META_OVERHEAD_BIAS: usize = 44; // 24B SlopeBlockMeta + 4B index + 16B ALU margin
 
 /// Compact 20-byte per-1024-tuple block header (`0.0195 B/elem`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +54,123 @@ pub struct VarPforBlockMeta {
 
 const _: () = assert!(std::mem::size_of::<VarPforBlockMeta>() == 20);
 
+impl VarPforBlockMeta {
+    /// Returns `true` iff this block uses linear-trend `FOR + Slope` encoding.
+    #[inline]
+    pub const fn is_sloped(&self) -> bool {
+        (self._reserved & META_FLAG_SLOPED) != 0
+    }
+}
+
+/// Auxiliary 24-byte descriptor allocated ONLY for blocks where `FOR + Slope` strictly wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlopeBlockMeta {
+    pub slope_q10: i32,
+    pub true_min: u32,
+    pub true_max: u32,
+    pub trend_sum: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<SlopeBlockMeta>() == 24);
+
+/// Result of evaluating a range predicate `[lo..=hi]` over a 1024-tuple block into a 1024-bit bitmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockMaskKind {
+    /// Zero elements in the block match `[lo..=hi]` (`mask_out` is left untouched for O(1) skip).
+    AllZero,
+    /// Every valid element `0..blen` in the block matches `[lo..=hi]` (`mask_out` untouched for O(1) hit).
+    AllOnes(usize),
+    /// Partial match (`1..=blen` elements match); exact 1024-bit bitmap written to `mask_out`
+    /// with tail padding bits `blen..1024` cleared to `0`.
+    Partial,
+}
+
+#[inline]
+fn median5(mut v: [u32; 5]) -> u32 {
+    v.sort_unstable();
+    v[2]
+}
+
+/// Outlier-immune 4-anchor monotonicity pre-filter & `slope_q10` estimator.
+/// Returns `None` in ~10 ns on flat/random blocks so non-trend columns pay zero build overhead.
+fn try_estimate_linear_slope_q10(chunk: &[u32]) -> Option<i32> {
+    let n = chunk.len();
+    if n < 32 {
+        return None;
+    }
+    let idx_a = (n / 8).saturating_sub(2);
+    let idx_b = (3 * n / 8).saturating_sub(2);
+    let idx_c = (5 * n / 8).saturating_sub(2);
+    let idx_d = (7 * n / 8).saturating_sub(2).min(n - 5);
+
+    let sample5 = |s: usize| -> u32 {
+        median5([chunk[s], chunk[s + 1], chunk[s + 2], chunk[s + 3], chunk[s + 4]])
+    };
+
+    let ya = sample5(idx_a) as i64;
+    let yb = sample5(idx_b) as i64;
+    let yc = sample5(idx_c) as i64;
+    let yd = sample5(idx_d) as i64;
+
+    let inc = ya <= yb && yb <= yc && yc <= yd && yd > ya;
+    let dec = ya >= yb && yb >= yc && yc >= yd && ya > yd;
+    if !inc && !dec {
+        return None;
+    }
+
+    let dx = ((idx_d + 2) - (idx_a + 2)).max(1) as i64;
+    let dy = yd - ya;
+    let m = (dy * 1024 + (if dy >= 0 { dx / 2 } else { -dx / 2 })) / dx;
+    let clamped = m.clamp(-MAX_ABS_SLOPE_Q10, MAX_ABS_SLOPE_Q10) as i32;
+    if clamped == 0 {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+fn evaluate_pfor_slope_candidate(
+    chunk: &[u32],
+    slope_q10: i32,
+    residuals: &mut [u32; VARPFOR_BLOCK_LEN],
+) -> Option<(u32, u32, u8, usize, u64, usize)> {
+    if slope_q10 == 0 {
+        return None;
+    }
+    let m = slope_q10 as i64;
+    let mut z_min = i64::MAX;
+    let mut z_max = i64::MIN;
+    for (i, &v) in chunk.iter().enumerate() {
+        let z = (v as i64) - ((m * (i as i64)) >> 10);
+        if z < z_min {
+            z_min = z;
+        }
+        if z > z_max {
+            z_max = z;
+        }
+    }
+    if !(0..=u32::MAX as i64).contains(&z_min) || (z_max - z_min) > (u32::MAX as i64) {
+        return None;
+    }
+    let base_z = z_min as u32;
+    let mut trend_sum = 0u64;
+    for (i, &v) in chunk.iter().enumerate() {
+        let t = (m * (i as i64)) >> 10;
+        let y_hat = (base_z as i64) + t;
+        if !(0..=u32::MAX as i64).contains(&y_hat) {
+            return None;
+        }
+        trend_sum += y_hat as u64;
+        residuals[i] = ((v as i64) - y_hat) as u32;
+    }
+    let (r_base, r_max_delta, r_bw, r_exc) = select_optimal_width(&residuals[..chunk.len()]);
+    let final_base = base_z.checked_add(r_base)?;
+    let final_trend_sum = trend_sum + (chunk.len() as u64) * (r_base as u64);
+    let cost =
+        packed_block_bytes(r_bw) + 6 * r_exc + alu_cost_bias(r_bw) + SLOPE_META_OVERHEAD_BIAS;
+    Some((final_base, r_max_delta, r_bw, r_exc, final_trend_sum, cost))
+}
+
 /// Adaptive Variable-Width Patched Frame-of-Reference (`VarWidthPforColumn`) over 1024-tuple blocks.
 #[derive(Debug, Clone)]
 pub struct VarWidthPforColumn {
@@ -56,12 +179,13 @@ pub struct VarWidthPforColumn {
     payload: Vec<u8>,
     patch_indices: Vec<u16>,
     patch_extra_deltas: Vec<u32>,
+    slope_metas: Vec<SlopeBlockMeta>,
+    block_slope_idx: Vec<u32>,
 }
 
 impl VarWidthPforColumn {
-    /// Compresses `data` into 1024-tuple variable-width PFOR blocks using a two-pass
-    /// zero-reallocation builder (`capacity == len` across all internal buffers to minimize
-    /// virtual commit footprint).
+    /// Compresses `data` into 1024-tuple variable-width PFOR (+ cost-optimal `FOR + Slope`) blocks
+    /// using a two-pass zero-reallocation builder (`capacity == len` across all buffers).
     pub fn from_slice(data: &[u32]) -> Self {
         if data.is_empty() {
             return Self {
@@ -70,31 +194,101 @@ impl VarWidthPforColumn {
                 payload: Vec::new(),
                 patch_indices: Vec::new(),
                 patch_extra_deltas: Vec::new(),
+                slope_metas: Vec::new(),
+                block_slope_idx: Vec::new(),
             };
         }
 
         let num_blocks = data.len().div_ceil(VARPFOR_BLOCK_LEN);
         let mut metas = Vec::with_capacity(num_blocks);
+        let mut slope_metas: Vec<SlopeBlockMeta> = Vec::new();
+        let mut temp_slope_idx: Vec<u32> = Vec::new();
         let mut total_payload_bytes = 0usize;
         let mut total_patches = 0usize;
+        let mut residual_scratch = [0u32; VARPFOR_BLOCK_LEN];
 
-        // Pass 1: Minimum-cost width selection per block & exact byte/exception accounting.
-        for chunk in data.chunks(VARPFOR_BLOCK_LEN) {
-            let (base, max_delta, bw, exc_cnt) = select_optimal_width(chunk);
+        // Pass 1: Minimum-cost width & optional FOR+Slope selection per block.
+        for (b_idx, chunk) in data.chunks(VARPFOR_BLOCK_LEN).enumerate() {
+            let (mut best_base, mut best_max_delta, mut best_bw, mut best_exc) =
+                select_optimal_width(chunk);
+            let mut best_cost =
+                packed_block_bytes(best_bw) + 6 * best_exc + alu_cost_bias(best_bw);
+            let mut chosen_slope: Option<SlopeBlockMeta> = None;
+
+            if best_bw > 0 {
+                if let Some(est_m) = try_estimate_linear_slope_q10(chunk) {
+                    let mut true_min = u32::MAX;
+                    let mut true_max = 0u32;
+                    for &v in chunk {
+                        if v < true_min {
+                            true_min = v;
+                        }
+                        if v > true_max {
+                            true_max = v;
+                        }
+                    }
+
+                    let candidates: &[i32] = if est_m.abs() <= 64 {
+                        &[est_m - 1, est_m, est_m + 1]
+                    } else {
+                        std::slice::from_ref(&est_m)
+                    };
+                    for &cand_m in candidates {
+                        if let Some((s_base, s_md, s_bw, s_exc, s_tsum, s_cost)) =
+                            evaluate_pfor_slope_candidate(chunk, cand_m, &mut residual_scratch)
+                        {
+                            if s_cost < best_cost {
+                                best_cost = s_cost;
+                                best_base = s_base;
+                                best_max_delta = s_md;
+                                best_bw = s_bw;
+                                best_exc = s_exc;
+                                chosen_slope = Some(SlopeBlockMeta {
+                                    slope_q10: cand_m,
+                                    true_min,
+                                    true_max,
+                                    trend_sum: s_tsum,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             let payload_offset = total_payload_bytes as u32;
             let patch_start = total_patches as u32;
-            total_payload_bytes += packed_block_bytes(bw);
-            total_patches += exc_cnt;
+            total_payload_bytes += packed_block_bytes(best_bw);
+            total_patches += best_exc;
+
+            let reserved = if let Some(sm) = chosen_slope {
+                if temp_slope_idx.is_empty() {
+                    temp_slope_idx.resize(num_blocks, 0);
+                }
+                let s_idx = slope_metas.len() as u32;
+                slope_metas.push(sm);
+                temp_slope_idx[b_idx] = s_idx;
+                META_FLAG_SLOPED
+            } else {
+                0
+            };
+
             metas.push(VarPforBlockMeta {
-                base,
-                max_delta,
+                base: best_base,
+                max_delta: best_max_delta,
                 payload_offset,
                 patch_start,
-                patch_len: exc_cnt as u16,
-                bit_width: bw,
-                _reserved: 0,
+                patch_len: best_exc as u16,
+                bit_width: best_bw,
+                _reserved: reserved,
             });
         }
+
+        slope_metas.shrink_to_fit();
+        let block_slope_idx = if slope_metas.is_empty() {
+            Vec::new()
+        } else {
+            temp_slope_idx
+        };
 
         // Exact single-shot allocations (zero Vec doubling spikes!).
         let mut payload = vec![0u8; total_payload_bytes];
@@ -106,26 +300,44 @@ impl VarWidthPforColumn {
         for (b_idx, chunk) in data.chunks(VARPFOR_BLOCK_LEN).enumerate() {
             let meta = &metas[b_idx];
             let bw = meta.bit_width;
-            if bw == 0 {
+            if bw == 0 && meta.patch_len == 0 {
                 continue;
             }
             let max_slot = max_packed_value(bw);
             if chunk.len() < VARPFOR_BLOCK_LEN {
                 slots.fill(0);
             }
-            for (i, &v) in chunk.iter().enumerate() {
-                let d = v - meta.base;
-                if d <= max_slot {
-                    slots[i] = d;
-                } else {
-                    slots[i] = max_slot;
-                    patch_indices.push(i as u16);
-                    patch_extra_deltas.push(d - max_slot);
+            if meta.is_sloped() {
+                let m = slope_metas[block_slope_idx[b_idx] as usize].slope_q10 as i64;
+                let base = meta.base as i64;
+                for (i, &v) in chunk.iter().enumerate() {
+                    let y_hat = base + ((m * (i as i64)) >> 10);
+                    let d = ((v as i64) - y_hat) as u32;
+                    if d <= max_slot {
+                        slots[i] = d;
+                    } else {
+                        slots[i] = max_slot;
+                        patch_indices.push(i as u16);
+                        patch_extra_deltas.push(d - max_slot);
+                    }
+                }
+            } else {
+                for (i, &v) in chunk.iter().enumerate() {
+                    let d = v - meta.base;
+                    if d <= max_slot {
+                        slots[i] = d;
+                    } else {
+                        slots[i] = max_slot;
+                        patch_indices.push(i as u16);
+                        patch_extra_deltas.push(d - max_slot);
+                    }
                 }
             }
-            let off = meta.payload_offset as usize;
-            let bbytes = packed_block_bytes(bw);
-            pack_block_1024(&slots, bw, &mut payload[off..off + bbytes]);
+            if bw > 0 {
+                let off = meta.payload_offset as usize;
+                let bbytes = packed_block_bytes(bw);
+                pack_block_1024(&slots, bw, &mut payload[off..off + bbytes]);
+            }
         }
 
         debug_assert_eq!(patch_indices.len(), total_patches);
@@ -137,6 +349,8 @@ impl VarWidthPforColumn {
             payload,
             patch_indices,
             patch_extra_deltas,
+            slope_metas,
+            block_slope_idx,
         }
     }
 
@@ -158,19 +372,27 @@ impl VarWidthPforColumn {
         self.metas.len()
     }
 
+    /// Number of blocks encoded with linear-trend `FOR + Slope`.
+    #[inline]
+    pub fn sloped_block_count(&self) -> usize {
+        self.slope_metas.len()
+    }
+
     /// Uncompressed `u32` byte size (`self.len() * 4`).
     #[inline]
     pub fn logical_bytes(&self) -> usize {
         self.len * std::mem::size_of::<u32>()
     }
 
-    /// Total physical compressed byte footprint (payload + block headers + sparse SoA patches).
+    /// Total physical compressed byte footprint (payload + block headers + sparse SoA patches + any slope descriptors).
     #[inline]
     pub fn compressed_bytes(&self) -> usize {
         self.payload.len()
             + self.metas.len() * std::mem::size_of::<VarPforBlockMeta>()
             + self.patch_indices.len() * std::mem::size_of::<u16>()
             + self.patch_extra_deltas.len() * std::mem::size_of::<u32>()
+            + self.slope_metas.len() * std::mem::size_of::<SlopeBlockMeta>()
+            + self.block_slope_idx.len() * std::mem::size_of::<u32>()
     }
 
     /// Compression ratio (`logical_bytes / compressed_bytes`).
@@ -188,6 +410,18 @@ impl VarWidthPforColumn {
         &self.metas
     }
 
+    /// Packed payload bytes across all blocks.
+    #[inline]
+    pub fn payload_bytes(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// Sparse SoA patch arrays `(patch_indices, patch_extra_deltas)`.
+    #[inline]
+    pub fn patch_slices(&self) -> (&[u16], &[u32]) {
+        (&self.patch_indices, &self.patch_extra_deltas)
+    }
+
     /// Total number of sparse PFOR outlier patches across all blocks.
     #[inline]
     pub fn total_exceptions(&self) -> usize {
@@ -203,9 +437,32 @@ impl VarWidthPforColumn {
         hist
     }
 
+    /// Valid element count (`1..=1024`) inside block `b_idx`.
+    #[inline]
+    pub fn block_len_at(&self, b_idx: usize) -> usize {
+        (self.len - b_idx * VARPFOR_BLOCK_LEN).min(VARPFOR_BLOCK_LEN)
+    }
+
     #[inline]
     fn block_len(&self, b_idx: usize) -> usize {
-        (self.len - b_idx * VARPFOR_BLOCK_LEN).min(VARPFOR_BLOCK_LEN)
+        self.block_len_at(b_idx)
+    }
+
+    #[inline]
+    fn slope_meta(&self, b_idx: usize) -> &SlopeBlockMeta {
+        &self.slope_metas[self.block_slope_idx[b_idx] as usize]
+    }
+
+    /// Exact `(min_value, max_value)` ZoneMap bounds for block `b_idx` in O(1).
+    #[inline]
+    pub fn block_value_bounds(&self, b_idx: usize) -> (u32, u32) {
+        let meta = &self.metas[b_idx];
+        if meta.is_sloped() {
+            let sm = self.slope_meta(b_idx);
+            (sm.true_min, sm.true_max)
+        } else {
+            (meta.base, meta.base.saturating_add(meta.max_delta))
+        }
     }
 
     /// O(1) random element extraction (`binary_search` over block patches runs ONLY when the
@@ -222,33 +479,306 @@ impl VarWidthPforColumn {
         let in_block = idx & 1023;
         let meta = &self.metas[b_idx];
         let bw = meta.bit_width;
-        if bw == 0 {
-            return meta.base;
-        }
 
-        let off = meta.payload_offset as usize;
-        let bbytes = packed_block_bytes(bw);
-        let slot = get_packed_slot(&self.payload[off..off + bbytes], bw, in_block);
+        let slot = if bw == 0 {
+            0u32
+        } else {
+            let off = meta.payload_offset as usize;
+            let bbytes = packed_block_bytes(bw);
+            get_packed_slot(&self.payload[off..off + bbytes], bw, in_block)
+        };
+
+        let mut delta = slot;
         let max_slot = max_packed_value(bw);
-
         if meta.patch_len > 0 && slot == max_slot {
             let start = meta.patch_start as usize;
             let end = start + meta.patch_len as usize;
             if let Ok(pos) = self.patch_indices[start..end].binary_search(&(in_block as u16)) {
-                return meta.base + slot + self.patch_extra_deltas[start + pos];
+                delta += self.patch_extra_deltas[start + pos];
             }
         }
 
-        meta.base + slot
+        if meta.is_sloped() {
+            let m = self.slope_meta(b_idx).slope_q10 as i64;
+            let y_hat = (meta.base as i64) + ((m * (in_block as i64)) >> 10);
+            (y_hat + delta as i64) as u32
+        } else {
+            meta.base + delta
+        }
     }
 
-    /// Reconstructs the full `Vec<u32>`.
+    /// Fast L1d 1024-tuple block decoder (`AVX2` + scalar fallback), reconstructing all valid
+    /// elements `0..blen` into caller-provided `out` (`0` heap allocations) and returning `blen`.
+    pub fn decode_block_u32(
+        &self,
+        b_idx: usize,
+        out: &mut [u32; VARPFOR_BLOCK_LEN],
+    ) -> usize {
+        assert!(b_idx < self.metas.len(), "block index out of bounds");
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                return unsafe { self.decode_block_u32_avx2(b_idx, out) };
+            }
+        }
+        self.decode_block_u32_scalar(b_idx, out)
+    }
+
+    pub fn decode_block_u32_scalar(
+        &self,
+        b_idx: usize,
+        out: &mut [u32; VARPFOR_BLOCK_LEN],
+    ) -> usize {
+        let meta = &self.metas[b_idx];
+        let blen = self.block_len_at(b_idx);
+        let bw = meta.bit_width;
+        let off = meta.payload_offset as usize;
+        let bbytes = packed_block_bytes(bw);
+        unpack_slots_1024_scalar(&self.payload[off..off + bbytes], bw, meta.base, out);
+
+        if meta.is_sloped() {
+            let m = self.slope_meta(b_idx).slope_q10 as i64;
+            for (i, slot) in out[..blen].iter_mut().enumerate() {
+                let t = (m * (i as i64)) >> 10;
+                *slot = ((*slot as i64) + t) as u32;
+            }
+        }
+        if meta.patch_len > 0 {
+            let start = meta.patch_start as usize;
+            let end = start + meta.patch_len as usize;
+            for (&p_idx, &ed) in self.patch_indices[start..end]
+                .iter()
+                .zip(&self.patch_extra_deltas[start..end])
+            {
+                out[p_idx as usize] = out[p_idx as usize].wrapping_add(ed);
+            }
+        }
+        blen
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn decode_block_u32_avx2(
+        &self,
+        b_idx: usize,
+        out: &mut [u32; VARPFOR_BLOCK_LEN],
+    ) -> usize {
+        let meta = &self.metas[b_idx];
+        let blen = self.block_len_at(b_idx);
+        let ptr = self.payload.as_ptr().add(meta.payload_offset as usize);
+        unpack_slots_1024_avx2(ptr, meta.bit_width, meta.base, out);
+
+        if meta.is_sloped() {
+            let vm = _mm256_set1_epi32(self.slope_meta(b_idx).slope_q10);
+            let mut vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            let vstep = _mm256_set1_epi32(8);
+            let dst = out.as_mut_ptr();
+            let vecs = blen.div_ceil(8);
+            for t in 0..vecs {
+                let p = dst.add(t * 8) as *mut __m256i;
+                let cur = _mm256_loadu_si256(p);
+                let tr = _mm256_srai_epi32(_mm256_mullo_epi32(vm, vidx), 10);
+                _mm256_storeu_si256(p, _mm256_add_epi32(cur, tr));
+                vidx = _mm256_add_epi32(vidx, vstep);
+            }
+        }
+        if meta.patch_len > 0 {
+            let start = meta.patch_start as usize;
+            let end = start + meta.patch_len as usize;
+            for (&p_idx, &ed) in self.patch_indices[start..end]
+                .iter()
+                .zip(&self.patch_extra_deltas[start..end])
+            {
+                let i = p_idx as usize;
+                out[i] = out[i].wrapping_add(ed);
+            }
+        }
+        blen
+    }
+
+    /// Evaluates `lo <= x_i <= hi` for block `b_idx` directly into a 1024-bit (`[u64; 16]`) bitmap
+    /// with O(1) ZoneMap pruning and direct 1-bit / 8-bit compressed-domain fast paths (`0` heap allocs).
+    pub fn eval_block_between_bitmap(
+        &self,
+        b_idx: usize,
+        lo: u32,
+        hi: u32,
+        mask_out: &mut [u64; 16],
+    ) -> BlockMaskKind {
+        if lo > hi || b_idx >= self.metas.len() {
+            return BlockMaskKind::AllZero;
+        }
+        let (bmin, bmax) = self.block_value_bounds(b_idx);
+        if hi < bmin || lo > bmax {
+            return BlockMaskKind::AllZero;
+        }
+        let blen = self.block_len_at(b_idx);
+        if lo <= bmin && hi >= bmax {
+            return BlockMaskKind::AllOnes(blen);
+        }
+
+        let meta = &self.metas[b_idx];
+        // Fast path 1: 1-bit unsloped block (e.g. boolean / flag column `128 B` = already a 1024-bit bitmap!)
+        if !meta.is_sloped() && meta.bit_width == 1 && meta.patch_len == 0 {
+            let d_lo = lo.saturating_sub(meta.base);
+            let off = meta.payload_offset as usize;
+            let src = &self.payload[off..off + 128];
+            let mut any = 0u64;
+            if d_lo == 1 {
+                for w in 0..16 {
+                    let word = u64::from_le_bytes(src[w * 8..w * 8 + 8].try_into().unwrap());
+                    mask_out[w] = word;
+                    any |= word;
+                }
+            } else {
+                // d_lo == 0 && d_hi == 0 -> match `slot == 0` (`!word`)
+                for w in 0..16 {
+                    let word = !u64::from_le_bytes(src[w * 8..w * 8 + 8].try_into().unwrap());
+                    mask_out[w] = word;
+                    any |= word;
+                }
+            }
+            if blen < VARPFOR_BLOCK_LEN {
+                clear_tail_bits_1024(mask_out, blen);
+                any = mask_out.iter().fold(0u64, |a, &x| a | x);
+            }
+            return if any == 0 {
+                BlockMaskKind::AllZero
+            } else {
+                BlockMaskKind::Partial
+            };
+        }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                return unsafe { self.eval_block_between_bitmap_avx2(b_idx, lo, hi, blen, mask_out) };
+            }
+        }
+
+        let mut buf = [0u32; VARPFOR_BLOCK_LEN];
+        self.decode_block_u32_scalar(b_idx, &mut buf);
+        mask_out.fill(0);
+        let mut any = 0u64;
+        for (i, &v) in buf[..blen].iter().enumerate() {
+            if v >= lo && v <= hi {
+                let w = 1u64 << (i & 63);
+                mask_out[i >> 6] |= w;
+                any |= w;
+            }
+        }
+        if any == 0 {
+            BlockMaskKind::AllZero
+        } else {
+            BlockMaskKind::Partial
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eval_block_between_bitmap_avx2(
+        &self,
+        b_idx: usize,
+        lo: u32,
+        hi: u32,
+        blen: usize,
+        mask_out: &mut [u64; 16],
+    ) -> BlockMaskKind {
+        let meta = &self.metas[b_idx];
+        // Fast path 2: 8-bit unsloped block where saturated sentinel 255 requires zero patch fixups!
+        let d_lo = lo.saturating_sub(meta.base);
+        let d_hi = hi.saturating_sub(meta.base);
+        if !meta.is_sloped()
+            && meta.bit_width == 8
+            && d_lo <= 255
+            && (d_hi < 255 || d_hi >= meta.max_delta || meta.patch_len == 0)
+        {
+            let eff_hi = d_hi.min(255) as u8;
+            let eff_lo = d_lo as u8;
+            let vlo = _mm256_set1_epi8(eff_lo as i8);
+            let vspan = _mm256_set1_epi8(eff_hi.wrapping_sub(eff_lo) as i8);
+            let ptr = self.payload.as_ptr().add(meta.payload_offset as usize);
+            let mut any = 0u64;
+            for w in 0..16 {
+                let v0 = _mm256_loadu_si256(ptr.add(w * 64) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(w * 64 + 32) as *const __m256i);
+                let s0 = _mm256_sub_epi8(v0, vlo);
+                let s1 = _mm256_sub_epi8(v1, vlo);
+                let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(s0, vspan), vspan))
+                    as u32 as u64;
+                let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(s1, vspan), vspan))
+                    as u32 as u64;
+                let word = m0 | (m1 << 32);
+                mask_out[w] = word;
+                any |= word;
+            }
+            if blen < VARPFOR_BLOCK_LEN {
+                clear_tail_bits_1024(mask_out, blen);
+                any = mask_out.iter().fold(0u64, |a, &x| a | x);
+            }
+            return if any == 0 {
+                BlockMaskKind::AllZero
+            } else {
+                BlockMaskKind::Partial
+            };
+        }
+
+        // General AVX2 path across all 13 bit-widths, sloped blocks, and patched blocks:
+        let mut buf = [0u32; VARPFOR_BLOCK_LEN];
+        self.decode_block_u32_avx2(b_idx, &mut buf);
+        let vlo = _mm256_set1_epi32(lo as i32);
+        let vspan = _mm256_set1_epi32(hi.wrapping_sub(lo) as i32);
+        let p = buf.as_ptr();
+        let mut any = 0u64;
+        for w in 0..16 {
+            let mut word = 0u64;
+            for sub in 0..8 {
+                let v = _mm256_loadu_si256(p.add(w * 64 + sub * 8) as *const __m256i);
+                let sh = _mm256_sub_epi32(v, vlo);
+                let eq = _mm256_cmpeq_epi32(_mm256_max_epu32(sh, vspan), vspan);
+                let m8 = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u64;
+                word |= m8 << (sub * 8);
+            }
+            mask_out[w] = word;
+            any |= word;
+        }
+        if blen < VARPFOR_BLOCK_LEN {
+            clear_tail_bits_1024(mask_out, blen);
+            any = mask_out.iter().fold(0u64, |a, &x| a | x);
+        }
+        if any == 0 {
+            BlockMaskKind::AllZero
+        } else {
+            BlockMaskKind::Partial
+        }
+    }
+
+    /// Reconstructs the full `Vec<u32>` via fast block-at-a-time AVX2 unpacking.
     pub fn to_vec(&self) -> Vec<u32> {
-        (0..self.len).map(|i| self.get(i)).collect()
+        let mut out = vec![0u32; self.len];
+        if self.len == 0 {
+            return out;
+        }
+        let mut scratch = [0u32; VARPFOR_BLOCK_LEN];
+        for b_idx in 0..self.metas.len() {
+            let start = b_idx * VARPFOR_BLOCK_LEN;
+            let blen = self.block_len_at(b_idx);
+            if blen == VARPFOR_BLOCK_LEN {
+                let dst: &mut [u32; VARPFOR_BLOCK_LEN] = (&mut out
+                    [start..start + VARPFOR_BLOCK_LEN])
+                    .try_into()
+                    .unwrap();
+                self.decode_block_u32(b_idx, dst);
+            } else {
+                self.decode_block_u32(b_idx, &mut scratch);
+                out[start..start + blen].copy_from_slice(&scratch[..blen]);
+            }
+        }
+        out
     }
 
     // ========================================================================
-    // Compressed-Domain `sum_u64` & `sum_u64_mt`
+    // Compressed-Domain `sum_u64` & `sum_u64_mt` (Persistent SpinParkPool!)
     // ========================================================================
 
     /// Compressed-domain `sum_u64` over all elements (`AVX2` hybrid dispatch + scalar fallback).
@@ -267,32 +797,28 @@ impl VarWidthPforColumn {
         self.sum_block_range_scalar(0, self.metas.len())
     }
 
-    /// Multi-threaded compressed-domain `sum_u64` across `threads` OS worker threads (`std::thread::scope`).
+    /// Multi-threaded compressed-domain `sum_u64` across `threads` persistent `SpinParkPool` workers (`< 80 ns` wakeup).
     pub fn sum_u64_mt(&self, threads: usize) -> u64 {
         let nb = self.metas.len();
-        let nt = threads.max(1).min(nb.max(1));
         if self.len == 0 {
             return 0;
         }
+        let nt = threads.max(1).min(nb.max(1));
         if nt <= 1 || nb <= 1 {
             return self.sum_u64();
         }
-        let blocks_per_thread = nb.div_ceil(nt);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(nt);
-            for t in 0..nt {
-                let b_start = t * blocks_per_thread;
-                if b_start >= nb {
-                    break;
-                }
-                let b_end = (b_start + blocks_per_thread).min(nb);
-                handles.push(s.spawn(move || self.sum_block_range(b_start, b_end)));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).sum()
-        })
+        global_pool().parallel_chunks_reduce(
+            nb,
+            1,
+            nt,
+            0u64,
+            |b_start, b_end| self.sum_block_range(b_start, b_end),
+            |a, b| a + b,
+        )
     }
 
-    fn sum_block_range(&self, b_start: usize, b_end: usize) -> u64 {
+    /// Sums block range `[b_start..b_end)` directly in the compressed domain.
+    pub fn sum_block_range(&self, b_start: usize, b_end: usize) -> u64 {
         if b_start >= b_end {
             return 0;
         }
@@ -309,8 +835,12 @@ impl VarWidthPforColumn {
         let mut total = 0u64;
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
-            let blen = self.block_len(b_idx);
-            total += (blen as u64) * (meta.base as u64);
+            if meta.is_sloped() {
+                total += self.slope_meta(b_idx).trend_sum;
+            } else {
+                let blen = self.block_len(b_idx);
+                total += (blen as u64) * (meta.base as u64);
+            }
             let bw = meta.bit_width;
             if bw > 0 {
                 let off = meta.payload_offset as usize;
@@ -335,8 +865,12 @@ impl VarWidthPforColumn {
         let base_ptr = self.payload.as_ptr();
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
-            let blen = self.block_len(b_idx);
-            total += (blen as u64) * (meta.base as u64);
+            if meta.is_sloped() {
+                total += self.slope_meta(b_idx).trend_sum;
+            } else {
+                let blen = self.block_len(b_idx);
+                total += (blen as u64) * (meta.base as u64);
+            }
             let bw = meta.bit_width;
             if bw > 0 {
                 let ptr = base_ptr.add(meta.payload_offset as usize);
@@ -373,32 +907,27 @@ impl VarWidthPforColumn {
         self.count_ge_block_range_scalar(0, self.metas.len(), thr)
     }
 
-    /// Multi-threaded compressed-domain `count_ge(thr)` across `threads` OS worker threads.
+    /// Multi-threaded compressed-domain `count_ge(thr)` across persistent `SpinParkPool` workers.
     pub fn count_ge_mt(&self, thr: u32, threads: usize) -> usize {
         let nb = self.metas.len();
-        let nt = threads.max(1).min(nb.max(1));
         if self.len == 0 {
             return 0;
         }
+        let nt = threads.max(1).min(nb.max(1));
         if nt <= 1 || nb <= 1 {
             return self.count_ge(thr);
         }
-        let blocks_per_thread = nb.div_ceil(nt);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(nt);
-            for t in 0..nt {
-                let b_start = t * blocks_per_thread;
-                if b_start >= nb {
-                    break;
-                }
-                let b_end = (b_start + blocks_per_thread).min(nb);
-                handles.push(s.spawn(move || self.count_ge_block_range(b_start, b_end, thr)));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).sum()
-        })
+        global_pool().parallel_chunks_reduce(
+            nb,
+            1,
+            nt,
+            0usize,
+            |b_start, b_end| self.count_ge_block_range(b_start, b_end, thr),
+            |a, b| a + b,
+        )
     }
 
-    fn count_ge_block_range(&self, b_start: usize, b_end: usize, thr: u32) -> usize {
+    pub fn count_ge_block_range(&self, b_start: usize, b_end: usize, thr: u32) -> usize {
         if b_start >= b_end {
             return 0;
         }
@@ -413,9 +942,23 @@ impl VarWidthPforColumn {
 
     fn count_ge_block_range_scalar(&self, b_start: usize, b_end: usize, thr: u32) -> usize {
         let mut count = 0usize;
+        let mut sloped_buf = [0u32; VARPFOR_BLOCK_LEN];
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
             let blen = self.block_len(b_idx);
+            if meta.is_sloped() {
+                let sm = self.slope_meta(b_idx);
+                if thr <= sm.true_min {
+                    count += blen;
+                    continue;
+                }
+                if thr > sm.true_max {
+                    continue;
+                }
+                self.decode_block_u32_scalar(b_idx, &mut sloped_buf);
+                count += sloped_buf[..blen].iter().filter(|&&x| x >= thr).count();
+                continue;
+            }
             if thr <= meta.base {
                 count += blen;
                 continue;
@@ -449,9 +992,41 @@ impl VarWidthPforColumn {
     unsafe fn count_ge_block_range_avx2(&self, b_start: usize, b_end: usize, thr: u32) -> usize {
         let mut count = 0usize;
         let base_ptr = self.payload.as_ptr();
+        let mut sloped_buf = [0u32; VARPFOR_BLOCK_LEN];
+        let vthr = _mm256_set1_epi32(thr as i32);
+        let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFF);
+
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
             let blen = self.block_len(b_idx);
+            if meta.is_sloped() {
+                let sm = self.slope_meta(b_idx);
+                if thr <= sm.true_min {
+                    count += blen;
+                    continue;
+                }
+                if thr > sm.true_max {
+                    continue;
+                }
+                self.decode_block_u32_avx2(b_idx, &mut sloped_buf);
+                if blen == VARPFOR_BLOCK_LEN {
+                    let mut cnt32 = _mm256_setzero_si256();
+                    let p = sloped_buf.as_ptr() as *const __m256i;
+                    for t in 0..128 {
+                        let v = _mm256_loadu_si256(p.add(t));
+                        let ge = _mm256_cmpeq_epi32(_mm256_max_epu32(v, vthr), v);
+                        cnt32 = _mm256_sub_epi32(cnt32, ge);
+                    }
+                    let sum64 = _mm256_add_epi64(
+                        _mm256_and_si256(cnt32, mask_lo32),
+                        _mm256_srli_epi64(cnt32, 32),
+                    );
+                    count += hsum_u64_avx2(sum64) as usize;
+                } else {
+                    count += sloped_buf[..blen].iter().filter(|&&x| x >= thr).count();
+                }
+                continue;
+            }
             if thr <= meta.base {
                 count += blen;
                 continue;
@@ -499,7 +1074,7 @@ impl VarWidthPforColumn {
         self.count_between_block_range_scalar(0, self.metas.len(), lo, hi)
     }
 
-    /// Multi-threaded compressed-domain `count_between(lo, hi)` across `threads` OS worker threads.
+    /// Multi-threaded compressed-domain `count_between(lo, hi)` across persistent `SpinParkPool` workers.
     pub fn count_between_mt(&self, lo: u32, hi: u32, threads: usize) -> usize {
         if self.len == 0 || lo > hi {
             return 0;
@@ -509,24 +1084,17 @@ impl VarWidthPforColumn {
         if nt <= 1 || nb <= 1 {
             return self.count_between(lo, hi);
         }
-        let blocks_per_thread = nb.div_ceil(nt);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(nt);
-            for t in 0..nt {
-                let b_start = t * blocks_per_thread;
-                if b_start >= nb {
-                    break;
-                }
-                let b_end = (b_start + blocks_per_thread).min(nb);
-                handles.push(s.spawn(move || {
-                    self.count_between_block_range(b_start, b_end, lo, hi)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).sum()
-        })
+        global_pool().parallel_chunks_reduce(
+            nb,
+            1,
+            nt,
+            0usize,
+            |b_start, b_end| self.count_between_block_range(b_start, b_end, lo, hi),
+            |a, b| a + b,
+        )
     }
 
-    fn count_between_block_range(
+    pub fn count_between_block_range(
         &self,
         b_start: usize,
         b_end: usize,
@@ -553,11 +1121,28 @@ impl VarWidthPforColumn {
         hi: u32,
     ) -> usize {
         let mut count = 0usize;
+        let mut sloped_buf = [0u32; VARPFOR_BLOCK_LEN];
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
             let blen = self.block_len(b_idx);
-            let block_max = meta.base + meta.max_delta;
+            if meta.is_sloped() {
+                let sm = self.slope_meta(b_idx);
+                if hi < sm.true_min || lo > sm.true_max {
+                    continue;
+                }
+                if lo <= sm.true_min && hi >= sm.true_max {
+                    count += blen;
+                    continue;
+                }
+                self.decode_block_u32_scalar(b_idx, &mut sloped_buf);
+                count += sloped_buf[..blen]
+                    .iter()
+                    .filter(|&&x| x >= lo && x <= hi)
+                    .count();
+                continue;
+            }
 
+            let block_max = meta.base + meta.max_delta;
             if hi < meta.base || lo > block_max {
                 continue;
             }
@@ -584,7 +1169,6 @@ impl VarWidthPforColumn {
                     }
                 }
             } else if d_hi >= meta.max_delta {
-                // Guaranteed `d_lo >= 1` because `d_lo == 0 && d_hi >= max_delta` was caught above!
                 count += count_ge_block_scalar(&self.payload[off..off + bbytes], bw, d_lo);
             } else if d_hi >= max_slot {
                 let base_ge = if d_lo == 0 {
@@ -627,12 +1211,48 @@ impl VarWidthPforColumn {
     ) -> usize {
         let mut count = 0usize;
         let base_ptr = self.payload.as_ptr();
+        let mut sloped_buf = [0u32; VARPFOR_BLOCK_LEN];
+        let vlo = _mm256_set1_epi32(lo as i32);
+        let vspan = _mm256_set1_epi32(hi.wrapping_sub(lo) as i32);
+        let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFF);
 
         for b_idx in b_start..b_end {
             let meta = &self.metas[b_idx];
             let blen = self.block_len(b_idx);
-            let block_max = meta.base + meta.max_delta;
+            if meta.is_sloped() {
+                let sm = self.slope_meta(b_idx);
+                if hi < sm.true_min || lo > sm.true_max {
+                    continue;
+                }
+                if lo <= sm.true_min && hi >= sm.true_max {
+                    count += blen;
+                    continue;
+                }
+                self.decode_block_u32_avx2(b_idx, &mut sloped_buf);
+                if blen == VARPFOR_BLOCK_LEN {
+                    let mut cnt32 = _mm256_setzero_si256();
+                    let p = sloped_buf.as_ptr() as *const __m256i;
+                    for t in 0..128 {
+                        let v = _mm256_loadu_si256(p.add(t));
+                        let sh = _mm256_sub_epi32(v, vlo);
+                        let in_rng = _mm256_cmpeq_epi32(_mm256_max_epu32(sh, vspan), vspan);
+                        cnt32 = _mm256_sub_epi32(cnt32, in_rng);
+                    }
+                    let sum64 = _mm256_add_epi64(
+                        _mm256_and_si256(cnt32, mask_lo32),
+                        _mm256_srli_epi64(cnt32, 32),
+                    );
+                    count += hsum_u64_avx2(sum64) as usize;
+                } else {
+                    count += sloped_buf[..blen]
+                        .iter()
+                        .filter(|&&x| x >= lo && x <= hi)
+                        .count();
+                }
+                continue;
+            }
 
+            let block_max = meta.base + meta.max_delta;
             if hi < meta.base || lo > block_max {
                 continue;
             }
@@ -686,5 +1306,21 @@ impl VarWidthPforColumn {
             }
         }
         count
+    }
+}
+
+#[inline]
+fn clear_tail_bits_1024(mask: &mut [u64; 16], blen: usize) {
+    let w_idx = blen >> 6;
+    let bit = blen & 63;
+    if w_idx < 16 {
+        if bit == 0 {
+            mask[w_idx] = 0;
+        } else {
+            mask[w_idx] &= (1u64 << bit) - 1;
+        }
+        for slot in &mut mask[(w_idx + 1)..16] {
+            *slot = 0;
+        }
     }
 }

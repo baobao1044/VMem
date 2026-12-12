@@ -14,6 +14,10 @@
 #[cfg(not(any(windows, unix)))]
 compile_error!("hyperram_win11 only supports Windows and Unix targets.");
 
+use core::ptr::NonNull;
+use std::sync::OnceLock;
+use std::time::Instant;
+
 #[cfg(windows)]
 use core::ffi::c_void;
 #[cfg(windows)]
@@ -63,6 +67,29 @@ const PROCESS_NAME_NATIVE: u32 = 1;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 #[cfg(windows)]
 const MAX_PATH: usize = 260;
+
+#[cfg(windows)]
+const TOKEN_QUERY: u32 = 0x0008;
+#[cfg(windows)]
+const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+#[cfg(windows)]
+const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+#[cfg(windows)]
+const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
+#[cfg(windows)]
+const MEM_COMMIT: u32 = 0x0000_1000;
+#[cfg(windows)]
+const MEM_RESERVE: u32 = 0x0000_2000;
+#[cfg(windows)]
+const MEM_RELEASE: u32 = 0x0000_8000;
+#[cfg(windows)]
+const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+#[cfg(windows)]
+const PAGE_READWRITE: u32 = 0x04;
+
+/// Hardware 2 MiB Large-Page / Transparent HugePage granule size (2,097,152 bytes).
+pub const LARGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -170,6 +197,29 @@ struct ProcessEntry32W {
     sz_exe_file: [u16; MAX_PATH],
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Luid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LuidAndAttributes {
+    luid: Luid,
+    attributes: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct TokenPrivileges {
+    privilege_count: u32,
+    privileges: [LuidAndAttributes; 1],
+}
+
 #[cfg(all(windows, target_pointer_width = "64"))]
 const _: () = {
     assert!(size_of::<MemoryStatusEx>() == 64);
@@ -178,6 +228,9 @@ const _: () = {
     assert!(size_of::<SystemLogicalProcessorInformation>() == 32);
     assert!(size_of::<ProcessMemoryCountersEx>() == 80);
     assert!(size_of::<ProcessEntry32W>() == 568);
+    assert!(size_of::<Luid>() == 8);
+    assert!(size_of::<LuidAndAttributes>() == 12);
+    assert!(size_of::<TokenPrivileges>() == 16);
 };
 
 #[cfg(windows)]
@@ -205,10 +258,44 @@ extern "system" {
     fn K32EmptyWorkingSet(h_process: Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThread() -> Handle;
+    fn SetThreadAffinityMask(h_thread: Handle, dw_thread_affinity_mask: usize) -> usize;
     fn GetLastError() -> u32;
+    fn SetLastError(dw_err_code: u32);
+    fn GetLargePageMinimum() -> usize;
+    fn VirtualAlloc(
+        lp_address: *mut c_void,
+        dw_size: usize,
+        fl_allocation_type: u32,
+        fl_protect: u32,
+    ) -> *mut c_void;
+    fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
     fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: Handle,
+        desired_access: u32,
+        token_handle: *mut Handle,
+    ) -> i32;
+    fn LookupPrivilegeValueW(
+        lp_system_name: *const u16,
+        lp_name: *const u16,
+        lp_luid: *mut Luid,
+    ) -> i32;
+    fn AdjustTokenPrivileges(
+        token_handle: Handle,
+        disable_all_privileges: i32,
+        new_state: *const TokenPrivileges,
+        buffer_length: u32,
+        previous_state: *mut TokenPrivileges,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
@@ -226,6 +313,22 @@ extern "C" {
 #[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+extern "C" {
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: isize,
+    ) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+    fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
+    fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut usize) -> i32;
 }
 
 /// RAII wrapper around an owned Win32 `HANDLE` ensuring `CloseHandle` is always called on drop.
@@ -1445,6 +1548,1059 @@ pub fn trim_current_process_working_set() -> Result<(u64, u64), String> {
     Ok((before, after))
 }
 
+// ============================================================================
+// v5.0: Dynamic `SeLockMemoryPrivilege` + 2 MiB Large-Page / HugePage Slab +
+//       Timing-Guided RDTSCP Dual-Channel Bandwidth Sieve + Core Affinity
+// ============================================================================
+
+/// Result of attempting to enable OS 2 MiB Large Pages (`SeLockMemoryPrivilege` on Windows,
+/// Transparent HugePages / `MADV_HUGEPAGE` on Linux).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LargePagePrivilegeStatus {
+    pub enabled: bool,
+    pub large_page_min_bytes: usize,
+    pub detail: String,
+}
+
+/// Physical/virtual backing mechanism obtained for a [`LargePageSlab`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabBackingKind {
+    /// Non-pageable 2 MiB hardware OS Large Pages (`VirtualAlloc(MEM_LARGE_PAGES)`).
+    OsLargePages2M,
+    /// 2 MiB-aligned region backed by Linux `MADV_HUGEPAGE` Transparent HugePages.
+    ThpAligned2M,
+    /// 2 MiB-aligned virtual region committed in standard 4 KiB pages (graceful unprivileged fallback).
+    VirtualAligned2M,
+}
+
+/// Micro-benchmark probe measurement for a single 2 MiB [`LargePageSlab`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabBandwidthProbe {
+    pub bandwidth_gbs: f64,
+    pub cycles_per_cache_line: f64,
+    pub backing: SlabBackingKind,
+}
+
+/// Telemetry emitted by [`sieve_dual_channel_2m_slabs`] isolating high-bandwidth Dual-Channel
+/// 2 MiB frames from slower Flex-Mode Single-Channel frames under `VBS=2`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualChannelSieveReport {
+    pub privilege: LargePagePrivilegeStatus,
+    pub backing: SlabBackingKind,
+    pub probed_frames: usize,
+    pub kept_frames: usize,
+    pub discarded_frames: usize,
+    pub fastest_gbs: f64,
+    pub median_kept_gbs: f64,
+    pub slowest_discarded_gbs: f64,
+    pub dual_channel_frames: usize,
+}
+
+/// Dynamically enables `SeLockMemoryPrivilege` on the calling process token via `advapi32.dll`
+/// (`OpenProcessToken` + `LookupPrivilegeValueW` + `AdjustTokenPrivileges(SE_PRIVILEGE_ENABLED)`),
+/// returning a cached [`LargePagePrivilegeStatus`] with graceful fallback when unprivileged.
+pub fn enable_large_page_privilege() -> LargePagePrivilegeStatus {
+    static STATUS: OnceLock<LargePagePrivilegeStatus> = OnceLock::new();
+    STATUS.get_or_init(enable_large_page_privilege_uncached).clone()
+}
+
+#[cfg(windows)]
+fn enable_large_page_privilege_uncached() -> LargePagePrivilegeStatus {
+    // SAFETY: `GetLargePageMinimum` takes no parameters and returns 0 if large pages are unsupported.
+    let min_bytes = unsafe { GetLargePageMinimum() };
+    if min_bytes == 0 {
+        return LargePagePrivilegeStatus {
+            enabled: false,
+            large_page_min_bytes: LARGE_PAGE_BYTES,
+            detail: "GetLargePageMinimum returned 0 (CPU/OS large pages unavailable)".to_string(),
+        };
+    }
+
+    let mut raw_token: Handle = null_mut();
+    // SAFETY: `GetCurrentProcess()` pseudo-handle and stack `raw_token` pointer are valid.
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw_token,
+        )
+    };
+    let Some(token) = (if opened != 0 {
+        OwnedHandle::from_raw(raw_token)
+    } else {
+        None
+    }) else {
+        return LargePagePrivilegeStatus {
+            enabled: false,
+            large_page_min_bytes: min_bytes,
+            detail: format!(
+                "OpenProcessToken failed with Win32 error {}",
+                last_win32_error()
+            ),
+        };
+    };
+
+    // Null-terminated UTF-16 "SeLockMemoryPrivilege\0"
+    let priv_name: [u16; 22] = [
+        b'S' as u16, b'e' as u16, b'L' as u16, b'o' as u16, b'c' as u16, b'k' as u16,
+        b'M' as u16, b'e' as u16, b'm' as u16, b'o' as u16, b'r' as u16, b'y' as u16,
+        b'P' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'i' as u16, b'l' as u16,
+        b'e' as u16, b'g' as u16, b'e' as u16, 0,
+    ];
+    let mut luid = Luid {
+        low_part: 0,
+        high_part: 0,
+    };
+    // SAFETY: `priv_name` is NUL-terminated UTF-16 and `luid` is a valid writable `Luid`.
+    let looked_up = unsafe { LookupPrivilegeValueW(null_mut(), priv_name.as_ptr(), &mut luid) };
+    if looked_up == 0 {
+        return LargePagePrivilegeStatus {
+            enabled: false,
+            large_page_min_bytes: min_bytes,
+            detail: format!(
+                "LookupPrivilegeValueW(SeLockMemoryPrivilege) failed with Win32 error {}",
+                last_win32_error()
+            ),
+        };
+    }
+
+    let tp = TokenPrivileges {
+        privilege_count: 1,
+        privileges: [LuidAndAttributes {
+            luid,
+            attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+
+    // CRITICAL: `AdjustTokenPrivileges` returns TRUE even when the token lacks the privilege,
+    // signaling refusal via `GetLastError() == ERROR_NOT_ALL_ASSIGNED (1300)`.
+    // SAFETY: `token.raw()` has `TOKEN_ADJUST_PRIVILEGES` and `tp` is valid.
+    let (adj_ok, adj_err) = unsafe {
+        SetLastError(0);
+        let ok = AdjustTokenPrivileges(
+            token.raw(),
+            0,
+            &tp,
+            0,
+            null_mut(),
+            null_mut(),
+        );
+        (ok, GetLastError())
+    };
+
+    if adj_ok != 0 && adj_err == 0 {
+        LargePagePrivilegeStatus {
+            enabled: true,
+            large_page_min_bytes: min_bytes,
+            detail: format!(
+                "SeLockMemoryPrivilege enabled (large_page_min={} KiB)",
+                min_bytes / 1024
+            ),
+        }
+    } else if adj_ok != 0 && adj_err == ERROR_NOT_ALL_ASSIGNED {
+        LargePagePrivilegeStatus {
+            enabled: false,
+            large_page_min_bytes: min_bytes,
+            detail: "SeLockMemoryPrivilege not assigned to current user token (ERROR_NOT_ALL_ASSIGNED=1300); using 2 MiB-aligned fallback".to_string(),
+        }
+    } else {
+        LargePagePrivilegeStatus {
+            enabled: false,
+            large_page_min_bytes: min_bytes,
+            detail: format!(
+                "AdjustTokenPrivileges failed (ok={adj_ok}, last_error={adj_err}); using 2 MiB-aligned fallback"
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn enable_large_page_privilege_uncached() -> LargePagePrivilegeStatus {
+    let mut huge_kb: usize = 2048;
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("Hugepagesize:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<usize>().ok())
+                {
+                    if kb > 0 {
+                        huge_kb = kb;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let min_bytes = huge_kb.saturating_mul(1024).max(LARGE_PAGE_BYTES);
+    if let Ok(thp) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") {
+        let trimmed = thp.trim();
+        let enabled = trimmed.contains("[always]") || trimmed.contains("[madvise]");
+        return LargePagePrivilegeStatus {
+            enabled,
+            large_page_min_bytes: min_bytes,
+            detail: format!("Linux THP status: {trimmed}"),
+        };
+    }
+    LargePagePrivilegeStatus {
+        enabled: cfg!(target_os = "linux"),
+        large_page_min_bytes: min_bytes,
+        detail: "Unix MADV_HUGEPAGE / 2 MiB-aligned slab fallback".to_string(),
+    }
+}
+
+/// Owned, RAII-managed `2 MiB`-aligned memory slab backed by `MEM_LARGE_PAGES` (Windows) or
+/// `MADV_HUGEPAGE` (Linux) when available, with automatic race-free `2 MiB`-aligned fallback.
+pub struct LargePageSlab {
+    ptr: NonNull<u8>,
+    len: usize,
+    capacity: usize,
+    backing: SlabBackingKind,
+    #[cfg(windows)]
+    raw_alloc_base: *mut c_void,
+    #[cfg(all(unix, target_os = "linux"))]
+    mmap_base: *mut core::ffi::c_void,
+    #[cfg(all(unix, target_os = "linux"))]
+    mmap_len: usize,
+}
+
+// SAFETY: `LargePageSlab` has sole ownership of its virtual memory allocation and frees it on Drop.
+unsafe impl Send for LargePageSlab {}
+// SAFETY: Shared `&LargePageSlab` only permits immutable slice reads (`&[u8]`).
+unsafe impl Sync for LargePageSlab {}
+
+impl core::fmt::Debug for LargePageSlab {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LargePageSlab")
+            .field("addr", &self.ptr)
+            .field("len", &self.len)
+            .field("capacity", &self.capacity)
+            .field("backing", &self.backing)
+            .finish()
+    }
+}
+
+impl LargePageSlab {
+    /// Allocates `num_frames` contiguous `2 MiB` frames (`num_frames * 2 MiB` bytes),
+    /// preferring hardware `MEM_LARGE_PAGES` / `MADV_HUGEPAGE` with automatic `2 MiB`-aligned fallback.
+    pub fn alloc_2m_frames(num_frames: usize) -> Result<Self, String> {
+        if num_frames == 0 {
+            return Self::alloc_bytes_aligned(0);
+        }
+        let byte_len = num_frames
+            .checked_mul(LARGE_PAGE_BYTES)
+            .ok_or_else(|| "2 MiB frame allocation size overflow".to_string())?;
+        Self::alloc_internal(byte_len, true)
+    }
+
+    /// Allocates at least `byte_len` zero-initialized bytes at a `2 MiB`-aligned base address,
+    /// automatically promoting slabs `>= 512 KiB` to OS `2 MiB` Large Pages / `MADV_HUGEPAGE` when available.
+    pub fn alloc_bytes_aligned(byte_len: usize) -> Result<Self, String> {
+        let try_os_large = byte_len >= (LARGE_PAGE_BYTES / 4);
+        Self::alloc_internal(byte_len, try_os_large)
+    }
+
+    fn empty_dangling() -> Self {
+        // `LARGE_PAGE_BYTES` (0x20_0000) is non-null and 2 MiB-aligned.
+        let ptr = NonNull::new(LARGE_PAGE_BYTES as *mut u8).expect("non-null 2 MiB aligned sentinel");
+        Self {
+            ptr,
+            len: 0,
+            capacity: 0,
+            backing: SlabBackingKind::VirtualAligned2M,
+            #[cfg(windows)]
+            raw_alloc_base: null_mut(),
+            #[cfg(all(unix, target_os = "linux"))]
+            mmap_base: core::ptr::null_mut(),
+            #[cfg(all(unix, target_os = "linux"))]
+            mmap_len: 0,
+        }
+    }
+
+    #[cfg(windows)]
+    fn alloc_internal(byte_len: usize, try_os_large: bool) -> Result<Self, String> {
+        if byte_len == 0 {
+            return Ok(Self::empty_dangling());
+        }
+
+        let priv_status = if try_os_large {
+            Some(enable_large_page_privilege())
+        } else {
+            None
+        };
+
+        // 1. Try hardware non-pageable 2 MiB Large Pages if `SeLockMemoryPrivilege` is active.
+        if let Some(ref st) = priv_status {
+            if st.enabled && st.large_page_min_bytes > 0 {
+                let gran = st.large_page_min_bytes.max(LARGE_PAGE_BYTES);
+                if let Some(rem) = byte_len.checked_add(gran - 1) {
+                    let large_cap = (rem / gran) * gran;
+                    // SAFETY: `large_cap` is a positive multiple of `GetLargePageMinimum()`.
+                    let lp = unsafe {
+                        VirtualAlloc(
+                            null_mut(),
+                            large_cap,
+                            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                            PAGE_READWRITE,
+                        )
+                    };
+                    if let Some(nn) = NonNull::new(lp as *mut u8) {
+                        debug_assert_eq!((nn.as_ptr() as usize) & (LARGE_PAGE_BYTES - 1), 0);
+                        return Ok(Self {
+                            ptr: nn,
+                            len: byte_len,
+                            capacity: large_cap,
+                            backing: SlabBackingKind::OsLargePages2M,
+                            raw_alloc_base: lp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Graceful race-free 2 MiB-aligned fallback:
+        //    Reserve `commit_cap + 2 MiB` virtual address space (0 physical RAM / 0 commit charge for padding),
+        //    then commit ONLY `[aligned_addr .. aligned_addr + commit_cap]`.
+        let commit_cap = byte_len
+            .checked_add(4095)
+            .map(|n| n & !4095)
+            .ok_or_else(|| "allocation size overflow".to_string())?;
+        let reserve_bytes = commit_cap
+            .checked_add(LARGE_PAGE_BYTES)
+            .ok_or_else(|| "reservation size overflow".to_string())?;
+
+        // SAFETY: Reserving virtual address range without committing physical backing yet.
+        let raw_base =
+            unsafe { VirtualAlloc(null_mut(), reserve_bytes, MEM_RESERVE, PAGE_READWRITE) };
+        if raw_base.is_null() {
+            return Err(format!(
+                "VirtualAlloc(MEM_RESERVE, {reserve_bytes} B) failed with Win32 error {}",
+                last_win32_error()
+            ));
+        }
+
+        let aligned_addr =
+            ((raw_base as usize) + (LARGE_PAGE_BYTES - 1)) & !(LARGE_PAGE_BYTES - 1);
+        // SAFETY: `[aligned_addr .. aligned_addr + commit_cap]` lies strictly inside `[raw_base .. raw_base + reserve_bytes]`.
+        let committed = unsafe {
+            VirtualAlloc(
+                aligned_addr as *mut c_void,
+                commit_cap,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        let Some(nn) = NonNull::new(committed as *mut u8) else {
+            let err = last_win32_error();
+            // SAFETY: Freeing `raw_base` reservation on commit failure.
+            unsafe {
+                let _ = VirtualFree(raw_base, 0, MEM_RELEASE);
+            }
+            return Err(format!(
+                "VirtualAlloc(MEM_COMMIT, {commit_cap} B) failed with Win32 error {err}"
+            ));
+        };
+
+        Ok(Self {
+            ptr: nn,
+            len: byte_len,
+            capacity: commit_cap,
+            backing: SlabBackingKind::VirtualAligned2M,
+            raw_alloc_base: raw_base,
+        })
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn alloc_internal(byte_len: usize, try_os_large: bool) -> Result<Self, String> {
+        if byte_len == 0 {
+            return Ok(Self::empty_dangling());
+        }
+        const PROT_READ_WRITE: i32 = 0x1 | 0x2;
+        const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+        const MADV_HUGEPAGE: i32 = 14;
+        const MAP_FAILED_ADDR: usize = usize::MAX;
+
+        let gran = if try_os_large { LARGE_PAGE_BYTES } else { 4096 };
+        let commit_cap = byte_len
+            .checked_add(gran - 1)
+            .map(|n| (n / gran) * gran)
+            .ok_or_else(|| "allocation size overflow".to_string())?;
+        let map_len = commit_cap
+            .checked_add(LARGE_PAGE_BYTES)
+            .ok_or_else(|| "mmap length overflow".to_string())?;
+
+        // SAFETY: Anonymous private `mmap` of `map_len` bytes.
+        let raw = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                map_len,
+                PROT_READ_WRITE,
+                MAP_PRIVATE_ANON,
+                -1,
+                0,
+            )
+        };
+        if raw.is_null() || (raw as usize) == MAP_FAILED_ADDR {
+            return Err(format!("mmap({map_len} B) failed"));
+        }
+
+        let aligned_addr = ((raw as usize) + (LARGE_PAGE_BYTES - 1)) & !(LARGE_PAGE_BYTES - 1);
+        let mut backing = SlabBackingKind::VirtualAligned2M;
+        if try_os_large {
+            // SAFETY: `[aligned_addr .. aligned_addr + commit_cap]` is 2 MiB-aligned inside `raw`.
+            let adv_rc = unsafe {
+                madvise(
+                    aligned_addr as *mut core::ffi::c_void,
+                    commit_cap,
+                    MADV_HUGEPAGE,
+                )
+            };
+            if adv_rc == 0 {
+                backing = SlabBackingKind::ThpAligned2M;
+            }
+        }
+
+        let nn = NonNull::new(aligned_addr as *mut u8).expect("aligned mmap pointer non-null");
+        Ok(Self {
+            ptr: nn,
+            len: byte_len,
+            capacity: commit_cap,
+            backing,
+            mmap_base: raw,
+            mmap_len: map_len,
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn alloc_internal(byte_len: usize, _try_os_large: bool) -> Result<Self, String> {
+        if byte_len == 0 {
+            return Ok(Self::empty_dangling());
+        }
+        let cap = byte_len
+            .checked_add(4095)
+            .map(|n| n & !4095)
+            .ok_or_else(|| "allocation size overflow".to_string())?;
+        let layout = std::alloc::Layout::from_size_align(cap, LARGE_PAGE_BYTES)
+            .map_err(|e| format!("invalid 2 MiB layout: {e}"))?;
+        // SAFETY: `cap > 0` and `LARGE_PAGE_BYTES` is a power of two.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(nn) = NonNull::new(raw) else {
+            return Err(format!("alloc_zeroed({cap} B, align=2MiB) failed"));
+        };
+        Ok(Self {
+            ptr: nn,
+            len: byte_len,
+            capacity: cap,
+            backing: SlabBackingKind::VirtualAligned2M,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn backing(&self) -> SlabBackingKind {
+        self.backing
+    }
+
+    #[inline]
+    pub fn is_2m_aligned(&self) -> bool {
+        ((self.ptr.as_ptr() as usize) & (LARGE_PAGE_BYTES - 1)) == 0
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `[self.ptr .. self.ptr + self.len]` is committed, initialized, and exclusively owned.
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `[self.ptr .. self.ptr + self.len]` is committed, initialized, and mutably borrowed.
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl Drop for LargePageSlab {
+    fn drop(&mut self) {
+        if self.capacity == 0 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if !self.raw_alloc_base.is_null() {
+                // SAFETY: `raw_alloc_base` is the base address returned by `VirtualAlloc(MEM_RESERVE)`.
+                unsafe {
+                    let _ = VirtualFree(self.raw_alloc_base, 0, MEM_RELEASE);
+                }
+            }
+        }
+        #[cfg(all(unix, target_os = "linux"))]
+        {
+            if !self.mmap_base.is_null() && self.mmap_len > 0 {
+                // SAFETY: `mmap_base` and `mmap_len` match the original `mmap` call.
+                unsafe {
+                    let _ = munmap(self.mmap_base, self.mmap_len);
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.capacity, LARGE_PAGE_BYTES)
+            {
+                // SAFETY: Allocated with the identical `layout` via `std::alloc::alloc_zeroed`.
+                unsafe {
+                    std::alloc::dealloc(self.ptr.as_ptr(), layout);
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` on x86_64 hosts whose CPU/hypervisor exposes the serialized `RDTSCP` instruction
+/// (`CPUID.80000001H:EDX[27]`), falling back to `LFENCE + RDTSC` on restricted VMs (e.g. `qemu64`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_rdtscp() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+            let supported = if max_ext >= 0x8000_0001 {
+                (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 27)) != 0
+            } else {
+                false
+            };
+            STATE.store(if supported { 1 } else { 2 }, Ordering::Relaxed);
+            supported
+        }
+    }
+}
+
+/// Reads the serialized x86_64 Time-Stamp Counter + processor ID via `RDTSCP` (`(tsc, aux_cpu_id)`),
+/// with automatic `LFENCE + RDTSC` fallback if `RDTSCP` is masked by a VM hypervisor.
+#[inline]
+pub fn rdtscp_cycles() -> (u64, u32) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if has_rdtscp() {
+            let mut aux: u32 = 0;
+            let tsc = core::arch::x86_64::__rdtscp(&mut aux);
+            (tsc, aux)
+        } else {
+            core::arch::x86_64::_mm_lfence();
+            let tsc = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            (tsc, 0)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (0, 0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn probe_2m_dram_avx2_once(ptr: *mut u8, byte_len: usize, pattern: u64) -> (f64, f64) {
+    use core::arch::x86_64::*;
+
+    let chunks_256b = byte_len / 256;
+    let vpat = _mm256_set1_epi64x(pattern as i64);
+
+    // Step 1: Non-temporal `VMOVNTDQ` (`_mm256_stream_si256`) across the entire 2 MiB frame.
+    // Faults physical backing AND invalidates any stale L1/L2/L3 cache lines per Intel SDM §10.4.6.2,
+    // guaranteeing the subsequent AVX2 load sweep fetches 100% of cache lines from physical DRAM!
+    let mut dst = ptr as *mut __m256i;
+    for _ in 0..chunks_256b {
+        _mm256_stream_si256(dst, vpat);
+        _mm256_stream_si256(dst.add(1), vpat);
+        _mm256_stream_si256(dst.add(2), vpat);
+        _mm256_stream_si256(dst.add(3), vpat);
+        _mm256_stream_si256(dst.add(4), vpat);
+        _mm256_stream_si256(dst.add(5), vpat);
+        _mm256_stream_si256(dst.add(6), vpat);
+        _mm256_stream_si256(dst.add(7), vpat);
+        dst = dst.add(8);
+    }
+    _mm_sfence();
+    _mm_lfence();
+
+    // Step 2: Serialized `RDTSCP` (or `LFENCE + RDTSC`) + `Instant` cold-DRAM 8x-YMM burst read sweep.
+    let use_rdtscp = has_rdtscp();
+    let mut aux0 = 0u32;
+    let mut aux1 = 0u32;
+    let t0 = Instant::now();
+    let c0 = if use_rdtscp {
+        __rdtscp(&mut aux0)
+    } else {
+        _mm_lfence();
+        _rdtsc()
+    };
+
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut acc2 = _mm256_setzero_si256();
+    let mut acc3 = _mm256_setzero_si256();
+    let mut src = ptr as *const __m256i;
+    for _ in 0..chunks_256b {
+        let a = _mm256_load_si256(src);
+        let b = _mm256_load_si256(src.add(1));
+        let c = _mm256_load_si256(src.add(2));
+        let d = _mm256_load_si256(src.add(3));
+        let e = _mm256_load_si256(src.add(4));
+        let f = _mm256_load_si256(src.add(5));
+        let g = _mm256_load_si256(src.add(6));
+        let h = _mm256_load_si256(src.add(7));
+        acc0 = _mm256_xor_si256(acc0, _mm256_or_si256(a, e));
+        acc1 = _mm256_xor_si256(acc1, _mm256_or_si256(b, f));
+        acc2 = _mm256_xor_si256(acc2, _mm256_or_si256(c, g));
+        acc3 = _mm256_xor_si256(acc3, _mm256_or_si256(d, h));
+        src = src.add(8);
+    }
+    let merged = _mm256_xor_si256(
+        _mm256_xor_si256(acc0, acc1),
+        _mm256_xor_si256(acc2, acc3),
+    );
+    std::hint::black_box(merged);
+
+    _mm_lfence();
+    let c1 = if use_rdtscp {
+        __rdtscp(&mut aux1)
+    } else {
+        _rdtsc()
+    };
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    let cycles = c1.saturating_sub(c0) as f64;
+    let lines = (chunks_256b * 4).max(1) as f64;
+    let gbs = ((chunks_256b * 256) as f64) / secs / 1e9;
+    (gbs, cycles / lines)
+}
+
+/// Measures the true cold-DRAM read bandwidth (`GB/s`) and `RDTSCP` cycles/cache-line of a [`LargePageSlab`]
+/// without Ring-0 PFN inspection (compatible with Windows 11 `VBS=2` HVCI).
+///
+/// Restores zero-initialized contents upon completion so returned slabs remain cleanly zeroed.
+pub fn probe_slab_dram_bandwidth(slab: &mut LargePageSlab) -> SlabBandwidthProbe {
+    let backing = slab.backing();
+    let byte_len = slab.capacity_bytes() & !255;
+    if byte_len < 256 || !slab.is_2m_aligned() {
+        return SlabBandwidthProbe {
+            bandwidth_gbs: 0.0,
+            cycles_per_cache_line: 0.0,
+            backing,
+        };
+    }
+
+    let mut samples_gbs = [0.0f64; 3];
+    let mut samples_cyc = [0.0f64; 3];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            let ptr = slab.as_mut_ptr();
+            for trial in 0..3usize {
+                // Final trial writes `0` so the slab is left completely zero-initialized!
+                let pat = if trial == 2 {
+                    0u64
+                } else {
+                    0xA55A_F00F_3CC3_6996u64 ^ (trial as u64)
+                };
+                // SAFETY: AVX2 verified at runtime, `ptr` is 2 MiB-aligned (hence 32B-aligned) with `byte_len` committed bytes.
+                let (gbs, cyc) = unsafe { probe_2m_dram_avx2_once(ptr, byte_len, pat) };
+                samples_gbs[trial] = gbs;
+                samples_cyc[trial] = cyc;
+            }
+            // Median of 3 trials eliminates OS interrupt outliers while preserving true channel speed.
+            let mut idx = [0usize, 1, 2];
+            idx.sort_by(|&a, &b| samples_gbs[a].total_cmp(&samples_gbs[b]));
+            let med = idx[1];
+            return SlabBandwidthProbe {
+                bandwidth_gbs: samples_gbs[med],
+                cycles_per_cache_line: samples_cyc[med],
+                backing,
+            };
+        }
+    }
+
+    // Portable non-AVX2 fallback
+    let slice = slab.as_mut_slice();
+    for trial in 0..3usize {
+        let fill_b = if trial == 2 { 0u8 } else { 0x5Au8 };
+        slice.fill(fill_b);
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for chunk in slice.chunks_exact(64) {
+            acc ^= u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        }
+        std::hint::black_box(acc);
+        let secs = t0.elapsed().as_secs_f64().max(1e-9);
+        samples_gbs[trial] = (slice.len() as f64) / secs / 1e9;
+        samples_cyc[trial] = 0.0;
+    }
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&a, &b| samples_gbs[a].total_cmp(&samples_gbs[b]));
+    let med = idx[1];
+    SlabBandwidthProbe {
+        bandwidth_gbs: samples_gbs[med],
+        cycles_per_cache_line: samples_cyc[med],
+        backing,
+    }
+}
+
+/// Timing-Guided `2 MiB` Dual-Channel Bandwidth Sieve (`VBS=2` user-mode safe).
+///
+/// Allocates `target_frames + safe_oversample` `2 MiB` slabs, pins the probe thread transiently
+/// to a physical core for jitter-free `RDTSCP` measurement, probes each slab's cold-DRAM bandwidth,
+/// retains the fastest `target_frames` slabs (preferentially isolating Dual-Channel interleaved DRAM
+/// over slower Flex-Mode Single-Channel tail frames), and immediately releases the slower frames back to the OS.
+pub fn sieve_dual_channel_2m_slabs(
+    target_frames: usize,
+    oversample_extra_frames: usize,
+) -> Result<(Vec<LargePageSlab>, DualChannelSieveReport), String> {
+    let privilege = enable_large_page_privilege();
+    if target_frames == 0 {
+        return Ok((
+            Vec::new(),
+            DualChannelSieveReport {
+                privilege,
+                backing: SlabBackingKind::VirtualAligned2M,
+                probed_frames: 0,
+                kept_frames: 0,
+                discarded_frames: 0,
+                fastest_gbs: 0.0,
+                median_kept_gbs: 0.0,
+                slowest_discarded_gbs: 0.0,
+                dual_channel_frames: 0,
+            },
+        ));
+    }
+
+    // Guard physical RAM budget: never oversample past 25% of currently available physical RAM.
+    let safe_max_frames = match query_system_ram() {
+        Ok(ram) => ((ram.avail_phys_bytes / 4) as usize / LARGE_PAGE_BYTES).max(target_frames),
+        Err(_) => target_frames.saturating_add(oversample_extra_frames.min(8)),
+    };
+    let desired_total = target_frames
+        .saturating_add(oversample_extra_frames)
+        .min(safe_max_frames)
+        .max(target_frames);
+
+    let mut candidates: Vec<LargePageSlab> = Vec::with_capacity(desired_total);
+    for idx in 0..desired_total {
+        match LargePageSlab::alloc_2m_frames(1) {
+            Ok(slab) => candidates.push(slab),
+            Err(e) => {
+                if idx < target_frames {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+
+    // Transiently pin probe thread to physical core 0 so OS migration cannot skew RDTSCP deltas;
+    // original thread affinity is automatically restored when `_affinity_guard` drops.
+    let _affinity_guard = pin_current_thread_to_physical_core_scoped(0).ok();
+
+    let mut measured: Vec<(LargePageSlab, SlabBandwidthProbe)> =
+        Vec::with_capacity(candidates.len());
+    for mut slab in candidates {
+        let probe = probe_slab_dram_bandwidth(&mut slab);
+        measured.push((slab, probe));
+    }
+
+    // Sort descending by measured cold-DRAM bandwidth (`GB/s`), tie-breaking by lower `cycles_per_cache_line`.
+    measured.sort_by(|(_, a), (_, b)| {
+        b.bandwidth_gbs
+            .total_cmp(&a.bandwidth_gbs)
+            .then_with(|| a.cycles_per_cache_line.total_cmp(&b.cycles_per_cache_line))
+    });
+
+    let probed_frames = measured.len();
+    let fastest_gbs = measured.first().map_or(0.0, |(_, p)| p.bandwidth_gbs);
+    let primary_backing = measured
+        .first()
+        .map_or(SlabBackingKind::VirtualAligned2M, |(_, p)| p.backing);
+
+    let discarded_tail = measured.split_off(target_frames);
+    let discarded_frames = discarded_tail.len();
+    let slowest_discarded_gbs = discarded_tail
+        .last()
+        .map_or(0.0, |(_, p)| p.bandwidth_gbs);
+    // Immediately return slower Single-Channel frames to the OS!
+    drop(discarded_tail);
+
+    let median_kept_gbs = measured[measured.len() / 2].1.bandwidth_gbs;
+    // Dual-channel frames either stay within >= 75% of the peak observed DRAM channel bandwidth
+    // (when bimodal Flex-Mode is active, single-channel drops to ~50% of dual-channel) or >= 18.0 GB/s.
+    let dc_cutoff = (fastest_gbs * 0.75).min(18.0).max(fastest_gbs * 0.68);
+    let dual_channel_frames = measured
+        .iter()
+        .filter(|(_, p)| p.bandwidth_gbs >= dc_cutoff && p.bandwidth_gbs > 0.0)
+        .count();
+
+    let kept_slabs: Vec<LargePageSlab> = measured.into_iter().map(|(s, _)| s).collect();
+    let report = DualChannelSieveReport {
+        privilege,
+        backing: primary_backing,
+        probed_frames,
+        kept_frames: kept_slabs.len(),
+        discarded_frames,
+        fastest_gbs,
+        median_kept_gbs,
+        slowest_discarded_gbs,
+        dual_channel_frames,
+    };
+    Ok((kept_slabs, report))
+}
+
+/// Returns the sorted primary logical CPU index for each distinct physical CPU core
+/// (e.g. `[0, 2, 4, 6]` on a 4C/8T SMT processor), eliminating Hyper-Threading sibling contention.
+#[cfg(windows)]
+pub fn physical_core_cpu_ids() -> Vec<usize> {
+    let mut returned_bytes: u32 = 0;
+    // SAFETY: Size probe per Win32 contract.
+    let _ = unsafe { GetLogicalProcessorInformation(null_mut(), &mut returned_bytes) };
+    let elem_size = size_of::<SystemLogicalProcessorInformation>();
+    if returned_bytes as usize >= elem_size {
+        let cap = ((returned_bytes as usize) + elem_size - 1) / elem_size;
+        // SAFETY: POD struct zero-init.
+        let zero_elem: SystemLogicalProcessorInformation = unsafe { zeroed() };
+        let mut entries = vec![zero_elem; cap];
+        let mut actual = (cap * elem_size) as u32;
+        // SAFETY: Writable slice of `actual` bytes.
+        if unsafe { GetLogicalProcessorInformation(entries.as_mut_ptr(), &mut actual) } != 0 {
+            let count = ((actual as usize) / elem_size).min(entries.len());
+            let mut primary_cpus: Vec<usize> = entries[..count]
+                .iter()
+                .filter(|e| e.relationship == RELATION_PROCESSOR_CORE && e.processor_mask != 0)
+                .map(|e| e.processor_mask.trailing_zeros() as usize)
+                .collect();
+            primary_cpus.sort_unstable();
+            primary_cpus.dedup();
+            if !primary_cpus.is_empty() {
+                return primary_cpus;
+            }
+        }
+    }
+    let n = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    (0..n).collect()
+}
+
+/// Returns the sorted primary logical CPU index for each distinct physical CPU core on Unix.
+#[cfg(unix)]
+pub fn physical_core_cpu_ids() -> Vec<usize> {
+    let mut primaries: Vec<usize> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let Some(num_s) = name.strip_prefix("cpu") else {
+                continue;
+            };
+            if num_s.is_empty() || !num_s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(sibs) =
+                std::fs::read_to_string(entry.path().join("topology/thread_siblings_list"))
+            {
+                let canon = canonicalize_cpu_list(&sibs);
+                if let Some(first_tok) = canon.split(',').next() {
+                    if let Ok(first_cpu) = first_tok.trim().parse::<usize>() {
+                        primaries.push(first_cpu);
+                    }
+                }
+            }
+        }
+    }
+    primaries.sort_unstable();
+    primaries.dedup();
+    if !primaries.is_empty() {
+        return primaries;
+    }
+    let n = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    (0..n).collect()
+}
+
+/// Thread-bound RAII guard restoring the calling thread's prior OS CPU affinity mask when dropped.
+///
+/// Marked `!Send` + `!Sync` via `PhantomData<*mut ()>` so it can never be moved and dropped on a
+/// different OS thread than the one it pinned.
+pub struct ThreadAffinityGuard {
+    #[cfg(windows)]
+    prev_mask: usize,
+    #[cfg(all(unix, target_os = "linux"))]
+    prev_set: [usize; 16],
+    target_cpu: usize,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl ThreadAffinityGuard {
+    /// Logical CPU ID to which the current thread was pinned.
+    #[inline]
+    pub fn pinned_cpu(&self) -> usize {
+        self.target_cpu
+    }
+}
+
+impl Drop for ThreadAffinityGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.prev_mask != 0 {
+                // SAFETY: Restores valid prior thread affinity mask on current thread pseudo-handle.
+                unsafe {
+                    let _ = SetThreadAffinityMask(GetCurrentThread(), self.prev_mask);
+                }
+            }
+        }
+        #[cfg(all(unix, target_os = "linux"))]
+        {
+            // SAFETY: Restores saved 1024-bit `cpu_set_t` on current thread (`pid == 0`).
+            unsafe {
+                let _ = sched_setaffinity(
+                    0,
+                    core::mem::size_of_val(&self.prev_set),
+                    self.prev_set.as_ptr(),
+                );
+            }
+        }
+    }
+}
+
+/// Pins the calling thread to `cpu_id` and returns a [`ThreadAffinityGuard`] that restores
+/// the thread's original affinity mask on drop.
+pub fn pin_current_thread_to_cpu_scoped(cpu_id: usize) -> Result<ThreadAffinityGuard, String> {
+    #[cfg(windows)]
+    {
+        if cpu_id >= (usize::BITS as usize) {
+            return Err(format!(
+                "cpu_id {cpu_id} exceeds 64-bit processor group affinity mask"
+            ));
+        }
+        let mask = 1usize << cpu_id;
+        // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle (-2).
+        let prev_mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+        if prev_mask == 0 {
+            return Err(format!(
+                "SetThreadAffinityMask(cpu={cpu_id}) failed with Win32 error {}",
+                last_win32_error()
+            ));
+        }
+        Ok(ThreadAffinityGuard {
+            prev_mask,
+            target_cpu: cpu_id,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+    #[cfg(all(unix, target_os = "linux"))]
+    {
+        let word_bits = usize::BITS as usize;
+        let max_cpus = 16 * word_bits;
+        if cpu_id >= max_cpus {
+            return Err(format!("cpu_id {cpu_id} >= {max_cpus}"));
+        }
+        let mut prev_set = [0usize; 16];
+        // SAFETY: `prev_set` is a 128-byte (1024-CPU) `cpu_set_t` buffer.
+        let get_rc = unsafe {
+            sched_getaffinity(0, core::mem::size_of_val(&prev_set), prev_set.as_mut_ptr())
+        };
+        if get_rc != 0 {
+            return Err("sched_getaffinity failed".to_string());
+        }
+        let mut new_set = [0usize; 16];
+        new_set[cpu_id / word_bits] = 1usize << (cpu_id % word_bits);
+        // SAFETY: `new_set` is a valid 128-byte `cpu_set_t` buffer.
+        let set_rc =
+            unsafe { sched_setaffinity(0, core::mem::size_of_val(&new_set), new_set.as_ptr()) };
+        if set_rc != 0 {
+            return Err(format!("sched_setaffinity(cpu={cpu_id}) failed"));
+        }
+        Ok(ThreadAffinityGuard {
+            prev_set,
+            target_cpu: cpu_id,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Ok(ThreadAffinityGuard {
+            target_cpu: cpu_id,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+}
+
+/// Permanently pins the calling worker thread to logical `cpu_id`.
+pub fn pin_current_thread_to_cpu(cpu_id: usize) -> Result<(), String> {
+    let guard = pin_current_thread_to_cpu_scoped(cpu_id)?;
+    core::mem::forget(guard);
+    Ok(())
+}
+
+/// Pins the calling thread to the primary hardware thread of `core_ordinal % physical_cores`,
+/// returning an RAII [`ThreadAffinityGuard`] that restores prior affinity on drop.
+pub fn pin_current_thread_to_physical_core_scoped(
+    core_ordinal: usize,
+) -> Result<ThreadAffinityGuard, String> {
+    let cores = physical_core_cpu_ids();
+    if cores.is_empty() {
+        return Err("no physical CPU cores enumerated".to_string());
+    }
+    let cpu_id = cores[core_ordinal % cores.len()];
+    pin_current_thread_to_cpu_scoped(cpu_id)
+}
+
+/// Permanently pins the calling worker thread to the primary hardware thread of
+/// `core_ordinal % physical_cores` and returns the chosen logical `cpu_id`.
+pub fn pin_current_thread_to_physical_core(core_ordinal: usize) -> Result<usize, String> {
+    let guard = pin_current_thread_to_physical_core_scoped(core_ordinal)?;
+    let cpu_id = guard.pinned_cpu();
+    core::mem::forget(guard);
+    Ok(cpu_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1656,5 +2812,97 @@ mod tests {
             }
         }
         println!("[SelfTrim 32 MiB] Verified all {} bytes 100% intact post-trim.", slice.len());
+    }
+
+    #[test]
+    fn test_large_page_privilege_and_dual_channel_2m_sieve_and_affinity() {
+        let priv_status = enable_large_page_privilege();
+        println!(
+            "[LargePagePrivilege] enabled={} min_bytes={} ({:.2} MiB) detail='{}'",
+            priv_status.enabled,
+            priv_status.large_page_min_bytes,
+            priv_status.large_page_min_bytes as f64 / MIB as f64,
+            priv_status.detail
+        );
+        assert!(priv_status.large_page_min_bytes >= LARGE_PAGE_BYTES);
+
+        // Edge case: 0-byte and 0-frame allocations must succeed cleanly with 0 physical capacity.
+        let empty = LargePageSlab::alloc_bytes_aligned(0).expect("0-byte slab must succeed");
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.capacity_bytes(), 0);
+        assert!(empty.is_2m_aligned());
+        assert_eq!(empty.as_slice().len(), 0);
+
+        let (empty_sieve, empty_rep) =
+            sieve_dual_channel_2m_slabs(0, 2).expect("0-frame sieve must succeed");
+        assert!(empty_sieve.is_empty());
+        assert_eq!(empty_rep.kept_frames, 0);
+
+        // Live Dual-Channel 2 MiB Sieve: request 4 frames (8 MiB > 6 MiB L3) with +2 oversampled frames (12 MiB probed)
+        let (mut kept, rep) =
+            sieve_dual_channel_2m_slabs(4, 2).expect("sieve_dual_channel_2m_slabs(4, 2) must succeed");
+        println!(
+            "[DualChannelSieve 4+2 x 2MiB] backing={:?} probed={} kept={} discarded={} fastest={:.2} GB/s median_kept={:.2} GB/s slowest_discarded={:.2} GB/s dual_ch_frames={}",
+            rep.backing,
+            rep.probed_frames,
+            rep.kept_frames,
+            rep.discarded_frames,
+            rep.fastest_gbs,
+            rep.median_kept_gbs,
+            rep.slowest_discarded_gbs,
+            rep.dual_channel_frames,
+        );
+
+        assert_eq!(kept.len(), 4);
+        assert_eq!(rep.kept_frames, 4);
+        assert!(rep.probed_frames >= 4);
+        assert!(rep.fastest_gbs > 0.0);
+        assert!(rep.median_kept_gbs > 0.0);
+        if rep.discarded_frames > 0 {
+            assert!(
+                rep.fastest_gbs >= rep.slowest_discarded_gbs,
+                "Sieve must retain frames >= discarded frames ({:.2} vs {:.2} GB/s)",
+                rep.fastest_gbs,
+                rep.slowest_discarded_gbs
+            );
+        }
+
+        for (f_idx, slab) in kept.iter_mut().enumerate() {
+            assert!(slab.is_2m_aligned(), "frame {f_idx} must be 2 MiB-aligned");
+            assert_eq!(slab.len(), LARGE_PAGE_BYTES);
+            // Probe must leave slab cleanly zero-initialized
+            assert!(
+                slab.as_slice().iter().all(|&b| b == 0),
+                "frame {f_idx} must be zero-initialized after sieve"
+            );
+            // Verify full read/write accessibility across boundaries
+            let s = slab.as_mut_slice();
+            s[0] = 0xAB;
+            s[LARGE_PAGE_BYTES - 1] = 0xCD;
+            assert_eq!(s[0], 0xAB);
+            assert_eq!(s[LARGE_PAGE_BYTES - 1], 0xCD);
+        }
+        drop(kept);
+
+        // Verify physical-core enumeration & scoped thread affinity pin + restore
+        let phys_cpus = physical_core_cpu_ids();
+        let topo = query_cpu_caches().unwrap();
+        println!("[PhysicalCoreCPUs] {:?} (physical_cores={})", phys_cpus, topo.physical_cores);
+        assert!(!phys_cpus.is_empty());
+        assert_eq!(phys_cpus.len(), topo.physical_cores);
+
+        for ord in 0..phys_cpus.len() {
+            let guard = pin_current_thread_to_physical_core_scoped(ord)
+                .expect("pin_current_thread_to_physical_core_scoped must succeed");
+            assert_eq!(guard.pinned_cpu(), phys_cpus[ord]);
+            let (tsc, _aux) = rdtscp_cycles();
+            #[cfg(target_arch = "x86_64")]
+            assert!(tsc > 0);
+            drop(guard);
+        }
+
+        // Invalid out-of-range CPU index (>= 64 on Win64) must return clean Err without panicking
+        assert!(pin_current_thread_to_cpu_scoped(10_000).is_err());
     }
 }

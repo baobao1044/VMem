@@ -22,10 +22,13 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use hyperram_pool::bdi::{CACHE_LINES_PER_PAGE, CACHE_LINE_SIZE, PAGE_SIZE};
+use hyperram_pool::bdi::{
+    decode_line_from_slice, encode_page_into, mode_max_prefetch_bytes, read_line_u64_from_slice,
+    CACHE_LINES_PER_PAGE, DIR_BYTES, PAGE_SIZE,
+};
 use hyperram_pool::{PageId, VirtualRamPool};
+use hyperram_win11::{LargePageSlab, SlabBackingKind, LARGE_PAGE_BYTES};
 
-const DIR_BYTES: usize = CACHE_LINES_PER_PAGE * 2; // 128 bytes (2 x 64B cache lines)
 const U64S_PER_PAGE: usize = PAGE_SIZE / 8; // 512 u64 words per 4 KB page
 
 const SLOT_TAG_MASK: u64 = 0x3;
@@ -87,13 +90,22 @@ impl LatencySummary {
 #[derive(Clone, Copy)]
 struct AlignedLine([u8; 64]);
 
-/// Contiguous, 64-byte-aligned BDI compressed page arena with a flat 8-byte-per-page
-/// slot table designed for direct hardware `_mm_prefetch` pointer chasing.
+enum ArenaSlabStorage {
+    /// 2 MiB HugePage / LargePage (`MEM_LARGE_PAGES` / `MADV_HUGEPAGE`) or 2 MiB-aligned virtual slab.
+    HugeAligned(LargePageSlab),
+    /// 64-byte-aligned heap fallback if OS virtual memory reservation is restricted.
+    HeapAligned(Box<[AlignedLine]>),
+}
+
+/// Contiguous, 64-byte & 2 MiB HugePage-aligned BDI v2 compressed page arena with a flat 8-byte-per-page
+/// slot table designed for direct hardware `_mm_prefetch` pointer chasing with minimal TLB misses.
 pub struct CompactBdiArena {
     /// Entry `p`: `(byte_offset << 2) | tag`, where `byte_offset` is 64-byte aligned.
     slots: Box<[u64]>,
-    /// Contiguous 64-byte-aligned storage slab holding compressed BDI frames and raw fallback frames.
-    slab: Box<[AlignedLine]>,
+    /// Contiguous storage slab (2 MiB LargePage / HugePage backed where available).
+    slab: ArenaSlabStorage,
+    /// Active 64-byte lines populated inside `slab`.
+    slab_lines: usize,
     payload_bytes_used: usize,
     zero_pages: usize,
     cow_shared_pages: usize,
@@ -115,292 +127,12 @@ fn prefetch_l1(ptr: *const u8) {
 
 #[inline]
 fn is_zero_4k(page: &[u8; PAGE_SIZE]) -> bool {
-    let mut off = 0;
-    while off < PAGE_SIZE {
-        let w0 = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(page[off + 8..off + 16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(page[off + 16..off + 24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(page[off + 24..off + 32].try_into().unwrap());
-        if (w0 | w1 | w2 | w3) != 0 {
-            return false;
-        }
-        off += 32;
-    }
-    true
+    hyperram_simd::is_zero_page(page)
 }
 
 #[inline]
 fn hash_4k(page: &[u8; PAGE_SIZE]) -> u64 {
-    const K0: u64 = 0x9E37_79B1_85EB_CA87;
-    const K1: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const K2: u64 = 0x1656_67B1_9E37_79F9;
-    const K3: u64 = 0x85EB_CA77_C2B2_AE63;
-    let (mut h0, mut h1, mut h2, mut h3) = (K0, K1, K2, K3);
-    let mut off = 0;
-    while off < PAGE_SIZE {
-        let w0 = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(page[off + 8..off + 16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(page[off + 16..off + 24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(page[off + 24..off + 32].try_into().unwrap());
-        h0 = h0.wrapping_add(w0.wrapping_mul(K1)).rotate_left(31).wrapping_mul(K0);
-        h1 = h1.wrapping_add(w1.wrapping_mul(K2)).rotate_left(31).wrapping_mul(K1);
-        h2 = h2.wrapping_add(w2.wrapping_mul(K3)).rotate_left(31).wrapping_mul(K2);
-        h3 = h3.wrapping_add(w3.wrapping_mul(K0)).rotate_left(31).wrapping_mul(K3);
-        off += 32;
-    }
-    let mut h = h0
-        .rotate_left(1)
-        .wrapping_add(h1.rotate_left(7))
-        .wrapping_add(h2.rotate_left(12))
-        .wrapping_add(h3.rotate_left(18));
-    h ^= h >> 33;
-    h = h.wrapping_mul(K1);
-    h ^= h >> 29;
-    h = h.wrapping_mul(K2);
-    h ^ (h >> 32)
-}
-
-#[inline]
-fn write_bdi_dir_entry(buf: &mut [u8], line_idx: usize, mode: u16, payload_offset: usize) {
-    debug_assert_eq!(payload_offset & 3, 0);
-    let word_offset = (payload_offset >> 2) as u16;
-    let entry = (word_offset << 3) | mode;
-    let eb = entry.to_le_bytes();
-    buf[line_idx * 2] = eb[0];
-    buf[line_idx * 2 + 1] = eb[1];
-}
-
-/// Encodes a 4 KB page into the exact 128-byte directory + 6-mode BDI cache-line format
-/// used by `hyperram_pool::BdiPage`. Returns `Some(total_len)` if `< 4096`, else `None`.
-fn encode_bdi_frame_into(page: &[u8; PAGE_SIZE], out: &mut [u8; DIR_BYTES + PAGE_SIZE]) -> Option<usize> {
-    out[..DIR_BYTES].fill(0);
-    let mut write_pos = DIR_BYTES;
-
-    for line_idx in 0..CACHE_LINES_PER_PAGE {
-        let line = &page[line_idx * CACHE_LINE_SIZE..(line_idx + 1) * CACHE_LINE_SIZE];
-        let mut w = [0u64; 8];
-        for k in 0..8 {
-            let s = k * 8;
-            w[k] = u64::from_le_bytes(line[s..s + 8].try_into().unwrap());
-        }
-        let w0 = w[0];
-        let all_eq = (w[1] == w0)
-            & (w[2] == w0)
-            & (w[3] == w0)
-            & (w[4] == w0)
-            & (w[5] == w0)
-            & (w[6] == w0)
-            & (w[7] == w0);
-
-        if all_eq {
-            if w0 == 0 {
-                write_bdi_dir_entry(out, line_idx, 0, write_pos - DIR_BYTES);
-                continue;
-            }
-            if write_pos + 8 >= PAGE_SIZE {
-                return None;
-            }
-            write_bdi_dir_entry(out, line_idx, 1, write_pos - DIR_BYTES);
-            out[write_pos..write_pos + 8].copy_from_slice(&w0.to_le_bytes());
-            write_pos += 8;
-            continue;
-        }
-
-        let mut rel8 = [0i64; 8];
-        let mut min8 = 0i64;
-        let mut max8 = 0i64;
-        let mut fits_i16_window = true;
-        for k in 1..8 {
-            let r = w[k].wrapping_sub(w0) as i64;
-            if !(-65535..=65535).contains(&r) {
-                fits_i16_window = false;
-                break;
-            }
-            rel8[k] = r;
-            if r < min8 {
-                min8 = r;
-            }
-            if r > max8 {
-                max8 = r;
-            }
-        }
-
-        // Mode 2: Base8Delta1 (16 B)
-        if fits_i16_window && (max8 - min8) <= 255 {
-            if write_pos + 16 >= PAGE_SIZE {
-                return None;
-            }
-            let shift = if min8 >= -128 && max8 <= 127 {
-                0
-            } else {
-                min8 + 128
-            };
-            let base = w0.wrapping_add(shift as u64);
-            write_bdi_dir_entry(out, line_idx, 2, write_pos - DIR_BYTES);
-            out[write_pos..write_pos + 8].copy_from_slice(&base.to_le_bytes());
-            for k in 0..8 {
-                out[write_pos + 8 + k] = ((rel8[k] - shift) as i8) as u8;
-            }
-            write_pos += 16;
-            continue;
-        }
-
-        // Mode 3: Base4Delta1 (20 B)
-        let u0 = w0 as u32;
-        let mut rel4 = [0i64; 16];
-        let mut min4 = 0i64;
-        let mut max4 = 0i64;
-        let mut fits_u32_d1 = true;
-        for k in 0..8 {
-            let lo = w[k] as u32;
-            let hi = (w[k] >> 32) as u32;
-            let r_lo = (lo.wrapping_sub(u0) as i32) as i64;
-            let r_hi = (hi.wrapping_sub(u0) as i32) as i64;
-            if !(-255..=255).contains(&r_lo) || !(-255..=255).contains(&r_hi) {
-                fits_u32_d1 = false;
-                break;
-            }
-            rel4[k * 2] = r_lo;
-            rel4[k * 2 + 1] = r_hi;
-            if r_lo < min4 {
-                min4 = r_lo;
-            }
-            if r_lo > max4 {
-                max4 = r_lo;
-            }
-            if r_hi < min4 {
-                min4 = r_hi;
-            }
-            if r_hi > max4 {
-                max4 = r_hi;
-            }
-        }
-
-        if fits_u32_d1 && (max4 - min4) <= 255 {
-            if write_pos + 20 >= PAGE_SIZE {
-                return None;
-            }
-            let shift = if min4 >= -128 && max4 <= 127 {
-                0
-            } else {
-                min4 + 128
-            };
-            let base = u0.wrapping_add(shift as i32 as u32);
-            write_bdi_dir_entry(out, line_idx, 3, write_pos - DIR_BYTES);
-            out[write_pos..write_pos + 4].copy_from_slice(&base.to_le_bytes());
-            for k in 0..16 {
-                out[write_pos + 4 + k] = ((rel4[k] - shift) as i8) as u8;
-            }
-            write_pos += 20;
-            continue;
-        }
-
-        // Mode 4: Base8Delta2 (24 B)
-        if fits_i16_window && (max8 - min8) <= 65535 {
-            if write_pos + 24 >= PAGE_SIZE {
-                return None;
-            }
-            let shift = if min8 >= -32768 && max8 <= 32767 {
-                0
-            } else {
-                min8 + 32768
-            };
-            let base = w0.wrapping_add(shift as u64);
-            write_bdi_dir_entry(out, line_idx, 4, write_pos - DIR_BYTES);
-            out[write_pos..write_pos + 8].copy_from_slice(&base.to_le_bytes());
-            for k in 0..8 {
-                let db = ((rel8[k] - shift) as i16).to_le_bytes();
-                out[write_pos + 8 + k * 2] = db[0];
-                out[write_pos + 8 + k * 2 + 1] = db[1];
-            }
-            write_pos += 24;
-            continue;
-        }
-
-        // Mode 5: Raw64 (64 B)
-        if write_pos + CACHE_LINE_SIZE >= PAGE_SIZE {
-            return None;
-        }
-        write_bdi_dir_entry(out, line_idx, 5, write_pos - DIR_BYTES);
-        out[write_pos..write_pos + CACHE_LINE_SIZE].copy_from_slice(line);
-        write_pos += CACHE_LINE_SIZE;
-    }
-
-    if write_pos >= PAGE_SIZE {
-        None
-    } else {
-        Some(write_pos)
-    }
-}
-
-#[inline]
-const fn bdi_mode_payload_len(mode: u8) -> usize {
-    match mode {
-        0 => 0,
-        1 => 8,
-        2 => 16,
-        3 => 20,
-        4 => 24,
-        _ => 64,
-    }
-}
-
-/// Decodes a full 64-byte (`8 x u64`) BDI cache line from L1d into registers/stack
-/// and returns all 8 `u64` words.
-#[inline(always)]
-fn decode_bdi_line_u64x8(slab_bytes: &[u8], mode: u8, payload_off: usize) -> [u64; 8] {
-    match mode {
-        0 => [0u64; 8],
-        1 => {
-            let v = u64::from_le_bytes(slab_bytes[payload_off..payload_off + 8].try_into().unwrap());
-            [v; 8]
-        }
-        2 => {
-            let base =
-                u64::from_le_bytes(slab_bytes[payload_off..payload_off + 8].try_into().unwrap());
-            let deltas = &slab_bytes[payload_off + 8..payload_off + 16];
-            let mut out = [0u64; 8];
-            for k in 0..8 {
-                let d = (deltas[k] as i8) as i64 as u64;
-                out[k] = base.wrapping_add(d);
-            }
-            out
-        }
-        3 => {
-            let base =
-                u32::from_le_bytes(slab_bytes[payload_off..payload_off + 4].try_into().unwrap());
-            let deltas = &slab_bytes[payload_off + 4..payload_off + 20];
-            let mut out = [0u64; 8];
-            for k in 0..8 {
-                let d_lo = (deltas[k * 2] as i8) as i32 as u32;
-                let d_hi = (deltas[k * 2 + 1] as i8) as i32 as u32;
-                let lo = base.wrapping_add(d_lo) as u64;
-                let hi = base.wrapping_add(d_hi) as u64;
-                out[k] = lo | (hi << 32);
-            }
-            out
-        }
-        4 => {
-            let base =
-                u64::from_le_bytes(slab_bytes[payload_off..payload_off + 8].try_into().unwrap());
-            let deltas = &slab_bytes[payload_off + 8..payload_off + 24];
-            let mut out = [0u64; 8];
-            for k in 0..8 {
-                let d = i16::from_le_bytes([deltas[k * 2], deltas[k * 2 + 1]]) as i64 as u64;
-                out[k] = base.wrapping_add(d);
-            }
-            out
-        }
-        _ => {
-            let raw = &slab_bytes[payload_off..payload_off + 64];
-            let mut out = [0u64; 8];
-            for k in 0..8 {
-                let s = k * 8;
-                out[k] = u64::from_le_bytes(raw[s..s + 8].try_into().unwrap());
-            }
-            out
-        }
-    }
+    hyperram_simd::fast_page_hash64(page)
 }
 
 impl CompactBdiArena {
@@ -410,17 +142,18 @@ impl CompactBdiArena {
     pub fn from_pool(pool: &VirtualRamPool) -> Self {
         let logical_pages = pool.stats().logical_pages;
         let mut page_buf = [0u8; PAGE_SIZE];
-        Self::build_from_generator(logical_pages, |pid, dst| {
-            let id = PageId(pid as u32);
-            for line_idx in 0..CACHE_LINES_PER_PAGE {
-                if let Some(line) = pool.read_cache_line(id, line_idx) {
-                    dst[line_idx * CACHE_LINE_SIZE..(line_idx + 1) * CACHE_LINE_SIZE]
-                        .copy_from_slice(&line);
+        Self::build_from_generator(
+            logical_pages,
+            |pid, dst| {
+                let id = PageId(pid as u32);
+                if let Some(full) = pool.peek_page(id) {
+                    dst.copy_from_slice(&full);
                 } else {
-                    dst[line_idx * CACHE_LINE_SIZE..(line_idx + 1) * CACHE_LINE_SIZE].fill(0);
+                    dst.fill(0);
                 }
-            }
-        }, &mut page_buf)
+            },
+            &mut page_buf,
+        )
     }
 
     /// Packs a slice of raw 4 KB pages directly into a [`CompactBdiArena`].
@@ -479,7 +212,7 @@ impl CompactBdiArena {
             let start_line_idx = lines.len();
             let start_byte_off = start_line_idx * 64;
 
-            let slot_val = if let Some(encoded_len) = encode_bdi_frame_into(page_buf, &mut scratch)
+            let slot_val = if let Some(encoded_len) = encode_page_into(page_buf, &mut scratch)
             {
                 let needed_lines = (encoded_len + 63) / 64;
                 for l in 0..needed_lines {
@@ -508,9 +241,24 @@ impl CompactBdiArena {
             dedup.entry(h).or_default().push(slot_val);
         }
 
+        let slab_lines = lines.len();
+        let total_slab_bytes = slab_lines * 64;
+        let slab = match LargePageSlab::alloc_bytes_aligned(total_slab_bytes) {
+            Ok(mut huge) => {
+                if total_slab_bytes > 0 {
+                    huge.as_mut_slice()
+                        .copy_from_slice(Self::lines_as_bytes(&lines));
+                }
+                drop(lines);
+                ArenaSlabStorage::HugeAligned(huge)
+            }
+            Err(_) => ArenaSlabStorage::HeapAligned(lines.into_boxed_slice()),
+        };
+
         Self {
             slots: slots.into_boxed_slice(),
-            slab: lines.into_boxed_slice(),
+            slab,
+            slab_lines,
             payload_bytes_used,
             zero_pages,
             cow_shared_pages,
@@ -527,7 +275,30 @@ impl CompactBdiArena {
 
     #[inline(always)]
     fn slab_bytes(&self) -> &[u8] {
-        Self::lines_as_bytes(&self.slab)
+        match &self.slab {
+            ArenaSlabStorage::HugeAligned(huge) => huge.as_slice(),
+            ArenaSlabStorage::HeapAligned(lines) => Self::lines_as_bytes(lines),
+        }
+    }
+
+    /// Returns the OS HugePage / LargePage backing kind if backed by [`LargePageSlab`].
+    #[inline]
+    pub fn slab_backing(&self) -> Option<SlabBackingKind> {
+        match &self.slab {
+            ArenaSlabStorage::HugeAligned(huge) => Some(huge.backing()),
+            ArenaSlabStorage::HeapAligned(_) => None,
+        }
+    }
+
+    /// Returns `true` if the compressed frame slab base pointer is `2 MiB` HugePage-aligned.
+    #[inline]
+    pub fn is_2m_aligned(&self) -> bool {
+        match &self.slab {
+            ArenaSlabStorage::HugeAligned(huge) => huge.is_2m_aligned(),
+            ArenaSlabStorage::HeapAligned(lines) => {
+                ((lines.as_ptr() as usize) & (LARGE_PAGE_BYTES - 1)) == 0
+            }
+        }
     }
 
     fn slot_equals_page(slab_bytes: &[u8], slot: u64, raw: &[u8; PAGE_SIZE]) -> bool {
@@ -535,21 +306,22 @@ impl CompactBdiArena {
         let frame_off = (slot >> 2) as usize;
         match tag {
             SLOT_ZERO => is_zero_4k(raw),
-            SLOT_RAW => &slab_bytes[frame_off..frame_off + PAGE_SIZE] == raw,
+            SLOT_RAW => {
+                let existing: &[u8; PAGE_SIZE] = slab_bytes[frame_off..frame_off + PAGE_SIZE]
+                    .try_into()
+                    .unwrap();
+                hyperram_simd::pages_equal(existing, raw)
+            }
             SLOT_BDI => {
                 for line_idx in 0..CACHE_LINES_PER_PAGE {
                     let dir_pos = frame_off + line_idx * 2;
                     let entry = u16::from_le_bytes([slab_bytes[dir_pos], slab_bytes[dir_pos + 1]]);
                     let mode = (entry & 0x7) as u8;
                     let payload_off = frame_off + DIR_BYTES + (((entry >> 3) as usize) << 2);
-                    let words = decode_bdi_line_u64x8(slab_bytes, mode, payload_off);
+                    let decoded = decode_line_from_slice(slab_bytes, mode, payload_off);
                     let s = line_idx * 64;
-                    for k in 0..8 {
-                        let expected =
-                            u64::from_le_bytes(raw[s + k * 8..s + (k + 1) * 8].try_into().unwrap());
-                        if words[k] != expected {
-                            return false;
-                        }
+                    if decoded != raw[s..s + 64] {
+                        return false;
                     }
                 }
                 true
@@ -567,7 +339,7 @@ impl CompactBdiArena {
     /// Total physical RAM bytes occupied by the slot directory + aligned compressed frame slab.
     #[inline]
     pub fn physical_bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<u64>() + self.slab.len() * 64
+        self.slots.len() * std::mem::size_of::<u64>() + self.slab_lines * 64
     }
 
     /// Unpadded compressed payload bytes stored inside the slab.
@@ -613,8 +385,7 @@ impl CompactBdiArena {
                 let entry = u16::from_le_bytes([slab[dir_pos], slab[dir_pos + 1]]);
                 let mode = (entry & 0x7) as u8;
                 let payload_off = frame_off + DIR_BYTES + (((entry >> 3) as usize) << 2);
-                let words = decode_bdi_line_u64x8(slab, mode, payload_off);
-                words[word_idx]
+                read_line_u64_from_slice(slab, mode, payload_off, word_idx)
             }
             _ => unreachable!(),
         }
@@ -910,7 +681,7 @@ pub fn chase_amac_prefetched<const GROUP: usize>(
                         let entry = u16::from_le_bytes([slab[dir_pos], slab[dir_pos + 1]]);
                         let mode = (entry & 0x7) as u8;
                         let payload_off = frame_off + DIR_BYTES + (((entry >> 3) as usize) << 2);
-                        let payload_len = bdi_mode_payload_len(mode);
+                        let payload_len = mode_max_prefetch_bytes(mode);
 
                         if payload_len > 0 {
                             prefetch_l1(slab_ptr.wrapping_add(payload_off));
@@ -932,14 +703,12 @@ pub fn chase_amac_prefetched<const GROUP: usize>(
                             let off = lane.frame_or_payload_off + ((lane.word_idx as usize) * 8);
                             u64::from_le_bytes(slab[off..off + 8].try_into().unwrap())
                         }
-                        _ => {
-                            let words = decode_bdi_line_u64x8(
-                                slab,
-                                lane.bdi_mode,
-                                lane.frame_or_payload_off,
-                            );
-                            words[lane.word_idx as usize]
-                        }
+                        _ => read_line_u64_from_slice(
+                            slab,
+                            lane.bdi_mode,
+                            lane.frame_or_payload_off,
+                            lane.word_idx as usize,
+                        ),
                     };
 
                     let next_byte_idx = dependent_advance(

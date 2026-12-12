@@ -921,3 +921,143 @@ pub unsafe fn count_ge_block_avx2(ptr: *const u8, bw: u8, target: u32) -> usize 
         _ => unreachable!(),
     }
 }
+
+// ============================================================================
+// Fast L1d 1024-Tuple Block Unpackers (`base + s_i` across all 13 widths)
+// ============================================================================
+
+/// Unpacks all 1024 packed slots of a block, adding `base` (`out[i] = base.wrapping_add(s_i)`).
+pub fn unpack_slots_1024_scalar(
+    block: &[u8],
+    bw: u8,
+    base: u32,
+    out: &mut [u32; VARPFOR_BLOCK_LEN],
+) {
+    if bw == 0 {
+        out.fill(base);
+        return;
+    }
+    for i in 0..VARPFOR_BLOCK_LEN {
+        out[i] = base.wrapping_add(get_packed_slot(block, bw, i));
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_8lane_to_u32_const<const BW: usize, const PERIOD: usize>(
+    ptr: *const u8,
+    base: u32,
+    dst: *mut u32,
+) {
+    let vbase = _mm256_set1_epi32(base as i32);
+    let mask = _mm256_set1_epi32(((1u32 << BW) - 1) as i32);
+    let groups = 128 / PERIOD;
+    let words_per_group = (PERIOD * BW) / 32;
+
+    for g in 0..groups {
+        let base_ptr = ptr.add(g * words_per_group * 32);
+        let out_grp = dst.add(g * PERIOD * 8);
+        let mut cur_w = usize::MAX;
+        let mut w0 = _mm256_setzero_si256();
+        for sub in 0..PERIOD {
+            let bit_pos = sub * BW;
+            let w_idx = bit_pos >> 5;
+            let shift = bit_pos & 31;
+            if w_idx != cur_w {
+                w0 = _mm256_loadu_si256(base_ptr.add(w_idx * 32) as *const __m256i);
+                cur_w = w_idx;
+            }
+            let val = if shift + BW <= 32 {
+                let s = _mm256_srl_epi32(w0, _mm_cvtsi32_si128(shift as i32));
+                _mm256_and_si256(s, mask)
+            } else {
+                let w1 = _mm256_loadu_si256(base_ptr.add((w_idx + 1) * 32) as *const __m256i);
+                let lo = _mm256_srl_epi32(w0, _mm_cvtsi32_si128(shift as i32));
+                let hi = _mm256_sll_epi32(w1, _mm_cvtsi32_si128((32 - shift) as i32));
+                w0 = w1;
+                cur_w = w_idx + 1;
+                _mm256_and_si256(_mm256_or_si256(lo, hi), mask)
+            };
+            _mm256_storeu_si256(
+                out_grp.add(sub * 8) as *mut __m256i,
+                _mm256_add_epi32(vbase, val),
+            );
+        }
+    }
+}
+
+/// Fast AVX2 1024-tuple block unpacker (`out[i] = base.wrapping_add(s_i)`) across all 13 candidate widths.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub unsafe fn unpack_slots_1024_avx2(
+    ptr: *const u8,
+    bw: u8,
+    base: u32,
+    out: &mut [u32; VARPFOR_BLOCK_LEN],
+) {
+    let dst = out.as_mut_ptr();
+    let vbase = _mm256_set1_epi32(base as i32);
+
+    match bw {
+        0 => {
+            for t in 0..128 {
+                _mm256_storeu_si256(dst.add(t * 8) as *mut __m256i, vbase);
+            }
+        }
+        1 => {
+            let bit_masks = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            for j in 0..128 {
+                let b = *ptr.add(j) as i32;
+                let vb = _mm256_set1_epi32(b);
+                let eq = _mm256_cmpeq_epi32(_mm256_and_si256(vb, bit_masks), bit_masks);
+                let bit01 = _mm256_srli_epi32(eq, 31);
+                _mm256_storeu_si256(
+                    dst.add(j * 8) as *mut __m256i,
+                    _mm256_add_epi32(vbase, bit01),
+                );
+            }
+        }
+        2 => {
+            let shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+            let m3 = _mm256_set1_epi32(3);
+            for j in 0..128 {
+                let pair = u16::from_le_bytes([*ptr.add(j * 2), *ptr.add(j * 2 + 1)]) as i32;
+                let vp = _mm256_set1_epi32(pair);
+                let s = _mm256_and_si256(_mm256_srlv_epi32(vp, shifts), m3);
+                _mm256_storeu_si256(dst.add(j * 8) as *mut __m256i, _mm256_add_epi32(vbase, s));
+            }
+        }
+        4 => {
+            let shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+            let m15 = _mm256_set1_epi32(0x0F);
+            for j in 0..128 {
+                let p = ptr.add(j * 4);
+                let w = u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) as i32;
+                let vw = _mm256_set1_epi32(w);
+                let s = _mm256_and_si256(_mm256_srlv_epi32(vw, shifts), m15);
+                _mm256_storeu_si256(dst.add(j * 8) as *mut __m256i, _mm256_add_epi32(vbase, s));
+            }
+        }
+        8 => {
+            for j in 0..128 {
+                let bytes8 = _mm_loadl_epi64(ptr.add(j * 8) as *const __m128i);
+                let s = _mm256_cvtepu8_epi32(bytes8);
+                _mm256_storeu_si256(dst.add(j * 8) as *mut __m256i, _mm256_add_epi32(vbase, s));
+            }
+        }
+        32 => {
+            for t in 0..128 {
+                let v = _mm256_loadu_si256(ptr.add(t * 32) as *const __m256i);
+                _mm256_storeu_si256(dst.add(t * 8) as *mut __m256i, _mm256_add_epi32(vbase, v));
+            }
+        }
+        3 => unpack_8lane_to_u32_const::<3, 32>(ptr, base, dst),
+        5 => unpack_8lane_to_u32_const::<5, 32>(ptr, base, dst),
+        6 => unpack_8lane_to_u32_const::<6, 16>(ptr, base, dst),
+        7 => unpack_8lane_to_u32_const::<7, 32>(ptr, base, dst),
+        10 => unpack_8lane_to_u32_const::<10, 16>(ptr, base, dst),
+        12 => unpack_8lane_to_u32_const::<12, 8>(ptr, base, dst),
+        16 => unpack_8lane_to_u32_const::<16, 2>(ptr, base, dst),
+        _ => unreachable!(),
+    }
+}

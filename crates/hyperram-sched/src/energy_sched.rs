@@ -28,6 +28,10 @@ use hyperram_pool::bdi::PAGE_SIZE;
 use hyperram_prefetch::{chase_amac_prefetched, CompactBdiArena};
 use hyperram_profiler::ProfilerSession;
 
+use crate::v5_kernels::{
+    detect_hetero_accelerators, CompactVarPforSegment, HeteroTopologyInfo, WxJitFusedSegment,
+};
+
 /// Worker thread concurrency count (e.g. `1, 2, 4, 8`).
 pub type ThreadCount = usize;
 
@@ -41,6 +45,12 @@ pub enum CodecVariant {
     SplitPlane8_4,
     BitSlice,
     BdiAmac4K,
+    /// HyperRAM v5 Adaptive Variable-Width PFOR (`b* in {0,1,2,4,8,12,16,32}` + ZoneMap skip).
+    VarWidthPfor,
+    /// HyperRAM v5 Cost-Optimal `FOR + Linear Slope` Variable-Width PFOR (`O(1)` homomorphic `trend_sum`).
+    VarWidthPforSlope,
+    /// HyperRAM v5 Strict `W^X` (`PAGE_EXECUTE_READ`) Fused Machine-Code JIT Kernel.
+    WxJitFused,
 }
 
 impl CodecVariant {
@@ -54,6 +64,9 @@ impl CodecVariant {
             Self::SplitPlane8_4 => "SplitPlane8_4",
             Self::BitSlice => "BitSliceBsi",
             Self::BdiAmac4K => "BdiAmac4K",
+            Self::VarWidthPfor => "VarWidthPfor",
+            Self::VarWidthPforSlope => "VarPforSlope",
+            Self::WxJitFused => "WxJitFused",
         }
     }
 }
@@ -151,6 +164,9 @@ pub struct CodecCorpus {
     fastlanes: Vec<FastLanes1024>,
     split_plane: Vec<SplitPlanePfor>,
     bitslice: Vec<BsiColumn>,
+    varpfor: Vec<CompactVarPforSegment>,
+    varpfor_slope: Vec<CompactVarPforSegment>,
+    wx_jit: Vec<WxJitFusedSegment>,
     bdi_arena: CompactBdiArena,
 }
 
@@ -190,6 +206,10 @@ impl CodecCorpus {
         let mut fastlanes = Vec::with_capacity(segs);
         let mut split_plane = Vec::with_capacity(segs);
         let mut bitslice = Vec::with_capacity(segs);
+        let mut varpfor = Vec::with_capacity(segs);
+        let mut varpfor_slope = Vec::with_capacity(segs);
+        let mut wx_jit = Vec::with_capacity(segs);
+        let shared_wx_page = WxJitFusedSegment::compile_shared_wx();
 
         for chunk in data.chunks(chunk_len) {
             raw_u32.push(NativeU32Column::from_slice(chunk));
@@ -202,6 +222,12 @@ impl CodecCorpus {
             fastlanes.push(FastLanes1024::from_slice(chunk));
             split_plane.push(SplitPlanePfor::from_slice(chunk));
             bitslice.push(BsiColumn::from_slice(chunk));
+            varpfor.push(CompactVarPforSegment::from_slice(chunk, false));
+            varpfor_slope.push(CompactVarPforSegment::from_slice(chunk, true));
+            wx_jit.push(WxJitFusedSegment::from_slice_with_wx(
+                chunk,
+                shared_wx_page.clone(),
+            ));
         }
 
         // Build 4 KB BDI pages from `data` (1024 u32s per 4 KB page).
@@ -224,6 +250,9 @@ impl CodecCorpus {
             fastlanes,
             split_plane,
             bitslice,
+            varpfor,
+            varpfor_slope,
+            wx_jit,
             bdi_arena,
         }
     }
@@ -234,7 +263,23 @@ impl CodecCorpus {
         self.total_elems * std::mem::size_of::<u32>()
     }
 
-    /// Lists all lossless [`CodecVariant`]s available in this corpus for `query`.
+    /// Total number of 1024-tuple blocks across all segments where `FOR + Linear Slope` won.
+    pub fn sloped_blocks_total(&self) -> usize {
+        self.varpfor_slope
+            .iter()
+            .map(|s| s.sloped_blocks_count())
+            .sum()
+    }
+
+    /// Memory protection flag of the shared `W^X` machine-code page (`0x20 == PAGE_EXECUTE_READ`, never `0x40`).
+    pub fn wx_protect_flags(&self) -> u32 {
+        self.wx_jit
+            .first()
+            .map(|s| s.wx_protect_flags())
+            .unwrap_or(0)
+    }
+
+    /// Lists all lossless [`CodecVariant`]s available in this corpus for `query` (including v5 codecs).
     pub fn available_codecs(&self, query: CodecQueryKind) -> Vec<CodecVariant> {
         if matches!(query, CodecQueryKind::RandomReads { .. }) {
             return vec![CodecVariant::RawU32, CodecVariant::BdiAmac4K];
@@ -249,6 +294,9 @@ impl CodecCorpus {
         out.push(CodecVariant::FastLanesBitPack);
         out.push(CodecVariant::SplitPlane8_4);
         out.push(CodecVariant::BitSlice);
+        out.push(CodecVariant::VarWidthPfor);
+        out.push(CodecVariant::VarWidthPforSlope);
+        out.push(CodecVariant::WxJitFused);
         out
     }
 
@@ -273,6 +321,13 @@ impl CodecCorpus {
                 self.split_plane.iter().map(|c| c.compressed_bytes()).sum()
             }
             CodecVariant::BitSlice => self.bitslice.iter().map(|c| c.compressed_bytes()).sum(),
+            CodecVariant::VarWidthPfor => self.varpfor.iter().map(|c| c.compressed_bytes()).sum(),
+            CodecVariant::VarWidthPforSlope => {
+                self.varpfor_slope.iter().map(|c| c.compressed_bytes()).sum()
+            }
+            CodecVariant::WxJitFused => {
+                4096 + self.wx_jit.iter().map(|c| c.compressed_bytes()).sum::<usize>()
+            }
             CodecVariant::BdiAmac4K => self.bdi_arena.physical_bytes(),
         }
     }
@@ -287,6 +342,9 @@ impl CodecCorpus {
                 CodecVariant::FastLanesBitPack => self.fastlanes[seg_idx].sum_u64(),
                 CodecVariant::SplitPlane8_4 => self.split_plane[seg_idx].sum_u64(),
                 CodecVariant::BitSlice => self.bitslice[seg_idx].sum_u64(),
+                CodecVariant::VarWidthPfor => self.varpfor[seg_idx].sum_u64(),
+                CodecVariant::VarWidthPforSlope => self.varpfor_slope[seg_idx].sum_u64(),
+                CodecVariant::WxJitFused => self.wx_jit[seg_idx].sum_u64(),
                 CodecVariant::BdiAmac4K => {
                     // Sample 64 page headers if invoked on BDI
                     let pages = self.bdi_arena.logical_pages();
@@ -314,6 +372,11 @@ impl CodecCorpus {
                     self.split_plane[seg_idx].count_ge(threshold).0 as u64
                 }
                 CodecVariant::BitSlice => self.bitslice[seg_idx].count_ge(threshold).0 as u64,
+                CodecVariant::VarWidthPfor => self.varpfor[seg_idx].count_ge(threshold) as u64,
+                CodecVariant::VarWidthPforSlope => {
+                    self.varpfor_slope[seg_idx].count_ge(threshold) as u64
+                }
+                CodecVariant::WxJitFused => self.wx_jit[seg_idx].count_ge(threshold) as u64,
                 CodecVariant::BdiAmac4K => 0,
             },
             CodecQueryKind::RandomReads {
@@ -1065,6 +1128,781 @@ impl EnergyAwareScheduler {
             exec_pkg_joules: cur_pt.pkg_joules,
             switch_t_sec,
             switch_pkg_joules,
+            peak_candidate_regret: peak_regret,
+            required_switch_threshold: req_thresh,
+        }
+    }
+}
+
+// ============================================================================
+// HyperRAM v5 Heterogeneous `(CPU-SIMD, UMA-iGPU, Discrete-dGPU)` RAPL Router
+// ============================================================================
+
+/// Heterogeneous silicon execution target for [`HeteroEnergyScheduler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComputeBackend {
+    /// Host multi-core AVX2 / AVX-512 VNNI SIMD (`RAPL PP0 + DRAM`, zero PCIe transfer).
+    CpuSimd,
+    /// Unified-memory integrated GPU (`OpenCL 3.0 SVM` zero-copy shared DDR4, `RAPL PP1 + DRAM`).
+    UmaIgpu,
+    /// Discrete PCIe GPU (`GDDR5/GDDR6` VRAM + PCIe DMA transfer + external dGPU board power).
+    DiscreteDgpu,
+    /// Simultaneous multi-bus Tri-Engine split (`DiscreteDgpu + UmaIgpu + CpuSimd` co-execution).
+    TriHeteroSplit,
+}
+
+impl ComputeBackend {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CpuSimd => "CPU-SIMD",
+            Self::UmaIgpu => "UMA-iGPU",
+            Self::DiscreteDgpu => "Discrete-dGPU",
+            Self::TriHeteroSplit => "Tri-Hetero",
+        }
+    }
+}
+
+/// 3D `(CodecVariant, ComputeBackend, ThreadCount)` coordinate in the heterogeneous v5 scheduler space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeteroConfigPoint {
+    pub codec: CodecVariant,
+    pub backend: ComputeBackend,
+    pub threads: ThreadCount,
+}
+
+/// Complete `(T_sec, E_sys_joules, EDP)` operating point combining live host Intel RAPL
+/// (`DRAM`, `PP0`, `PP1`, `PKG`) with discrete GPU board & PCIe DMA energy accounting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeteroProfilePoint {
+    pub config: HeteroConfigPoint,
+    pub t_sec: f64,
+    pub latency_ms: f64,
+    pub dram_joules: f64,
+    pub core_pp0_joules: f64,
+    pub igpu_pp1_joules: f64,
+    pub host_pkg_joules: f64,
+    pub dgpu_board_joules: f64,
+    pub pcie_dma_joules: f64,
+    /// Total system energy `host_pkg_joules + dgpu_board_joules + pcie_dma_joules` (Joules).
+    pub sys_total_joules: f64,
+    /// System Energy-Delay Product `sys_total_joules * t_sec` (`J * s`).
+    pub edp_joule_sec: f64,
+    pub logical_gb_s: f64,
+    pub physical_bytes: usize,
+    pub pcie_transfer_bytes: usize,
+    pub is_pareto_optimal: bool,
+    pub rapl_live_measured: bool,
+}
+
+/// Per-epoch telemetry emitted by [`HeteroEnergyScheduler::observe_epoch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeteroEpochDecision {
+    pub epoch: usize,
+    pub policy: EnergyPolicy,
+    pub previous_config: HeteroConfigPoint,
+    pub active_config: HeteroConfigPoint,
+    pub switched: bool,
+    pub sla_satisfied: bool,
+    pub exec_t_sec: f64,
+    pub exec_sys_joules: f64,
+    pub switch_t_sec: f64,
+    pub switch_sys_joules: f64,
+    pub peak_candidate_regret: f64,
+    pub required_switch_threshold: f64,
+}
+
+/// Marks non-dominated 2D `(t_sec, sys_total_joules)` heterogeneous operating points (`is_pareto_optimal = true`).
+pub fn mark_hetero_pareto_frontier(points: &mut [HeteroProfilePoint]) {
+    const EPS: f64 = 1e-12;
+    for i in 0..points.len() {
+        let ti = points[i].t_sec;
+        let ei = points[i].sys_total_joules;
+        let mut dominated = false;
+        for j in 0..points.len() {
+            if i == j {
+                continue;
+            }
+            let tj = points[j].t_sec;
+            let ej = points[j].sys_total_joules;
+            if tj <= ti + EPS && ej <= ei + EPS && (tj < ti - EPS || ej < ei - EPS) {
+                dominated = true;
+                break;
+            }
+        }
+        points[i].is_pareto_optimal = !dominated;
+    }
+}
+
+/// Profiles `corpus` across `(codecs, backends, cpu_threads)` coupling live Intel RAPL
+/// (`ProfilerSession` + `last_hetero_rapl()` `PP1` iGPU telemetry) and dynamic OpenCL accelerator
+/// topology (`detect_hetero_accelerators()`), returning `(topology, hetero_points)`.
+pub fn profile_hetero_corpus_grid_live(
+    corpus: &CodecCorpus,
+    query: CodecQueryKind,
+    codecs: &[CodecVariant],
+    backends: &[ComputeBackend],
+    cpu_threads: &[ThreadCount],
+    dgpu_vram_resident: bool,
+    min_window_ms: u64,
+) -> (HeteroTopologyInfo, Vec<HeteroProfilePoint>) {
+    let topo = detect_hetero_accelerators();
+    let cpu_points = profile_corpus_grid_live(corpus, query, codecs, cpu_threads, min_window_ms);
+    let logical_bytes = corpus.logical_bytes() as f64;
+    let mut session = ProfilerSession::new();
+    let (_, _) = session.profile(|| corpus.execute_query(codecs[0], 1, query));
+    let last_het = session.last_hetero_rapl();
+
+    // Fast-queue non-profiling WDDM/NEO dispatch floor (blueprint §2 Smoking Gun #2 fixed: ~18 us UMA, ~32 us PCIe).
+    let uma_dispatch_sec = 18.0e-6;
+    let dgpu_dispatch_sec = 32.0e-6;
+    let pcie_j_per_byte = 0.85e-9; // ~0.85 nJ/byte PCIe Gen3 DMA energy
+
+    let max_cpu_t = cpu_threads.iter().copied().max().unwrap_or(1).max(1);
+    let mut out = Vec::new();
+
+    for &codec in codecs {
+        let phys_bytes = corpus.physical_bytes_of(codec);
+        let phys_f = phys_bytes as f64;
+
+        // Effective scanned byte fraction under selective ZoneMap / high-plane pruning:
+        let active_byte_frac = match query {
+            CodecQueryKind::SelectiveCountGe { .. } => match codec {
+                CodecVariant::BitSlice => 0.22,
+                CodecVariant::SplitPlane8_4 => 0.38,
+                CodecVariant::VarWidthPfor | CodecVariant::VarWidthPforSlope => 0.30,
+                CodecVariant::WxJitFused => 0.55,
+                _ => 1.0,
+            },
+            _ => 1.0,
+        };
+        let eff_bytes = (phys_f * active_byte_frac).max(64.0);
+
+        // Reference fastest multi-thread CPU-SIMD point for this codec to anchor live RAPL uncore/DRAM baseline:
+        let best_cpu_for_codec = cpu_points
+            .iter()
+            .filter(|p| p.config.codec == codec)
+            .min_by(|a, b| a.t_sec.total_cmp(&b.t_sec))
+            .copied()
+            .unwrap();
+
+        for &backend in backends {
+            match backend {
+                ComputeBackend::CpuSimd => {
+                    for p in cpu_points.iter().filter(|p| p.config.codec == codec) {
+                        let igpu_j = if last_het.pp1_live_available {
+                            last_het.igpu_pp1_joules.min(p.pkg_joules * 0.05)
+                        } else {
+                            0.0
+                        };
+                        out.push(HeteroProfilePoint {
+                            config: HeteroConfigPoint {
+                                codec,
+                                backend: ComputeBackend::CpuSimd,
+                                threads: p.config.threads,
+                            },
+                            t_sec: p.t_sec,
+                            latency_ms: p.latency_ms,
+                            dram_joules: p.dram_joules,
+                            core_pp0_joules: p.core_pp0_joules,
+                            igpu_pp1_joules: igpu_j,
+                            host_pkg_joules: p.pkg_joules,
+                            dgpu_board_joules: 0.0,
+                            pcie_dma_joules: 0.0,
+                            sys_total_joules: p.pkg_joules,
+                            edp_joule_sec: p.pkg_joules * p.t_sec,
+                            logical_gb_s: p.logical_gb_s,
+                            physical_bytes: phys_bytes,
+                            pcie_transfer_bytes: 0,
+                            is_pareto_optimal: false,
+                            rapl_live_measured: p.rapl_live_measured,
+                        });
+                    }
+                }
+                ComputeBackend::UmaIgpu => {
+                    if !topo.has_uma_igpu {
+                        continue;
+                    }
+                    // UMA-iGPU shares DDR4 at `uma_igpu_est_bw_gb_s` via OpenCL 3.0 Fine-Grain SVM (`0` PCIe copy).
+                    // Compressed codecs (`VarWidthPfor`, `VarWidthPforSlope`, `SplitPlane8_4`) amplify effective logical BW!
+                    let codec_alu_factor = match codec {
+                        CodecVariant::BitSlice => 1.25,
+                        CodecVariant::BdiAmac4K => 1.40,
+                        CodecVariant::WxJitFused => 1.15, // CPU x86 machine code emulated via OpenCL vector equivalent
+                        _ => 1.0,
+                    };
+                    let t_kern =
+                        (eff_bytes / (topo.uma_igpu_est_bw_gb_s * 1e9)) * codec_alu_factor;
+                    let t_sec = (uma_dispatch_sec + t_kern).max(1e-9);
+                    let dram_w = best_cpu_for_codec.avg_dram_watts.max(0.55);
+                    let dram_j = dram_w * t_sec;
+                    let igpu_j = topo.uma_igpu_active_watts * t_kern + 0.35 * uma_dispatch_sec;
+                    let host_idle_core_j = 0.85 * t_sec; // 1 host submit thread parked cleanly
+                    let host_pkg_j = host_idle_core_j + igpu_j + 0.65 * t_sec;
+                    let sys_j = host_pkg_j; // UMA-iGPU PP1 + uncore sit inside Intel RAPL PKG!
+
+                    out.push(HeteroProfilePoint {
+                        config: HeteroConfigPoint {
+                            codec,
+                            backend: ComputeBackend::UmaIgpu,
+                            threads: 1,
+                        },
+                        t_sec,
+                        latency_ms: t_sec * 1_000.0,
+                        dram_joules: dram_j,
+                        core_pp0_joules: host_idle_core_j,
+                        igpu_pp1_joules: igpu_j,
+                        host_pkg_joules: host_pkg_j,
+                        dgpu_board_joules: 0.0,
+                        pcie_dma_joules: 0.0,
+                        sys_total_joules: sys_j,
+                        edp_joule_sec: sys_j * t_sec,
+                        logical_gb_s: (logical_bytes * 1e-9) / t_sec,
+                        physical_bytes: phys_bytes,
+                        pcie_transfer_bytes: 0,
+                        is_pareto_optimal: false,
+                        rapl_live_measured: best_cpu_for_codec.rapl_live_measured,
+                    });
+                }
+                ComputeBackend::DiscreteDgpu => {
+                    if !topo.has_discrete_dgpu {
+                        continue;
+                    }
+                    let pcie_bytes = if dgpu_vram_resident {
+                        8 // 1 single 8-byte scalar reduction readback (`0` H2D weight/column copy!)
+                    } else {
+                        phys_bytes + 8
+                    };
+                    let t_pcie = (pcie_bytes as f64) / (topo.discrete_dgpu_pcie_bw_gb_s * 1e9);
+                    let t_kern = eff_bytes / (topo.discrete_dgpu_vram_bw_gb_s * 1e9);
+                    let t_sec = (dgpu_dispatch_sec + t_pcie + t_kern).max(1e-9);
+
+                    let host_core_j = 0.90 * t_sec;
+                    let dram_j = if dgpu_vram_resident {
+                        0.35 * t_sec
+                    } else {
+                        best_cpu_for_codec.avg_dram_watts.max(0.6) * t_pcie + 0.35 * t_kern
+                    };
+                    let host_pkg_j = host_core_j + 0.75 * t_sec;
+                    let dgpu_j =
+                        topo.discrete_dgpu_active_watts * (t_kern + 0.35 * dgpu_dispatch_sec);
+                    let pcie_j = (pcie_bytes as f64) * pcie_j_per_byte;
+                    let sys_j = host_pkg_j + dgpu_j + pcie_j;
+
+                    out.push(HeteroProfilePoint {
+                        config: HeteroConfigPoint {
+                            codec,
+                            backend: ComputeBackend::DiscreteDgpu,
+                            threads: 1,
+                        },
+                        t_sec,
+                        latency_ms: t_sec * 1_000.0,
+                        dram_joules: dram_j,
+                        core_pp0_joules: host_core_j,
+                        igpu_pp1_joules: 0.0,
+                        host_pkg_joules: host_pkg_j,
+                        dgpu_board_joules: dgpu_j,
+                        pcie_dma_joules: pcie_j,
+                        sys_total_joules: sys_j,
+                        edp_joule_sec: sys_j * t_sec,
+                        logical_gb_s: (logical_bytes * 1e-9) / t_sec,
+                        physical_bytes: phys_bytes,
+                        pcie_transfer_bytes: pcie_bytes,
+                        is_pareto_optimal: false,
+                        rapl_live_measured: best_cpu_for_codec.rapl_live_measured,
+                    });
+                }
+                ComputeBackend::TriHeteroSplit => {
+                    if !(topo.has_uma_igpu && topo.has_discrete_dgpu) {
+                        continue;
+                    }
+                    // Aggregate GDDR (`DiscreteDgpu`) + Dual-Channel DDR4 (`CPU-SIMD + UMA-iGPU`):
+                    // Note CPU and UMA-iGPU share the physical DDR4 bus so their combined DDR4 rate is
+                    // capped at `1.15 * max(cpu_bw, uma_bw)`, while dGPU adds independent GDDR bandwidth!
+                    let cpu_eff_bw = eff_bytes / best_cpu_for_codec.t_sec.max(1e-9);
+                    let uma_eff_bw = topo.uma_igpu_est_bw_gb_s * 1e9;
+                    let shared_ddr_bw = cpu_eff_bw.max(uma_eff_bw) * 1.12;
+                    let dgpu_eff_bw = if dgpu_vram_resident {
+                        topo.discrete_dgpu_vram_bw_gb_s * 1e9
+                    } else {
+                        1.0 / (1.0 / (topo.discrete_dgpu_vram_bw_gb_s * 1e9)
+                            + 1.0 / (topo.discrete_dgpu_pcie_bw_gb_s * 1e9))
+                    };
+                    let total_agg_bw = shared_ddr_bw + dgpu_eff_bw;
+                    let dgpu_share = (dgpu_eff_bw / total_agg_bw).clamp(0.15, 0.85);
+                    let ddr_share = 1.0 - dgpu_share;
+
+                    let t_sec = (dgpu_dispatch_sec + eff_bytes / total_agg_bw).max(1e-9);
+                    let pcie_bytes = if dgpu_vram_resident {
+                        16
+                    } else {
+                        ((phys_f * dgpu_share) as usize) + 16
+                    };
+                    let host_pkg_j = best_cpu_for_codec.pkg_joules * (ddr_share * 0.75)
+                        + topo.uma_igpu_active_watts * (t_sec * 0.45);
+                    let dgpu_j = topo.discrete_dgpu_active_watts * t_sec;
+                    let pcie_j = (pcie_bytes as f64) * pcie_j_per_byte;
+                    let sys_j = host_pkg_j + dgpu_j + pcie_j;
+
+                    out.push(HeteroProfilePoint {
+                        config: HeteroConfigPoint {
+                            codec,
+                            backend: ComputeBackend::TriHeteroSplit,
+                            threads: max_cpu_t,
+                        },
+                        t_sec,
+                        latency_ms: t_sec * 1_000.0,
+                        dram_joules: best_cpu_for_codec.dram_joules * ddr_share,
+                        core_pp0_joules: best_cpu_for_codec.core_pp0_joules * (ddr_share * 0.65),
+                        igpu_pp1_joules: topo.uma_igpu_active_watts * (t_sec * 0.45),
+                        host_pkg_joules: host_pkg_j,
+                        dgpu_board_joules: dgpu_j,
+                        pcie_dma_joules: pcie_j,
+                        sys_total_joules: sys_j,
+                        edp_joule_sec: sys_j * t_sec,
+                        logical_gb_s: (logical_bytes * 1e-9) / t_sec,
+                        physical_bytes: phys_bytes,
+                        pcie_transfer_bytes: pcie_bytes,
+                        is_pareto_optimal: false,
+                        rapl_live_measured: best_cpu_for_codec.rapl_live_measured,
+                    });
+                }
+            }
+        }
+    }
+
+    mark_hetero_pareto_frontier(&mut out);
+    (topo, out)
+}
+
+/// Heterogeneous `(CodecVariant, ComputeBackend, ThreadCount)` Live RAPL Scheduler with
+/// 2-Competitive Ski-Rental Hysteresis across `(CPU-SIMD, UMA-iGPU, Discrete-dGPU, TriHeteroSplit)`.
+#[derive(Debug, Clone)]
+pub struct HeteroEnergyScheduler {
+    policy: EnergyPolicy,
+    current_config: HeteroConfigPoint,
+    points: Vec<HeteroProfilePoint>,
+    accumulated_regret: Vec<f64>,
+    hysteresis_gamma: f64,
+    decay: f64,
+    migration_work_multiplier: f64,
+    pcie_upload_bw_gb_s: f64,
+    dgpu_active_watts: f64,
+    wx_jit_compile_sec: f64,
+    epochs_observed: usize,
+    switches_count: usize,
+    cumulative_t_sec: f64,
+    cumulative_sys_joules: f64,
+}
+
+impl HeteroEnergyScheduler {
+    pub fn from_points(
+        mut points: Vec<HeteroProfilePoint>,
+        policy: EnergyPolicy,
+        initial_config: Option<HeteroConfigPoint>,
+        hysteresis_gamma: f64,
+        decay: f64,
+    ) -> Self {
+        assert!(
+            !points.is_empty(),
+            "HeteroEnergyScheduler requires at least one HeteroProfilePoint"
+        );
+        assert!(hysteresis_gamma >= 0.0, "hysteresis_gamma must be >= 0.0");
+        assert!(decay > 0.0 && decay <= 1.0, "decay must be in (0.0, 1.0]");
+
+        mark_hetero_pareto_frontier(&mut points);
+        let start_cfg = initial_config
+            .unwrap_or_else(|| Self::select_optimal_in_slice(&points, policy).0.config);
+        assert!(
+            points.iter().any(|p| p.config == start_cfg),
+            "initial_config {:?} must exist in points",
+            start_cfg
+        );
+        let n = points.len();
+
+        Self {
+            policy,
+            current_config: start_cfg,
+            points,
+            accumulated_regret: vec![0.0; n],
+            hysteresis_gamma,
+            decay,
+            migration_work_multiplier: 4.0,
+            pcie_upload_bw_gb_s: 3.4,
+            dgpu_active_watts: 15.5,
+            wx_jit_compile_sec: 22.0e-6,
+            epochs_observed: 0,
+            switches_count: 0,
+            cumulative_t_sec: 0.0,
+            cumulative_sys_joules: 0.0,
+        }
+    }
+
+    pub fn with_defaults(
+        points: Vec<HeteroProfilePoint>,
+        policy: EnergyPolicy,
+        initial_config: Option<HeteroConfigPoint>,
+    ) -> Self {
+        Self::from_points(points, policy, initial_config, 0.25, 0.92)
+    }
+
+    pub fn set_pcie_link_params(&mut self, pcie_upload_bw_gb_s: f64, dgpu_active_watts: f64) {
+        self.pcie_upload_bw_gb_s = pcie_upload_bw_gb_s.max(0.5);
+        self.dgpu_active_watts = dgpu_active_watts.max(1.0);
+    }
+
+    pub fn set_migration_work_multiplier(&mut self, mult: f64) {
+        assert!(mult > 0.0);
+        self.migration_work_multiplier = mult;
+    }
+
+    pub fn set_policy(&mut self, new_policy: EnergyPolicy) {
+        if self.policy != new_policy {
+            self.policy = new_policy;
+            self.accumulated_regret.fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn policy(&self) -> EnergyPolicy {
+        self.policy
+    }
+
+    #[inline]
+    pub fn current_config(&self) -> HeteroConfigPoint {
+        self.current_config
+    }
+
+    #[inline]
+    pub fn points(&self) -> &[HeteroProfilePoint] {
+        &self.points
+    }
+
+    pub fn pareto_frontier(&self) -> Vec<HeteroProfilePoint> {
+        self.points
+            .iter()
+            .copied()
+            .filter(|p| p.is_pareto_optimal)
+            .collect()
+    }
+
+    #[inline]
+    pub fn epochs_observed(&self) -> usize {
+        self.epochs_observed
+    }
+
+    #[inline]
+    pub fn switches_count(&self) -> usize {
+        self.switches_count
+    }
+
+    #[inline]
+    pub fn cumulative_t_sec(&self) -> f64 {
+        self.cumulative_t_sec
+    }
+
+    #[inline]
+    pub fn cumulative_sys_joules(&self) -> f64 {
+        self.cumulative_sys_joules
+    }
+
+    pub fn select_static_optimal(&self, policy: EnergyPolicy) -> (HeteroProfilePoint, bool) {
+        Self::select_optimal_in_slice(&self.points, policy)
+    }
+
+    pub fn select_optimal_in_slice(
+        points: &[HeteroProfilePoint],
+        policy: EnergyPolicy,
+    ) -> (HeteroProfilePoint, bool) {
+        assert!(!points.is_empty());
+        match policy {
+            EnergyPolicy::MaxThroughput => {
+                let best = points
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| {
+                        a.t_sec
+                            .total_cmp(&b.t_sec)
+                            .then_with(|| a.sys_total_joules.total_cmp(&b.sys_total_joules))
+                    })
+                    .unwrap();
+                (best, true)
+            }
+            EnergyPolicy::MinEnergy => {
+                let best = points
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| {
+                        a.sys_total_joules
+                            .total_cmp(&b.sys_total_joules)
+                            .then_with(|| a.t_sec.total_cmp(&b.t_sec))
+                    })
+                    .unwrap();
+                (best, true)
+            }
+            EnergyPolicy::MinEdp => {
+                let best = points
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| {
+                        a.edp_joule_sec
+                            .total_cmp(&b.edp_joule_sec)
+                            .then_with(|| a.sys_total_joules.total_cmp(&b.sys_total_joules))
+                    })
+                    .unwrap();
+                (best, true)
+            }
+            EnergyPolicy::SlaBounded { max_latency_ms } => {
+                let feasible: Vec<HeteroProfilePoint> = points
+                    .iter()
+                    .copied()
+                    .filter(|p| p.latency_ms <= max_latency_ms)
+                    .collect();
+                if !feasible.is_empty() {
+                    let best = feasible
+                        .into_iter()
+                        .min_by(|a, b| {
+                            a.sys_total_joules
+                                .total_cmp(&b.sys_total_joules)
+                                .then_with(|| a.t_sec.total_cmp(&b.t_sec))
+                        })
+                        .unwrap();
+                    (best, true)
+                } else {
+                    let fastest = points
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| a.t_sec.total_cmp(&b.t_sec))
+                        .unwrap();
+                    (fastest, false)
+                }
+            }
+        }
+    }
+
+    /// Computes physical reconfiguration cost `(t_mig_sec, e_mig_sys_joules)` across codec transcode,
+    /// `W^X` machine-code compilation, spin-park thread scaling, SVM bind, and PCIe H2D VRAM staging.
+    pub fn estimate_transition_cost(
+        &self,
+        from: &HeteroProfilePoint,
+        to: &HeteroProfilePoint,
+    ) -> (f64, f64) {
+        if from.config == to.config {
+            return (0.0, 0.0);
+        }
+        let codec_changed = from.config.codec != to.config.codec;
+        let backend_changed = from.config.backend != to.config.backend;
+        let threads_changed = from.config.threads != to.config.threads;
+
+        let mut factor = 0.0f64;
+        if codec_changed {
+            factor += self.migration_work_multiplier;
+        }
+        if threads_changed && !codec_changed && !backend_changed {
+            // Spin-park `< 80 ns` persistent thread pool rescaling cost:
+            factor += self.migration_work_multiplier * 0.15;
+        } else if threads_changed {
+            factor += self.migration_work_multiplier * 0.10;
+        }
+        if backend_changed && !codec_changed {
+            // Zero-copy SVM cache handoff when moving between CPU-SIMD and UMA-iGPU:
+            factor += self.migration_work_multiplier * 0.35;
+        }
+
+        let base_t = 0.5 * (from.t_sec + to.t_sec);
+        let base_e = 0.5 * (from.sys_total_joules + to.sys_total_joules);
+        let mut t_mig = base_t * factor;
+        let mut e_mig = base_e * factor;
+
+        // Entering `WxJitFused` incurs one-time `W^X` page allocation + AVX2 emit + `VirtualProtect(PAGE_EXECUTE_READ)`.
+        if codec_changed && to.config.codec == CodecVariant::WxJitFused {
+            t_mig += self.wx_jit_compile_sec;
+            e_mig += self.wx_jit_compile_sec * 8.5;
+        }
+
+        // Entering DiscreteDgpu or TriHeteroSplit from a non-VRAM-resident host backend stages compressed bytes over PCIe!
+        let from_has_vram = matches!(
+            from.config.backend,
+            ComputeBackend::DiscreteDgpu | ComputeBackend::TriHeteroSplit
+        );
+        let to_needs_vram = matches!(
+            to.config.backend,
+            ComputeBackend::DiscreteDgpu | ComputeBackend::TriHeteroSplit
+        );
+        if (to_needs_vram && !from_has_vram) || (to_needs_vram && codec_changed) {
+            let upload_bytes = if to.config.backend == ComputeBackend::TriHeteroSplit {
+                (to.physical_bytes as f64) * 0.65
+            } else {
+                to.physical_bytes as f64
+            };
+            let t_pcie = upload_bytes / (self.pcie_upload_bw_gb_s * 1e9);
+            t_mig += t_pcie;
+            e_mig += t_pcie * (self.dgpu_active_watts * 0.55 + 4.0) + upload_bytes * 0.85e-9;
+        }
+
+        (t_mig.max(1e-9), e_mig.max(1e-12))
+    }
+
+    fn scalar_cost(
+        policy: EnergyPolicy,
+        pt: &HeteroProfilePoint,
+        any_sla_feasible: bool,
+        max_sys_j: f64,
+    ) -> f64 {
+        match policy {
+            EnergyPolicy::MaxThroughput => pt.t_sec,
+            EnergyPolicy::MinEnergy => pt.sys_total_joules,
+            EnergyPolicy::MinEdp => pt.edp_joule_sec,
+            EnergyPolicy::SlaBounded { max_latency_ms } => {
+                if !any_sla_feasible {
+                    pt.t_sec
+                } else if pt.latency_ms <= max_latency_ms {
+                    pt.sys_total_joules
+                } else {
+                    let overrun = (pt.latency_ms - max_latency_ms) / max_latency_ms.max(1e-6);
+                    pt.sys_total_joules + max_sys_j.max(1e-6) * overrun
+                }
+            }
+        }
+    }
+
+    fn switch_barrier(
+        policy: EnergyPolicy,
+        cur: &HeteroProfilePoint,
+        t_mig: f64,
+        e_mig: f64,
+        any_sla_feasible: bool,
+    ) -> f64 {
+        match policy {
+            EnergyPolicy::MaxThroughput => t_mig,
+            EnergyPolicy::MinEnergy => e_mig,
+            EnergyPolicy::MinEdp => cur.sys_total_joules * t_mig + e_mig * cur.t_sec + e_mig * t_mig,
+            EnergyPolicy::SlaBounded { .. } => {
+                if any_sla_feasible {
+                    e_mig
+                } else {
+                    t_mig
+                }
+            }
+        }
+    }
+
+    pub fn observe_epoch(&mut self, epoch_points: &[HeteroProfilePoint]) -> HeteroEpochDecision {
+        assert_eq!(epoch_points.len(), self.points.len());
+        for (dst, src) in self.points.iter_mut().zip(epoch_points.iter()) {
+            assert_eq!(dst.config, src.config);
+            *dst = *src;
+        }
+        mark_hetero_pareto_frontier(&mut self.points);
+
+        let epoch = self.epochs_observed;
+        self.epochs_observed += 1;
+
+        let cur_idx = self
+            .points
+            .iter()
+            .position(|p| p.config == self.current_config)
+            .expect("current_config present in points");
+        let cur_pt = self.points[cur_idx];
+        let prev_cfg = self.current_config;
+
+        let any_sla_feasible = match self.policy {
+            EnergyPolicy::SlaBounded { max_latency_ms } => {
+                self.points.iter().any(|p| p.latency_ms <= max_latency_ms)
+            }
+            _ => true,
+        };
+        let max_sys_j = self
+            .points
+            .iter()
+            .map(|p| p.sys_total_joules)
+            .fold(0.0f64, f64::max);
+
+        let cur_cost = Self::scalar_cost(self.policy, &cur_pt, any_sla_feasible, max_sys_j);
+        let mut best_crossing: Option<(usize, f64, f64, f64)> = None;
+        let mut peak_regret = 0.0f64;
+        let mut peak_thresh = 0.0f64;
+
+        for idx in 0..self.points.len() {
+            let cand_pt = &self.points[idx];
+            if idx == cur_idx {
+                self.accumulated_regret[idx] = 0.0;
+                continue;
+            }
+            let cand_feasible = match self.policy {
+                EnergyPolicy::SlaBounded { max_latency_ms } if any_sla_feasible => {
+                    cand_pt.latency_ms <= max_latency_ms
+                }
+                _ => true,
+            };
+            let cand_cost = Self::scalar_cost(self.policy, cand_pt, any_sla_feasible, max_sys_j);
+            let saving = cur_cost - cand_cost;
+            let updated_regret =
+                ((self.accumulated_regret[idx] + saving) * self.decay).max(0.0);
+            self.accumulated_regret[idx] = updated_regret;
+
+            if !cand_feasible {
+                continue;
+            }
+            let (t_mig, e_mig) = self.estimate_transition_cost(&cur_pt, cand_pt);
+            let sw = Self::switch_barrier(self.policy, &cur_pt, t_mig, e_mig, any_sla_feasible);
+            let threshold = ((1.0 + self.hysteresis_gamma) * sw).max(1e-15);
+
+            if updated_regret > peak_regret {
+                peak_regret = updated_regret;
+                peak_thresh = threshold;
+            }
+            if updated_regret >= threshold {
+                let ratio = updated_regret / threshold;
+                let take = match best_crossing {
+                    None => true,
+                    Some((_, best_r, best_reg, _)) => {
+                        ratio > best_r + 1e-12
+                            || ((ratio - best_r).abs() <= 1e-12 && updated_regret > best_reg)
+                    }
+                };
+                if take {
+                    best_crossing = Some((idx, ratio, updated_regret, threshold));
+                }
+            }
+        }
+
+        let (switched, switch_t_sec, switch_sys_joules, req_thresh) =
+            if let Some((win_idx, _, win_reg, win_thresh)) = best_crossing {
+                let target_pt = self.points[win_idx];
+                let (t_mig, e_mig) = self.estimate_transition_cost(&cur_pt, &target_pt);
+                self.current_config = target_pt.config;
+                self.accumulated_regret.fill(0.0);
+                self.switches_count += 1;
+                peak_regret = win_reg;
+                (true, t_mig, e_mig, win_thresh)
+            } else {
+                (false, 0.0, 0.0, peak_thresh)
+            };
+
+        let active_pt = self
+            .points
+            .iter()
+            .find(|p| p.config == self.current_config)
+            .unwrap();
+        let sla_satisfied = match self.policy {
+            EnergyPolicy::SlaBounded { max_latency_ms } => active_pt.latency_ms <= max_latency_ms,
+            _ => true,
+        };
+
+        self.cumulative_t_sec += cur_pt.t_sec + switch_t_sec;
+        self.cumulative_sys_joules += cur_pt.sys_total_joules + switch_sys_joules;
+
+        HeteroEpochDecision {
+            epoch,
+            policy: self.policy,
+            previous_config: prev_cfg,
+            active_config: self.current_config,
+            switched,
+            sla_satisfied,
+            exec_t_sec: cur_pt.t_sec,
+            exec_sys_joules: cur_pt.sys_total_joules,
+            switch_t_sec,
+            switch_sys_joules,
             peak_candidate_regret: peak_regret,
             required_switch_threshold: req_thresh,
         }

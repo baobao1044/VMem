@@ -5,6 +5,8 @@
 //! HyperRAM Layer 2: 4 KB Random-Access Virtual RAM Expander
 //! (`BdiPage` O(1) 64-byte Cache-Line Compression + `VirtualRamPool` Zero/CoW/Eviction).
 
+#![forbid(unsafe_code)]
+
 pub mod bdi;
 pub mod pool;
 

@@ -370,3 +370,307 @@ fn test_dist_c_16mib_compression_ratio_and_avx2_throughput() {
     );
     assert!(hist[4] > 0 && hist[5] > 0 && hist[6] > 0);
 }
+
+#[test]
+fn test_spin_park_pool_wakeup_reentrancy_and_8t_scaling() {
+    use crate::pool::{global_pool, SpinParkPool};
+
+    let pool = SpinParkPool::new(8);
+    assert_eq!(pool.max_threads(), 8);
+
+    // 1. Alternating thread fanouts (1T, 2T, 4T, 7T, 8T, 16T) back-to-back + nested re-entrancy
+    for iter in 0..64usize {
+        let nt = [1, 2, 4, 7, 8, 16][iter % 6];
+        let sum = pool.map_reduce(
+            nt,
+            0usize,
+            |tid, total| {
+                // Exercise nested recursive call inside worker thread 1 (must run inline without deadlock!)
+                let nested = if tid == 1 {
+                    pool.map_reduce(3, 0usize, |t, _| t + 1, |a, b| a + b)
+                } else {
+                    6
+                };
+                tid + total + nested
+            },
+            |a, b| a + b,
+        );
+        let exp: usize = (0..nt).map(|t| t + nt + 6).sum();
+        assert_eq!(sum, exp);
+    }
+
+    // 2. Wakeup latency check on global_pool (warm spin path)
+    let gp = global_pool();
+    gp.execute(8, |_, _| {});
+    let t0 = Instant::now();
+    let rounds = 512usize;
+    let mut acc = 0usize;
+    for _ in 0..rounds {
+        acc += gp.map_reduce(8, 0usize, |tid, _| tid + 1, |a, b| a + b);
+    }
+    let avg_ns = t0.elapsed().as_nanos() as f64 / rounds as f64;
+    assert_eq!(acc, rounds * 36);
+    println!("\n=== SpinParkPool 8T Full Fork-Join Roundtrip Latency: {:.1} ns/query ===", avg_ns);
+
+    // 3. Verify 8T scales past 1T on 16 MiB VarWidthPforColumn (`sum_u64_mt(8)` & `count_ge_mt(..., 8)`)
+    const N: usize = 4_194_304;
+    let mut rng = SplitMix64::new(0x8888_2026_5555_1111);
+    let data: Vec<u32> = (0..N)
+        .map(|i| {
+            if i % 250 == 0 {
+                2_000_000 + (rng.next_u32() % 10_000_000)
+            } else {
+                50_000 + (rng.next_u32() & 0x3F)
+            }
+        })
+        .collect();
+    let col = VarWidthPforColumn::from_slice(&data);
+    let exp_sum: u64 = data.iter().map(|&x| x as u64).sum();
+    let exp_ge = data.iter().filter(|&&x| x >= 50_032).count();
+    drop(data);
+
+    assert_eq!(col.sum_u64_mt(8), exp_sum);
+    assert_eq!(col.count_ge_mt(50_032, 8), exp_ge);
+
+    let iters = 32usize;
+    let logical_bytes = (N * 4 * iters) as f64;
+    let s1 = Instant::now();
+    for _ in 0..iters {
+        black_box(black_box(&col).sum_u64());
+    }
+    let gbs_1t = logical_bytes / s1.elapsed().as_secs_f64() / 1e9;
+
+    let s8 = Instant::now();
+    for _ in 0..iters {
+        black_box(black_box(&col).sum_u64_mt(8));
+    }
+    let gbs_8t = logical_bytes / s8.elapsed().as_secs_f64() / 1e9;
+    println!(
+        "  VarWidthPfor 6-bit+Outliers sum_u64: 1T = {:.2} GB/s -> 8T SpinParkPool = {:.2} GB/s ({:.2}x)",
+        gbs_1t,
+        gbs_8t,
+        gbs_8t / gbs_1t
+    );
+}
+
+#[test]
+fn test_spin_park_pool_single_worker_non_zero_init_concurrent_callers_and_panic_drop() {
+    use crate::pool::SpinParkPool;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 1. Regression for 1-thread pool & `max_workers = 1` with `num_tasks > 1` (must run ALL tasks, never drop 1..N!):
+    let pool1 = SpinParkPool::new(1);
+    assert_eq!(
+        pool1.map_reduce(8, 100usize, |tid, total| tid + total, |a, b| a + b),
+        100 + (0..8).map(|t| t + 8).sum::<usize>()
+    );
+    let pool4 = SpinParkPool::new(4);
+    assert_eq!(
+        pool4.map_reduce_tasks(8, 1, 50usize, |tid, _| tid + 1, |a, b| a + b),
+        50 + 36
+    );
+    assert_eq!(
+        pool4.map_reduce_tasks(0, 4, 777usize, |_, _| 999, |a, b| a + b),
+        777
+    );
+    // Regression for `num_tasks > MAX_POOL_TASKS` (300 tasks across multi-wave stack slots, 0 dropped!):
+    assert_eq!(
+        pool4.map_reduce_tasks(300, 4, 0usize, |tid, total| {
+            assert_eq!(total, 300);
+            tid + 1
+        }, |a, b| a + b),
+        300 * 301 / 2
+    );
+
+    // 2. Regression for `parallel_chunks_reduce` preserving non-zero `init` across 1T, single-chunk, and 4T:
+    for &threads in &[1usize, 4] {
+        for &len in &[0usize, 16, 64, 500] {
+            let got = pool4.parallel_chunks_reduce(
+                len,
+                64,
+                threads,
+                500usize,
+                |s, e| e - s,
+                |a, b| a + b,
+            );
+            assert_eq!(got, 500 + len, "init lost for threads={threads}, len={len}");
+        }
+    }
+
+    // 3. Concurrent external caller threads + generation wrap-around (`0x0FFF_FFFF_FFFD -> 1`) + Condvar park/unpark:
+    let shared_pool = Arc::new(SpinParkPool::new(6));
+    shared_pool.set_generation_for_test(0x0FFF_FFFF_FFFB);
+    std::thread::scope(|s| {
+        for caller_id in 0..4usize {
+            let p = Arc::clone(&shared_pool);
+            s.spawn(move || {
+                for r in 0..48usize {
+                    if r % 12 == 0 {
+                        std::thread::yield_now();
+                    }
+                    let tasks = 3 + ((caller_id + r) % 21);
+                    let got = p.map_reduce_tasks(
+                        tasks,
+                        6,
+                        10usize,
+                        |tid, total| {
+                            assert_eq!(total, tasks);
+                            tid + 1
+                        },
+                        |a, b| a + b,
+                    );
+                    assert_eq!(got, 10 + tasks * (tasks + 1) / 2);
+                }
+            });
+        }
+    });
+
+    // 4. Panic safety: completed sibling task outputs (`Drop` types) must be dropped cleanly on unwind!
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let live_drops = Arc::new(AtomicUsize::new(0));
+    let created = Arc::new(AtomicUsize::new(0));
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        pool4.map_reduce(
+            8,
+            None,
+            |tid, _| {
+                assert!(tid != 5, "intentional worker panic");
+                created.fetch_add(1, Ordering::SeqCst);
+                Some(DropCounter(Arc::clone(&live_drops)))
+            },
+            |a, b| a.or(b),
+        )
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(
+        live_drops.load(Ordering::SeqCst),
+        created.load(Ordering::SeqCst),
+        "all completed sibling task outputs must be dropped when a worker panics"
+    );
+}
+
+#[test]
+fn test_varpfor_for_slope_outliers_and_block_bitmaps() {
+    use crate::varpfor::BlockMaskKind;
+
+    let mut rng = SplitMix64::new(0x5109_E555_2026_9999);
+    let len = VARPFOR_BLOCK_LEN * 8 + 419;
+    let mut data = Vec::with_capacity(len);
+
+    for i in 0..len {
+        let blk = i >> 10;
+        let in_b = i & 1023;
+        let v = match blk % 4 {
+            // ClickBench `event_time_epoch` step-monotonic pattern (`(16 * in_b) >> 10 == in_b >> 6` -> 0-bit!)
+            0 => 1_700_000_000u32 + (blk as u32) * 18 + ((in_b as u32) >> 6),
+            // Positive linear ramp + 4-bit noise + 0.5% huge 32-bit PFOR outliers!
+            1 => {
+                if in_b % 200 == 77 {
+                    900_000_000u32 + (rng.next_u32() % 100_000_000)
+                } else {
+                    100_000u32 + (in_b as u32) * 29 + (rng.next_u32() & 0x0F)
+                }
+            }
+            // Decreasing linear ramp + 2-bit noise + 0.5% outliers
+            2 => {
+                if in_b % 211 == 33 {
+                    500_000_000u32
+                } else {
+                    800_000u32 - (in_b as u32) * 17 + (rng.next_u32() & 0x03)
+                }
+            }
+            // 1-bit flag block (exercises `bw == 1` fast bitmap path!)
+            _ => ((rng.next_u32() & 7) == 0) as u32,
+        };
+        data.push(v);
+    }
+
+    let col = VarWidthPforColumn::from_slice(&data);
+    assert!(
+        col.sloped_block_count() >= 6,
+        "expected >= 6 linear-trend blocks to pick FOR+Slope, got {}",
+        col.sloped_block_count()
+    );
+    // Block 0 (ClickBench epoch pattern) must elide to bit_width == 0 (`0` payload bytes!)
+    assert!(col.block_metas()[0].is_sloped());
+    assert_eq!(col.block_metas()[0].bit_width, 0);
+
+    assert_eq!(col.to_vec(), data);
+    for idx in (0..len).step_by(13) {
+        assert_eq!(col.get(idx), data[idx], "get({idx}) mismatch");
+    }
+
+    let exp_sum: u64 = data.iter().map(|&x| x as u64).sum();
+    assert_eq!(col.sum_u64(), exp_sum);
+    assert_eq!(col.sum_u64_scalar(), exp_sum);
+    assert_eq!(col.sum_u64_mt(8), exp_sum);
+
+    let thresholds = [
+        0u32,
+        1,
+        110_000,
+        129_000,
+        790_000,
+        1_700_000_008,
+        500_000_000,
+        950_000_000,
+        u32::MAX,
+    ];
+    for (ti, &lo) in thresholds.iter().enumerate() {
+        let exp_ge = data.iter().filter(|&&x| x >= lo).count();
+        assert_eq!(col.count_ge(lo), exp_ge, "count_ge({lo}) AVX2");
+        assert_eq!(col.count_ge_scalar(lo), exp_ge, "count_ge({lo}) scalar");
+        assert_eq!(col.count_ge_mt(lo, 8), exp_ge, "count_ge_mt({lo})");
+
+        for &hi in thresholds.iter().skip(ti) {
+            let exp_btw = data.iter().filter(|&&x| x >= lo && x <= hi).count();
+            assert_eq!(col.count_between(lo, hi), exp_btw, "count_between [{lo}..={hi}]");
+            assert_eq!(col.count_between_scalar(lo, hi), exp_btw);
+            assert_eq!(col.count_between_mt(lo, hi, 8), exp_btw);
+
+            // Verify `eval_block_between_bitmap` bit-for-bit against ground truth across all blocks!
+            let mut mask = [0u64; 16];
+            let mut bitmap_total = 0usize;
+            for b_idx in 0..col.num_blocks() {
+                let start = b_idx * VARPFOR_BLOCK_LEN;
+                let blen = col.block_len_at(b_idx);
+                match col.eval_block_between_bitmap(b_idx, lo, hi, &mut mask) {
+                    BlockMaskKind::AllZero => {
+                        for i in 0..blen {
+                            let v = data[start + i];
+                            assert!(!(v >= lo && v <= hi));
+                        }
+                    }
+                    BlockMaskKind::AllOnes(n) => {
+                        assert_eq!(n, blen);
+                        for i in 0..blen {
+                            let v = data[start + i];
+                            assert!(v >= lo && v <= hi);
+                        }
+                        bitmap_total += n;
+                    }
+                    BlockMaskKind::Partial => {
+                        for i in 0..VARPFOR_BLOCK_LEN {
+                            let bit = ((mask[i >> 6] >> (i & 63)) & 1) != 0;
+                            if i < blen {
+                                let v = data[start + i];
+                                assert_eq!(bit, v >= lo && v <= hi, "blk={b_idx} i={i} [{lo}..={hi}]");
+                            } else {
+                                assert!(!bit, "tail padding bit must be cleared");
+                            }
+                        }
+                        bitmap_total += mask.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                    }
+                }
+            }
+            assert_eq!(bitmap_total, exp_btw);
+        }
+    }
+}

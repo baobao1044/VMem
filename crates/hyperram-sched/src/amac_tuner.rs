@@ -16,13 +16,15 @@
 //!    selecting `(optimal_group_width, optimal_threads)` for latency (`P50` / `mean_ns`) or
 //!    aggregate throughput (`Mops/s`).
 
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use hyperram_pool::bdi::PAGE_SIZE;
 use hyperram_prefetch::{
     chase_amac_prefetched, chase_serial_arena, CompactBdiArena, LatencySummary,
 };
+use hyperram_profiler::{query_cpu_microarch_and_caches, MAX_LFB_MAB_PER_CORE};
 use hyperram_win11::{query_cpu_caches, CpuCacheTopology};
 
 /// Candidate AMAC software-prefetch group widths swept during auto-tuning.
@@ -32,9 +34,9 @@ pub const AMAC_GROUP_WIDTHS: [usize; 6] = [1, 2, 4, 8, 16, 32];
 pub const AMAC_THREAD_COUNTS: [usize; 4] = [1, 2, 4, 8];
 
 const CACHE_LINE_BYTES: usize = 64;
-const DEFAULT_L1D_WAYS: usize = 8;
-const SKL_KBL_LFB_PER_CORE: usize = 10;
+const VIPT_WAY_SPAN_BYTES: usize = 4096; // 4 KiB OS page size bounds VIPT index bits (64 sets * 64B)
 const LINES_IN_FLIGHT_PER_LANE: usize = 3; // Slot entry + 128B BDI directory + compressed payload
+const WORKER_STACK_BYTES: usize = 256 * 1024; // Compact 256 KiB stack keeps 8T commit < 2 MiB
 
 /// Optimization target used by [`AmacAutoTuner`] to choose `(optimal_group_width, optimal_threads)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,68 +49,166 @@ pub enum TuneObjective {
     MaxThroughputMops,
 }
 
-/// Analytical micro-architectural model derived from live CPU cache & core topology.
+/// Analytical micro-architectural model derived from live CPU cache, associativity & LFB/MAB topology.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmacAnalyticModel {
     pub topology: CpuCacheTopology,
+    pub uarch_name: &'static str,
     pub l1d_per_core_bytes: usize,
     pub l2_per_core_bytes: usize,
     pub l3_total_bytes: usize,
     pub l1d_ways: usize,
+    pub l2_ways: usize,
+    pub l3_ways: usize,
     pub l1d_vipt_sets: usize,
     pub lines_per_amac_lane: usize,
+    /// Dynamic per-core Line-Fill-Buffers (`LFB`, Intel `10..=20`) or Miss-Address-Buffers (`MAB`, AMD `20..=32`).
     pub lfb_entries_per_core: usize,
-    /// Maximum AMAC lanes before L1d VIPT set-associativity self-eviction degrades Stage-0/1 survival
-    /// (keeping expected in-flight lines `3 * G` <= 25% of per-core L1d ways * sets so Poisson conflict
-    /// eviction probability stays < 1%).
+    /// Maximum AMAC lanes before L1d VIPT set-associativity self-eviction degrades Stage-0/1 survival.
     pub l1d_vipt_set_bound: usize,
     /// Effective analytical upper bound on `G` snapped to [`AMAC_GROUP_WIDTHS`], bounded jointly by
-    /// L1d VIPT set capacity and 3-stage L1d/L2 MSHR/LFB concurrency (`~2 * LFB_per_core`).
+    /// L1d VIPT set capacity and 3-stage L1d/L2 MSHR/LFB concurrency (`~2 * LFB_per_core`, up to `32`).
     pub g_max_analytic: usize,
     /// Analytical Little's Law MLP estimate (`L = lambda * W = T_dram_ns / T_stage_compute_ns`,
-    /// bounded by hardware per-core LFB capacity).
+    /// bounded by hardware per-core LFB/MAB capacity up to `32`).
     pub littles_law_mlp: f64,
 }
 
 impl AmacAnalyticModel {
-    /// Builds the analytical VIPT + Little's Law MLP model from a [`CpuCacheTopology`].
+    /// Builds the analytical VIPT + Little's Law MLP model from a [`CpuCacheTopology`], dynamically
+    /// reading live `CPUID` cache associativity (`8-way` / `12-way` / `16-way`) and microarchitectural
+    /// `LFB` / `MAB` miss concurrency (`up to 32`) instead of hardcoded Skylake constants.
     pub fn from_topology(topology: CpuCacheTopology) -> Self {
+        let live_uarch = query_cpu_microarch_and_caches();
         let cores = topology.physical_cores.max(1);
-        let l1d_per_core_bytes = ((topology.l1d_total_kb * 1024) / cores).max(32 * 1024);
-        let l2_per_core_bytes = ((topology.l2_total_kb * 1024) / cores).max(256 * 1024);
+        let l1d_per_core_bytes = ((topology.l1d_total_kb * 1024) / cores).max(16 * 1024);
+        let l2_per_core_bytes = ((topology.l2_total_kb * 1024) / cores).max(128 * 1024);
+
+        // Use exact CPUID ways & LFB/MAB when `topology` reflects the live silicon's L1d per-core size;
+        // otherwise derive VIPT ways (`l1d_bytes / 4 KiB` -> 8-way @ 32 KiB, 12-way @ 48 KiB, 16-way @ 64 KiB)
+        // and scaled LFB/MAB capacity (`10..=32`) for synthetic topology overrides.
+        let (uarch_name, l1d_ways, l2_ways, l3_ways, lfb_entries) =
+            if l1d_per_core_bytes == live_uarch.l1d_bytes_per_core {
+                (
+                    live_uarch.uarch_name,
+                    live_uarch.l1d_ways,
+                    live_uarch.l2_ways,
+                    live_uarch.l3_ways,
+                    live_uarch.lfb_mab_per_core,
+                )
+            } else {
+                let derived_l1_ways = (l1d_per_core_bytes / VIPT_WAY_SPAN_BYTES).clamp(4, 16);
+                let derived_l2_ways = if l2_per_core_bytes >= 1024 * 1024 {
+                    16
+                } else if l2_per_core_bytes >= 512 * 1024 {
+                    8
+                } else {
+                    live_uarch.l2_ways.max(4)
+                };
+                let derived_lfb = if derived_l1_ways >= 16 || l2_per_core_bytes >= 2 * 1024 * 1024 {
+                    32
+                } else if derived_l1_ways >= 12 {
+                    if l2_per_core_bytes >= 1024 * 1024 {
+                        24
+                    } else {
+                        16
+                    }
+                } else if l2_per_core_bytes >= 512 * 1024 {
+                    20
+                } else {
+                    10
+                };
+                (
+                    "SyntheticTopology",
+                    derived_l1_ways,
+                    derived_l2_ways,
+                    live_uarch.l3_ways.max(12),
+                    derived_lfb,
+                )
+            };
+
+        Self::from_explicit_microarch(
+            topology,
+            l1d_ways,
+            l2_ways,
+            l3_ways,
+            lfb_entries,
+            uarch_name,
+        )
+    }
+
+    /// Builds an [`AmacAnalyticModel`] with explicit cache associativities (`8-way`, `12-way`, `16-way`, ...)
+    /// and per-core `LFB`/`MAB` miss concurrency (`up to 32`) for deterministic cross-architecture verification.
+    pub fn from_explicit_microarch(
+        topology: CpuCacheTopology,
+        l1d_ways: usize,
+        l2_ways: usize,
+        l3_ways: usize,
+        lfb_entries_per_core: usize,
+        uarch_name: &'static str,
+    ) -> Self {
+        let cores = topology.physical_cores.max(1);
+        let l1d_per_core_bytes = ((topology.l1d_total_kb * 1024) / cores).max(16 * 1024);
+        let l2_per_core_bytes = ((topology.l2_total_kb * 1024) / cores).max(128 * 1024);
         let l3_total_bytes = (topology.l3_total_kb * 1024).max(1024 * 1024);
 
-        let l1d_ways = DEFAULT_L1D_WAYS;
-        let total_l1d_lines = l1d_per_core_bytes / CACHE_LINE_BYTES;
-        let l1d_vipt_sets = (total_l1d_lines / l1d_ways).max(1);
+        let eff_l1d_ways = l1d_ways.clamp(4, 32);
+        let eff_l2_ways = l2_ways.clamp(4, 32);
+        let eff_l3_ways = l3_ways.clamp(4, 64);
+        let eff_lfb = lfb_entries_per_core.clamp(4, MAX_LFB_MAB_PER_CORE);
 
-        // Keep 3 * G active prefetched lines within 25% of L1d capacity (2 of 8 ways on average across
-        // 64 VIPT sets = 128 lines -> G <= 42) so birthday-paradox 9-way set collisions stay negligible.
-        let safe_l1d_inflight_lines = (l1d_vipt_sets * (l1d_ways / 4)).max(LINES_IN_FLIGHT_PER_LANE * 4);
+        let total_l1d_lines = l1d_per_core_bytes / CACHE_LINE_BYTES;
+        let l1d_vipt_sets = (total_l1d_lines / eff_l1d_ways).max(1);
+
+        // Associativity-scaled Erlang/Poisson birthday self-eviction guard:
+        // - 8-way  (32 KiB, 64 sets): safe_ways = 2 (25.0% occupancy -> 128 lines -> G <= 42)
+        // - 12-way (48 KiB, 64 sets): safe_ways = 4 (33.3% occupancy -> 256 lines -> G <= 85)
+        // - 16-way (64 KiB, 64 sets): safe_ways = 6 (37.5% occupancy -> 384 lines -> G <= 128)
+        // Higher set associativity sharply suppresses `(W+1)`-way Poisson set overflow!
+        let safe_ways = if eff_l1d_ways >= 16 {
+            (eff_l1d_ways * 3) / 8
+        } else if eff_l1d_ways >= 12 {
+            eff_l1d_ways / 3
+        } else {
+            (eff_l1d_ways / 4).max(2)
+        };
+        let safe_l1d_inflight_lines =
+            (l1d_vipt_sets * safe_ways).max(LINES_IN_FLIGHT_PER_LANE * 4);
         let l1d_vipt_set_bound = safe_l1d_inflight_lines / LINES_IN_FLIGHT_PER_LANE;
 
-        // Across a 3-stage pipeline (Stage 0 -> Stage 1 -> Stage 2), roughly 2/3 of lanes have an
-        // outstanding DRAM/L3 miss occupying an L1d LFB or L2 MSHR (`LFB = 10` -> ~15..20 lanes max
-        // before LFB exhaustion stalls issue).
-        let mshr_pipeline_bound = SKL_KBL_LFB_PER_CORE * 2;
+        // Across a 3-stage pipeline (Stage 0 -> Stage 1 -> Stage 2), ~50-65% of active lanes have an
+        // outstanding DRAM/L3 miss occupying an L1d LFB or L2 MSHR (`LFB = 10` -> G_max = 16;
+        // `LFB >= 16` up to `32` -> G_max = 32).
+        let mshr_pipeline_bound = eff_lfb * 2;
         let raw_g_bound = l1d_vipt_set_bound.min(mshr_pipeline_bound);
         let g_max_analytic = snap_group_width(raw_g_bound);
 
-        // Little's Law: MLP = T_dram_ns / T_cpu_per_hop_ns.
-        // Typical dual-channel DDR4-2400 random page-miss + TLB walk ~88 ns; 3-stage BDI decode + hash ~9.5 ns.
+        // Little's Law: MLP = T_dram_ns / T_cpu_per_hop_ns, bounded by hardware LFB/MAB concurrency (up to 32).
+        // Wider OoO cores (`12/16-way`, `LFB >= 16..32`) sustain faster per-stage decode (~4.5..7.5 ns/hop).
         let est_dram_ns = 88.0f64;
-        let est_cpu_hop_ns = 9.5f64;
-        let littles_law_mlp = (est_dram_ns / est_cpu_hop_ns).clamp(1.0, SKL_KBL_LFB_PER_CORE as f64);
+        let est_cpu_hop_ns = if eff_lfb >= 24 {
+            4.2
+        } else if eff_lfb >= 16 {
+            5.8
+        } else if eff_lfb >= 12 {
+            7.5
+        } else {
+            9.5
+        };
+        let littles_law_mlp = (est_dram_ns / est_cpu_hop_ns).clamp(1.0, eff_lfb as f64);
 
         Self {
             topology,
+            uarch_name,
             l1d_per_core_bytes,
             l2_per_core_bytes,
             l3_total_bytes,
-            l1d_ways,
+            l1d_ways: eff_l1d_ways,
+            l2_ways: eff_l2_ways,
+            l3_ways: eff_l3_ways,
             l1d_vipt_sets,
             lines_per_amac_lane: LINES_IN_FLIGHT_PER_LANE,
-            lfb_entries_per_core: SKL_KBL_LFB_PER_CORE,
+            lfb_entries_per_core: eff_lfb,
             l1d_vipt_set_bound,
             g_max_analytic,
             littles_law_mlp,
@@ -190,7 +290,6 @@ fn splitmix64(mut x: u64) -> u64 {
 
 #[derive(Clone, Copy)]
 struct WorkerTask {
-    epoch: usize,
     shutdown: bool,
     active_threads: usize,
     group_width: usize,
@@ -223,6 +322,29 @@ impl AmacAutoTuner {
     pub fn with_topology(topology: CpuCacheTopology) -> Self {
         Self {
             analytic: AmacAnalyticModel::from_topology(topology),
+            target_sweep_budget_ms: 15.0,
+        }
+    }
+
+    /// Constructs an [`AmacAutoTuner`] with explicit cache associativity (`8/12/16-way`) and
+    /// `LFB`/`MAB` miss concurrency (`up to 32`).
+    pub fn with_explicit_microarch(
+        topology: CpuCacheTopology,
+        l1d_ways: usize,
+        l2_ways: usize,
+        l3_ways: usize,
+        lfb_entries_per_core: usize,
+        uarch_name: &'static str,
+    ) -> Self {
+        Self {
+            analytic: AmacAnalyticModel::from_explicit_microarch(
+                topology,
+                l1d_ways,
+                l2_ways,
+                l3_ways,
+                lfb_entries_per_core,
+                uarch_name,
+            ),
             target_sweep_budget_ms: 15.0,
         }
     }
@@ -407,21 +529,18 @@ impl AmacAutoTuner {
         }
 
         // Phase 2: Multi-threaded sweep across `threads in [2, 4, 8]` x `G in [1, 2, 4, 8, 16, 32]`
-        // using a single scoped worker pool (zero per-cell thread-creation syscalls, idle workers parked).
+        // using a single scoped `< 80 ns` lock-free spin-yield worker pool with compact 256 KiB stacks.
         let helper_count = max_threads - 1;
-        let state = Mutex::new((
-            WorkerTask {
-                epoch: 0,
-                shutdown: false,
-                active_threads: 1,
-                group_width: 1,
-                chains_per_thread: 32,
-                steps_per_chain: 8,
-            },
-            0usize, // completed_helpers in current epoch
-        ));
-        let cvar_work = Condvar::new();
-        let cvar_done = Condvar::new();
+        let task_slot = Mutex::new(WorkerTask {
+            shutdown: false,
+            active_threads: 1,
+            group_width: 1,
+            chains_per_thread: 32,
+            steps_per_chain: 8,
+        });
+        let epoch_atom = AtomicUsize::new(0);
+        let done_atom = AtomicUsize::new(0);
+        let shutdown_atom = AtomicBool::new(false);
         let helper_results: Vec<Mutex<WorkerSlotResult>> = (0..helper_count)
             .map(|_| Mutex::new(WorkerSlotResult::default()))
             .collect();
@@ -429,50 +548,60 @@ impl AmacAutoTuner {
         std::thread::scope(|s| {
             for helper_idx in 0..helper_count {
                 let tid = helper_idx + 1;
-                let state_ref = &state;
-                let cvar_work_ref = &cvar_work;
-                let cvar_done_ref = &cvar_done;
+                let task_ref = &task_slot;
+                let epoch_ref = &epoch_atom;
+                let done_ref = &done_atom;
+                let shutdown_ref = &shutdown_atom;
                 let slot_res_ref = &helper_results[helper_idx];
                 let starts_ref = &all_starts;
 
-                s.spawn(move || {
-                    let mut seen_epoch = 0usize;
-                    loop {
-                        let task = {
-                            let mut guard = state_ref.lock().unwrap();
-                            while !guard.0.shutdown && guard.0.epoch == seen_epoch {
-                                guard = cvar_work_ref.wait(guard).unwrap();
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(s, move || {
+                        let mut seen_epoch = 0usize;
+                        loop {
+                            let mut spins = 0u32;
+                            loop {
+                                if shutdown_ref.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let cur = epoch_ref.load(Ordering::Acquire);
+                                if cur != seen_epoch {
+                                    seen_epoch = cur;
+                                    break;
+                                }
+                                spins += 1;
+                                if spins < 128 {
+                                    std::hint::spin_loop();
+                                } else {
+                                    std::thread::yield_now();
+                                }
                             }
-                            if guard.0.shutdown {
+
+                            let task = *task_ref.lock().unwrap();
+                            if task.shutdown {
                                 return;
                             }
-                            seen_epoch = guard.0.epoch;
-                            guard.0
-                        };
 
-                        if tid < task.active_threads {
-                            let base = tid * max_chains_per_thread;
-                            let my_starts = &starts_ref[base..base + task.chains_per_thread];
-                            let (chk, samples) = Self::dispatch_chase(
-                                arena,
-                                task.group_width,
-                                my_starts,
-                                task.steps_per_chain,
-                            );
-                            {
-                                let mut out = slot_res_ref.lock().unwrap();
-                                out.checksum = chk;
-                                out.samples_ns = samples;
+                            if tid < task.active_threads {
+                                let base = tid * max_chains_per_thread;
+                                let my_starts = &starts_ref[base..base + task.chains_per_thread];
+                                let (chk, samples) = Self::dispatch_chase(
+                                    arena,
+                                    task.group_width,
+                                    my_starts,
+                                    task.steps_per_chain,
+                                );
+                                {
+                                    let mut out = slot_res_ref.lock().unwrap();
+                                    out.checksum = chk;
+                                    out.samples_ns = samples;
+                                }
                             }
-
-                            let mut guard = state_ref.lock().unwrap();
-                            guard.1 += 1;
-                            if guard.1 + 1 == task.active_threads {
-                                cvar_done_ref.notify_one();
-                            }
+                            done_ref.fetch_add(1, Ordering::Release);
                         }
-                    }
-                });
+                    })
+                    .expect("spawn AMAC sweep helper");
             }
 
             let mut epoch = 0usize;
@@ -491,28 +620,30 @@ impl AmacAutoTuner {
                     epoch += 1;
                     let cell_t0 = Instant::now();
                     {
-                        let mut guard = state.lock().unwrap();
-                        guard.0 = WorkerTask {
-                            epoch,
+                        let mut guard = task_slot.lock().unwrap();
+                        *guard = WorkerTask {
                             shutdown: false,
                             active_threads: threads,
                             group_width: g,
                             chains_per_thread,
                             steps_per_chain,
                         };
-                        guard.1 = 0;
                     }
-                    cvar_work.notify_all();
+                    done_atom.store(0, Ordering::Relaxed);
+                    epoch_atom.store(epoch, Ordering::Release);
 
                     // Thread 0 executes its own slice concurrently with helpers `1..threads`.
                     let t0_starts = &all_starts[..chains_per_thread];
                     let (mut combined_chk, mut combined_samples) =
                         Self::dispatch_chase(arena, g, t0_starts, steps_per_chain);
 
-                    {
-                        let mut guard = state.lock().unwrap();
-                        while guard.1 + 1 < threads {
-                            guard = cvar_done.wait(guard).unwrap();
+                    let mut wait_spins = 0u32;
+                    while done_atom.load(Ordering::Acquire) < helper_count {
+                        wait_spins += 1;
+                        if wait_spins < 128 {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
                         }
                     }
                     let wall_ns = cell_t0.elapsed().as_secs_f64() * 1e9;
@@ -564,10 +695,11 @@ impl AmacAutoTuner {
             }
 
             {
-                let mut guard = state.lock().unwrap();
-                guard.0.shutdown = true;
+                let mut guard = task_slot.lock().unwrap();
+                guard.shutdown = true;
             }
-            cvar_work.notify_all();
+            shutdown_atom.store(true, Ordering::Release);
+            epoch_atom.fetch_add(1, Ordering::Release);
         });
 
         let sweep_elapsed_ms = sweep_t0.elapsed().as_secs_f64() * 1_000.0;

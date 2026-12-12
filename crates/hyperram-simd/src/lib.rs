@@ -18,12 +18,20 @@
 //! 3. [`is_zero_page`], [`pages_equal`], [`fast_page_hash64`]:
 //!    AVX2 4 KB page inspection and bit-identical 16-lane SIMD hashing primitives.
 
+pub mod bdi_simd;
 pub mod byte_plane;
 pub mod for_pack;
+pub mod for_slope;
 pub mod page_ops;
 
+pub use bdi_simd::{
+    bdi_decode_line, bdi_decode_page_fast, bdi_encode_line, bdi_encode_page_fast,
+    bdi_nonzero_mask8, bdi_read_u64_line, BdiSimdMode, BDI_DIR_BYTES, BDI_LINES_PER_PAGE,
+    BDI_LINE_BYTES, BDI_PAGE_BYTES,
+};
 pub use byte_plane::BytePlanePage;
 pub use for_pack::{raw_avx2_count_ge, raw_avx2_sum_u64, SimdForArray};
+pub use for_slope::{ForSlopeBlockMeta, SimdForSlopeArray};
 pub use page_ops::{fast_page_hash64, is_zero_page, pages_equal};
 
 #[cfg(test)]

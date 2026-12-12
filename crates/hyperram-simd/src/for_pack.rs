@@ -1326,7 +1326,7 @@ unsafe fn raw_avx2_count_ge_inner(data: &[u32], threshold: u32) -> usize {
 // Internal 256-Element Block BitPack / Unpack Helpers
 // =============================================================================
 
-fn pack_block_256(deltas: &[u32; BLOCK_LEN], bw: u8, out: &mut [u8]) {
+pub(crate) fn pack_block_256(deltas: &[u32; BLOCK_LEN], bw: u8, out: &mut [u8]) {
     debug_assert!((1..=32).contains(&bw));
     debug_assert_eq!(out.len(), 32 * (bw as usize));
     out.fill(0);
@@ -1356,7 +1356,7 @@ fn pack_block_256(deltas: &[u32; BLOCK_LEN], bw: u8, out: &mut [u8]) {
     }
 }
 
-fn unpack_block_256_scalar(packed: &[u8], base: u32, bw: u8, out: &mut [u32; BLOCK_LEN]) {
+pub(crate) fn unpack_block_256_scalar(packed: &[u8], base: u32, bw: u8, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!((1..=32).contains(&bw));
     let mask: u32 = if bw == 32 {
         u32::MAX
@@ -1398,7 +1398,7 @@ fn unpack_block_256_scalar(packed: &[u8], base: u32, bw: u8, out: &mut [u32; BLO
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_block_256_avx2(packed_ptr: *const u8, base: u32, bw: u8, dst_ptr: *mut u32) {
+pub(crate) unsafe fn unpack_block_256_avx2(packed_ptr: *const u8, base: u32, bw: u8, dst_ptr: *mut u32) {
     let ptr = packed_ptr as *const __m256i;
     let vbase = _mm256_set1_epi32(base as i32);
 

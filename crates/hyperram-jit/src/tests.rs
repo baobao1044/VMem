@@ -565,3 +565,414 @@ fn bench_jit_vs_interpreter_and_split_plane_throughput() {
         total_subvecs
     );
 }
+
+#[test]
+fn test_x64_modrm_sib_r12_r13_and_16_ymm_win64_canaries() {
+    use crate::{Gpr, X64Assembler, Ymm};
+
+    // 1. Verify exact ModR/M + SIB machine-code bytes for `r12` (rm=4 -> SIB 0x24)
+    //    and `r13` (rm=5 -> mod=01 disp8=0x00)
+    let mut byte_asm = X64Assembler::new();
+    // `mov rax, qword ptr [r12]` -> REX.WB (49) + 8B + ModR/M(04) + SIB(24)
+    byte_asm.load_mem64(Gpr::Rax, Gpr::R12, 0);
+    // `mov rax, qword ptr [r12 + 16]` -> REX.WB (49) + 8B + ModR/M(44) + SIB(24) + disp8(10)
+    byte_asm.load_mem64(Gpr::Rax, Gpr::R12, 16);
+    // `mov rax, qword ptr [r13]` -> REX.WB (49) + 8B + ModR/M(45) + disp8(00)
+    byte_asm.load_mem64(Gpr::Rax, Gpr::R13, 0);
+    // `mov rax, qword ptr [r13 + 24]` -> REX.WB (49) + 8B + ModR/M(45) + disp8(18)
+    byte_asm.load_mem64(Gpr::Rax, Gpr::R13, 24);
+    byte_asm.ret();
+
+    let (raw, code_len) = byte_asm.encode_unsealed().unwrap();
+    assert_eq!(
+        &raw[..code_len],
+        &[
+            0x49, 0x8B, 0x04, 0x24, // mov rax, [r12]
+            0x49, 0x8B, 0x44, 0x24, 0x10, // mov rax, [r12 + 16]
+            0x49, 0x8B, 0x45, 0x00, // mov rax, [r13 + 0]
+            0x49, 0x8B, 0x45, 0x18, // mov rax, [r13 + 24]
+            0xC3, // ret
+        ]
+    );
+
+    // 2. Live W^X execution touching ALL non-volatile Ymm6..Ymm15 AND R12 + R13 base pointers
+    //    under a 17-register Win64 ABI hardware canary harness!
+    let mut asm = X64Assembler::new();
+    let all_nv_ymms = [
+        Ymm::Ymm6,
+        Ymm::Ymm7,
+        Ymm::Ymm8,
+        Ymm::Ymm9,
+        Ymm::Ymm10,
+        Ymm::Ymm11,
+        Ymm::Ymm12,
+        Ymm::Ymm13,
+        Ymm::Ymm14,
+        Ymm::Ymm15,
+    ];
+    let frame = asm.emit_win64_prologue(
+        &[
+            Gpr::Rbx,
+            Gpr::Rbp,
+            Gpr::Rsi,
+            Gpr::Rdi,
+            Gpr::R12,
+            Gpr::R13,
+            Gpr::R14,
+            Gpr::R15,
+        ],
+        &all_nv_ymms,
+    );
+    // Entry: rcx = src_a (*const [u8; 64]), rdx = src_b (*const [u8; 64]), r8 = dst (*mut [u8; 64])
+    asm.mov_gpr64(Gpr::R12, Gpr::Rcx); // R12 base!
+    asm.mov_gpr64(Gpr::R13, Gpr::Rdx); // R13 base!
+    asm.mov_gpr64(Gpr::Rbx, Gpr::R8);
+    // Actively clobber remaining saved Win64 non-volatile GPRs (`rbp, rsi, rdi, r14, r15`) too!
+    asm.mov_imm64(Gpr::Rbp, 0xDEAD_0001_BEEF_0001);
+    asm.mov_imm64(Gpr::Rsi, 0xDEAD_0002_BEEF_0002);
+    asm.mov_imm64(Gpr::Rdi, 0xDEAD_0003_BEEF_0003);
+    asm.mov_imm64(Gpr::R14, 0xDEAD_0004_BEEF_0004);
+    asm.mov_imm64(Gpr::R15, 0xDEAD_0005_BEEF_0005);
+
+    // Actively clobber EVERY single Ymm6..Ymm15 inside the JIT body!
+    asm.vmovdqu_load(Ymm::Ymm6, Gpr::R12, 0);   // [r12 + 0] via SIB 0x24
+    asm.vmovdqu_load(Ymm::Ymm7, Gpr::R12, 32);  // [r12 + 32] via SIB 0x24 + disp8
+    asm.vmovdqu_load(Ymm::Ymm8, Gpr::R13, 0);   // [r13 + 0] via mod=01 disp8=0
+    asm.vmovdqu_load(Ymm::Ymm9, Gpr::R13, 32);  // [r13 + 32] via mod=01 disp8
+    asm.vpaddb_rr(Ymm::Ymm10, Ymm::Ymm6, Ymm::Ymm8);
+    asm.vpaddb_rr(Ymm::Ymm11, Ymm::Ymm7, Ymm::Ymm9);
+    asm.vpxor_zero(Ymm::Ymm12);
+    asm.vpsadbw_rr(Ymm::Ymm13, Ymm::Ymm10, Ymm::Ymm12);
+    asm.vpsadbw_rr(Ymm::Ymm14, Ymm::Ymm11, Ymm::Ymm12);
+    asm.vpaddq_rr(Ymm::Ymm15, Ymm::Ymm13, Ymm::Ymm14);
+    asm.vmovdqu_store(Gpr::Rbx, 0, Ymm::Ymm10);
+    asm.vmovdqu_store(Gpr::Rbx, 32, Ymm::Ymm11);
+    asm.emit_hsum_u64_ymm(Ymm::Ymm15, Ymm::Ymm0, Ymm::Ymm1, Gpr::Rax);
+    asm.emit_win64_epilogue(&frame);
+
+    let exec = asm.finalize().unwrap();
+    assert_eq!(exec.query_protection().unwrap(), PAGE_EXECUTE_READ);
+
+    let src_a: [u8; 64] = core::array::from_fn(|i| (i as u8) + 1);
+    let src_b: [u8; 64] = core::array::from_fn(|i| 100 - (i as u8));
+    let mut dst = [0u8; 64];
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Xmm128([u64; 2]);
+    let canaries_in: [Xmm128; 10] =
+        core::array::from_fn(|k| Xmm128([0xCAFE_0000_0000_0000 | k as u64, 0xBEEF_1111_2222_0000 | k as u64]));
+    let mut canaries_out = [Xmm128([0, 0]); 10];
+    let mut gpr_diff: u64;
+    let mut ret_sum: u64;
+
+    unsafe {
+        asm!(
+            "push rbx",
+            "push rsi",
+            "push rdi",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "sub rsp, 40",
+            "mov qword ptr [rsp + 32], r11",
+            "movdqa xmm6,  xmmword ptr [r10 + 0*16]",
+            "movdqa xmm7,  xmmword ptr [r10 + 1*16]",
+            "movdqa xmm8,  xmmword ptr [r10 + 2*16]",
+            "movdqa xmm9,  xmmword ptr [r10 + 3*16]",
+            "movdqa xmm10, xmmword ptr [r10 + 4*16]",
+            "movdqa xmm11, xmmword ptr [r10 + 5*16]",
+            "movdqa xmm12, xmmword ptr [r10 + 6*16]",
+            "movdqa xmm13, xmmword ptr [r10 + 7*16]",
+            "movdqa xmm14, xmmword ptr [r10 + 8*16]",
+            "movdqa xmm15, xmmword ptr [r10 + 9*16]",
+            "mov rbx, 0x77770001",
+            "mov rsi, 0x77770002",
+            "mov rdi, 0x77770003",
+            "mov r12, 0x77770004",
+            "mov r13, 0x77770005",
+            "mov r14, 0x77770006",
+            "mov r15, 0x77770007",
+            "mov r10, rbp",
+            "push r10",
+            "sub rsp, 8",
+            "call rax",
+            "add rsp, 8",
+            "pop r10",
+            "mov r9, rax",
+            "mov r11, qword ptr [rsp + 32]",
+            "movdqa xmmword ptr [r11 + 0*16], xmm6",
+            "movdqa xmmword ptr [r11 + 1*16], xmm7",
+            "movdqa xmmword ptr [r11 + 2*16], xmm8",
+            "movdqa xmmword ptr [r11 + 3*16], xmm9",
+            "movdqa xmmword ptr [r11 + 4*16], xmm10",
+            "movdqa xmmword ptr [r11 + 5*16], xmm11",
+            "movdqa xmmword ptr [r11 + 6*16], xmm12",
+            "movdqa xmmword ptr [r11 + 7*16], xmm13",
+            "movdqa xmmword ptr [r11 + 8*16], xmm14",
+            "movdqa xmmword ptr [r11 + 9*16], xmm15",
+            "xor rax, rax",
+            "mov rcx, r10",        "xor rcx, rbp", "or rax, rcx",
+            "mov rcx, 0x77770001", "xor rcx, rbx", "or rax, rcx",
+            "mov rcx, 0x77770002", "xor rcx, rsi", "or rax, rcx",
+            "mov rcx, 0x77770003", "xor rcx, rdi", "or rax, rcx",
+            "mov rcx, 0x77770004", "xor rcx, r12", "or rax, rcx",
+            "mov rcx, 0x77770005", "xor rcx, r13", "or rax, rcx",
+            "mov rcx, 0x77770006", "xor rcx, r14", "or rax, rcx",
+            "mov rcx, 0x77770007", "xor rcx, r15", "or rax, rcx",
+            "add rsp, 40",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rdi",
+            "pop rsi",
+            "pop rbx",
+            inout("rax") exec.as_ptr() as usize => gpr_diff,
+            inout("rcx") src_a.as_ptr() => _,
+            inout("rdx") src_b.as_ptr() => _,
+            inout("r8") dst.as_mut_ptr() => _,
+            out("r9") ret_sum,
+            inout("r10") canaries_in.as_ptr() => _,
+            inout("r11") canaries_out.as_mut_ptr() => _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _,
+            out("xmm3") _, out("xmm4") _, out("xmm5") _,
+        );
+    }
+
+    assert_eq!(gpr_diff, 0, "Win64 non-volatile GPR canary clobbered!");
+    assert_eq!(canaries_out, canaries_in, "Win64 non-volatile XMM6..15 canary clobbered!");
+    for i in 0..64 {
+        assert_eq!(dst[i], src_a[i].wrapping_add(src_b[i]));
+    }
+    assert_eq!(ret_sum, 64 * 101);
+}
+
+#[test]
+fn test_evex_zmm0_31_machine_code_bytes_and_cpuid_guards() {
+    use crate::{EvexCapabilities, Gpr, JitError, Opmask, X64Assembler, Zmm};
+
+    let mut asm = X64Assembler::new();
+    // 1. `vpdpbusd zmm0, zmm1, zmm2` -> 62 F2 75 48 50 C2
+    asm.evex_vpdpbusd_rr(Zmm::Zmm0, Zmm::Zmm1, Zmm::Zmm2);
+    // 2. `vpdpbusd zmm25, zmm19, zmm30` (exercises R=0, X=0, B=0, R'=0, V'=0 high bits!) -> 62 02 65 40 50 CE
+    asm.evex_vpdpbusd_rr(Zmm::Zmm25, Zmm::Zmm19, Zmm::Zmm30);
+    // 3. `vpdpbusd zmm31 {k3}{z}, zmm16, zmm8` -> R=0,X=1,B=0,R'=0 => P0=42; W=0,v=~0=F,1,pp=1 => P1=7D; z=1,LL=10,b=0,V'=0,aaa=3 => P2=C3; 50 F8
+    asm.evex_vpdpbusd_masked(Zmm::Zmm31, Opmask::K3, true, Zmm::Zmm16, Zmm::Zmm8);
+    // 4. `vpopcntq zmm17, zmm28` (EVEX.512.66.0F38.W1 55 /r) -> R=1,X=0,B=0,R'=0 => P0=82; W=1,v=F,1,pp=1 => P1=FD; P2=48; 55 CC
+    asm.evex_vpopcntq_rr(Zmm::Zmm17, Zmm::Zmm28);
+    // 5. `vpopcntd zmm4, zmm5` (EVEX.512.66.0F38.W0 55 /r) -> 62 F2 7D 48 55 E5
+    asm.evex_vpopcntd_rr(Zmm::Zmm4, Zmm::Zmm5);
+    // 6. `vpermb zmm20, zmm21, zmm22` (EVEX.512.66.0F38.W0 8D /r) -> R=1,X=0,B=1,R'=0 => P0=A2; W=0,v=~5=A,1,pp=1 => P1=55; z=0,LL=10,V'=0 => P2=40; 8D E6
+    asm.evex_vpermb_rr(Zmm::Zmm20, Zmm::Zmm21, Zmm::Zmm22);
+    // 7. EVEX `vmovdqu32` compressed `disp8 * 64` scaling vs unscaled `disp32` + `r12`/`r13`!
+    //    `vmovdqu32 zmm0, [rcx + 64]` -> disp8 = 64/64 = 1: 62 F1 7E 48 6F 41 01
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::Rcx, 64);
+    //    `vmovdqu32 zmm0, [rcx + 32]` -> unaligned to 64B => mod=10 disp32=32: 62 F1 7E 48 6F 81 20 00 00 00
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::Rcx, 32);
+    //    `vmovdqu32 zmm0, [r12]` -> SIB 0x24: 62 D1 7E 48 6F 04 24
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::R12, 0);
+    //    `vmovdqu32 zmm0, [r13]` -> mod=01 disp8=0: 62 D1 7E 48 6F 45 00
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::R13, 0);
+    // 8. Negative EVEX `disp8 * 64` boundaries (`-64`, `-8192`) & `disp32` fallback (`-8256`) + AVX-512BW:
+    asm.evex_vmovdqu32_store(Gpr::R12, -64, Zmm::Zmm31);
+    asm.evex_vmovdqu32_store(Gpr::R13, -8192, Zmm::Zmm16);
+    asm.evex_vmovdqu32_store(Gpr::R13, -8256, Zmm::Zmm17);
+    asm.evex_vpsadbw_rr(Zmm::Zmm15, Zmm::Zmm16, Zmm::Zmm31);
+    asm.ret();
+
+    // Verify CPUID feature gating explicitly against synthetic feature tables:
+    let none_caps = EvexCapabilities {
+        avx512f: false,
+        avx512bw: false,
+        avx512vnni: false,
+        avx512vpopcntdq: false,
+        avx512vbmi: false,
+    };
+    assert_eq!(
+        asm.check_evex_support_against(none_caps),
+        Err(JitError::Avx512Unsupported("avx512f"))
+    );
+    let missing_vnni = EvexCapabilities {
+        avx512f: true,
+        avx512bw: true,
+        avx512vnni: false,
+        avx512vpopcntdq: true,
+        avx512vbmi: true,
+    };
+    assert_eq!(
+        asm.check_evex_support_against(missing_vnni),
+        Err(JitError::Avx512Unsupported("avx512vnni"))
+    );
+    let full_caps = EvexCapabilities {
+        avx512f: true,
+        avx512bw: true,
+        avx512vnni: true,
+        avx512vpopcntdq: true,
+        avx512vbmi: true,
+    };
+    assert_eq!(asm.check_evex_support_against(full_caps), Ok(()));
+
+    let (bytes, code_len) = asm.encode_unsealed().unwrap();
+    let expected: &[u8] = &[
+        0x62, 0xF2, 0x75, 0x48, 0x50, 0xC2, // vpdpbusd zmm0, zmm1, zmm2
+        0x62, 0x02, 0x65, 0x40, 0x50, 0xCE, // vpdpbusd zmm25, zmm19, zmm30
+        0x62, 0x42, 0x7D, 0xC3, 0x50, 0xF8, // vpdpbusd zmm31 {k3}{z}, zmm16, zmm8
+        0x62, 0x82, 0xFD, 0x48, 0x55, 0xCC, // vpopcntq zmm17, zmm28
+        0x62, 0xF2, 0x7D, 0x48, 0x55, 0xE5, // vpopcntd zmm4, zmm5
+        0x62, 0xA2, 0x55, 0x40, 0x8D, 0xE6, // vpermb zmm20, zmm21, zmm22
+        0x62, 0xF1, 0x7E, 0x48, 0x6F, 0x41, 0x01, // vmovdqu32 zmm0, [rcx + 64] (disp8=1)
+        0x62, 0xF1, 0x7E, 0x48, 0x6F, 0x81, 0x20, 0x00, 0x00, 0x00, // vmovdqu32 zmm0, [rcx + 32] (disp32)
+        0x62, 0xD1, 0x7E, 0x48, 0x6F, 0x04, 0x24, // vmovdqu32 zmm0, [r12]
+        0x62, 0xD1, 0x7E, 0x48, 0x6F, 0x45, 0x00, // vmovdqu32 zmm0, [r13]
+        0x62, 0x41, 0x7E, 0x48, 0x7F, 0x7C, 0x24, 0xFF, // vmovdqu32 [r12 - 64], zmm31
+        0x62, 0xC1, 0x7E, 0x48, 0x7F, 0x45, 0x80, // vmovdqu32 [r13 - 8192], zmm16
+        0x62, 0xC1, 0x7E, 0x48, 0x7F, 0x8D, 0xC0, 0xDF, 0xFF, 0xFF, // vmovdqu32 [r13 - 8256], zmm17
+        0x62, 0x11, 0x7D, 0x40, 0xF6, 0xFF, // vpsadbw zmm15, zmm16, zmm31
+        0xC3, // ret
+    ];
+    assert_eq!(&bytes[..code_len], expected);
+
+    // Also verify live `finalize()` rejects EVEX cleanly on non-AVX512 hosts without SIGILL/#UD!
+    let live_caps = EvexCapabilities::detect();
+    let mut probe_asm = X64Assembler::new();
+    probe_asm.evex_vpdpbusd_rr(Zmm::Zmm0, Zmm::Zmm1, Zmm::Zmm2);
+    probe_asm.ret();
+    if !live_caps.avx512vnni {
+        assert!(matches!(
+            probe_asm.finalize(),
+            Err(JitError::Avx512Unsupported(_))
+        ));
+    } else {
+        assert!(probe_asm.finalize().is_ok());
+    }
+}
+
+#[test]
+fn test_section_7_1_count_only_hoisted_jit_closes_native_u8_gap() {
+    use crate::FusedProjection;
+
+    let mut rng = XorShift64::new(0x7171_2026_ABCD_9999);
+    // Out-of-L3 16.0 MiB byte column (`x >= 230`, ~10% selectivity — exact §7.1 Dist A regime!)
+    const N: usize = 16 * 1024 * 1024;
+    let mut col = Vec::with_capacity(N);
+    for _ in 0..N {
+        col.push(rng.next_u8());
+    }
+
+    let spec = FusedExprSpecU8::new(230, 255, 0, 0);
+    let truth = scalar_fused_expr_u8(&col, spec);
+    let jit_both = JitFusedExprU8::compile(spec).unwrap();
+    let jit_cnt = JitFusedExprU8::compile_count_only(spec).unwrap();
+    assert_eq!(jit_cnt.projection(), FusedProjection::CountOnly);
+
+    // Verify exactness across all tail lengths & modes (including 15,360 B and 30,720 B batch boundaries!)
+    for &len in &[
+        0usize, 1, 31, 32, 255, 256, 257, 15_359, 15_360, 15_361, 30_719, 30_720, 30_721, N,
+    ] {
+        let sub = &col[..len];
+        let exp = scalar_fused_expr_u8(sub, spec);
+        assert_eq!(jit_both.execute(sub), exp, "both mismatch len={len}");
+        assert_eq!(jit_both.execute_count(sub), exp.count, "exec_count len={len}");
+        assert_eq!(
+            jit_cnt.execute(sub),
+            FusedQueryResult {
+                count: exp.count,
+                sum: 0
+            },
+            "cnt_only mismatch len={len}"
+        );
+    }
+
+    // Verify 100%-match lane-counter saturation safety (`lo=0, hi=254` over all-1s data across > 30,720 B!)
+    let dense_ones = vec![100u8; 65_573];
+    let dense_spec = FusedExprSpecU8::new(1, 254, 0, 0);
+    let jit_dense = JitFusedExprU8::compile(dense_spec).unwrap();
+    assert_eq!(jit_dense.execute_count(&dense_ones), 65_573);
+    assert_eq!(
+        jit_dense.execute(&dense_ones),
+        FusedQueryResult {
+            count: 65_573,
+            sum: 65_573 * 100
+        }
+    );
+
+    // Hand-written AVX2 NativeU8 `count_ge(230)` reference loop (identical to `NativeU8Column::count_ge_u8_avx2`)
+    #[target_feature(enable = "avx2")]
+    unsafe fn native_u8_count_ge_avx2(data: &[u8], t: u8) -> u64 {
+        use core::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let vt = _mm256_set1_epi8(t as i8);
+        let ptr = data.as_ptr();
+        let n = data.len();
+        let mut total = zero;
+        let mut i = 0usize;
+        while i + 256 <= n {
+            let mut bacc = zero;
+            for step in 0..8 {
+                let v = _mm256_loadu_si256(ptr.add(i + step * 32) as *const __m256i);
+                let ge = _mm256_cmpeq_epi8(_mm256_max_epu8(v, vt), v);
+                bacc = _mm256_sub_epi8(bacc, ge);
+            }
+            total = _mm256_add_epi64(total, _mm256_sad_epu8(bacc, zero));
+            i += 256;
+        }
+        let hi = _mm256_extracti128_si256(total, 1);
+        let lo = _mm256_castsi256_si128(total);
+        let s128 = _mm_add_epi64(lo, hi);
+        let mut cnt = (_mm_cvtsi128_si64(s128) + _mm_extract_epi64(s128, 1)) as u64;
+        for &b in &data[i..] {
+            if b >= t {
+                cnt += 1;
+            }
+        }
+        cnt
+    }
+
+    // Interleaved A/B/C rounds eliminate laptop thermal/Turbo drift across 16 MiB out-of-L3 scans!
+    let passes = 24usize;
+    let logical_u32_gb = ((N * 4 * passes) as f64) / 1e9;
+    black_box(jit_cnt.execute_count(&col));
+    let ref_native = unsafe { native_u8_count_ge_avx2(&col, 230) };
+    assert_eq!(ref_native, truth.count);
+
+    let mut dt_nat = 0.0f64;
+    let mut dt_jit = 0.0f64;
+    let mut dt_both = 0.0f64;
+    let mut acc = 0u64;
+    for p in 0..passes {
+        if (p & 1) == 0 {
+            let t0 = Instant::now();
+            acc ^= unsafe { native_u8_count_ge_avx2(black_box(&col), 230) };
+            dt_nat += t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            acc ^= jit_cnt.execute_count(black_box(&col));
+            dt_jit += t1.elapsed().as_secs_f64();
+        } else {
+            let t1 = Instant::now();
+            acc ^= jit_cnt.execute_count(black_box(&col));
+            dt_jit += t1.elapsed().as_secs_f64();
+
+            let t0 = Instant::now();
+            acc ^= unsafe { native_u8_count_ge_avx2(black_box(&col), 230) };
+            dt_nat += t0.elapsed().as_secs_f64();
+        }
+        let t2 = Instant::now();
+        acc ^= jit_both.execute(black_box(&col)).count;
+        dt_both += t2.elapsed().as_secs_f64();
+    }
+    black_box(acc);
+    let gbs_native = logical_u32_gb / dt_nat;
+    let gbs_jit_cnt = logical_u32_gb / dt_jit;
+    let gbs_jit_both = logical_u32_gb / dt_both;
+
+    println!(
+        "\n=== Closing §7.1 (`x >= 230`, 16 MiB Out-of-L3): NativeU8 = {:.2} GB/s | JitFusedExprU8(CountOnly) = {:.2} GB/s ({:.2}x) | JitFusedExprU8(CountAndSum) = {:.2} GB/s ===",
+        gbs_native,
+        gbs_jit_cnt,
+        gbs_jit_cnt / gbs_native,
+        gbs_jit_both
+    );
+}

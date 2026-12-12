@@ -28,17 +28,28 @@ pub mod asm;
 pub mod baselines;
 pub mod dot_jit;
 pub mod groupby_jit;
+pub mod varpfor_jit;
 pub mod wx_mem;
 
-pub use asm::{ConstId, Label, VolatileGpr, VolatileYmm, X64Assembler};
+pub use asm::{
+    Const512Id, ConstId, EvexCapabilities, Gpr, Label, Opmask, VolatileGpr, VolatileYmm,
+    Win64Frame, X64Assembler, Ymm, Zmm,
+};
 pub use baselines::{
     scalar_filter_dot_i8, scalar_filter_groupby_sum, scalar_filter_groupby_sum_u32,
     FilterBytecodeOp, InterpretedFusedBaseline, UnfusedMaterializingBaseline,
 };
-pub use dot_jit::{DotKernelArgs, FusedDotResult, JitFusedFilterDotI8, RawDotJitFn};
+pub use dot_jit::{
+    DomainPresence256, DotKernelArgs, FilterBlockSynopsis, FilterSynopsisIndex, FusedDotResult,
+    JitFusedFilterDotI8, RawDotJitFn,
+};
 pub use groupby_jit::{
     GroupByKernelArgs, JitFusedFilterGroupBySum, JitFusedFilterGroupBySumU32, RawGroupByJitFn,
     MAX_GROUPS,
+};
+pub use varpfor_jit::{
+    FusedSumResult, JitVarPforFilterDotI8, JitVarPforFilterGroupBySum, JitVarPforFilterSum,
+    VarPforPredicate, MAX_VARPFOR_GROUPS,
 };
 pub use wx_mem::{
     ExecutableBuffer, JitFusionError, MemoryBasicInformation, FORBIDDEN_PAGE_EXECUTE_READWRITE,

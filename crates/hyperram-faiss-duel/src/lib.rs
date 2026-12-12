@@ -25,6 +25,10 @@ pub mod duel;
 pub mod faiss_flat_sq;
 pub mod faiss_pq_ivf;
 pub mod hyper_vector_v3;
+pub mod hyper_vector_v4;
+pub mod rabitq_fwht;
+pub mod spin_pool;
+pub mod vamana;
 
 pub use common::{
     dot_f32, evaluate_search_batch, l2_sq_f32, train_kmeans_l2, EvalMetrics, MetricType,
@@ -39,6 +43,15 @@ pub use faiss_pq_ivf::{FaissIvfSq8, FaissPqAdc, PQ_SUBSPACE_CENTROIDS};
 pub use hyper_vector_v3::{
     HyperPruneTelemetry, HyperSearchParams, HyperVectorV3, IsoRecallOperatingPoint, PlaneLayout,
 };
+pub use hyper_vector_v4::{
+    HyperSearchParamsV4, HyperV4Mode, HyperV4Telemetry, HyperVectorV4, IsoRecallOperatingPointV4,
+};
+pub use rabitq_fwht::{
+    fwht_butterfly_inplace, fwht_butterfly_inplace_scalar, FwhtRotator, RaBitQQueryLut,
+    RaBitQTransposedCell,
+};
+pub use spin_pool::{global_vector_pool, SpinParkVectorPool, MAX_VECTOR_POOL_THREADS};
+pub use vamana::{AlignedNeighborBlock, AmacVamanaGraph, VAMANA_MAX_DEGREE};
 
 #[cfg(test)]
 mod tests;

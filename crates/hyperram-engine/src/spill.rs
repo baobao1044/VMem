@@ -2,36 +2,45 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! Unified 4-Tier Cold Spill Engine (`VirtualRamPool <-> delta_lz + midas_store + nand_womv`).
+//! Unified 4-Tier Cold Spill Engine v5 (`VirtualRamPool <-> delta_lz + midas_store + vector_cdc + nand_womv`).
 //!
 //! Bridges Tier 3 (`hyperram_pool::VirtualRamPool`) cold page eviction (`evict_coldest_pages`)
-//! into Tier 4 sequential 2 MiB aligned `SuperblockStore` containers (`.fls`) with:
+//! into Tier 4 sequential 2 MiB aligned `SuperblockStore` / `SuperblockStreamWriter` containers (`.fls`) with:
 //! - Sampled Shannon `EntropyGate` (`7.65` bits/byte)
-//! - Bounded depth-1 `Odess` similarity + per-PageId delta compression + verified LZ4-style codec
+//! - Zero-duplicate `Odess` sketching (`delta_lz::reduce_chunk_with_sketch`) + depth-1 per-PageId delta + LZ4
 //! - `MidasClassifier` 4-stream Markov hot/cold FDP stream isolation
-//! - `LearnedIndex` (LeaFTL) piecewise-linear chunk lookup
-//! - Cryptographic FIPS 180-4 SHA-256 per-page verification upon page-fault restoration
+//! - On-disk serialized `LearnedIndex` (`LeaFTL`) + `SuperblockFileReader` `O(1)` positioned `4 KiB` swap restore
+//!   (never calling `std::fs::read` on the `.fls` container!)
+//! - Compact binary `(PageId, ChunkId)` manifest (`"vmem.swap.map.v2"`) with full backwards compatibility
+//!   for legacy `"swap_page_XXXXXX.4k"` entries
+//! - Hardware SIMD cryptographic FIPS 180-4 SHA-256 (`vector_cdc::sha256` / `sha256_batch`: `SHA-NI` / `AVX2 8-Way`)
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use delta_lz::{
-    decode_delta, encode_delta, reduce_chunk, restore_chunk, PayloadKind, ReducedChunk,
-    SimilarityIndex,
+    compute_sketch, decode_delta, encode_delta, reduce_chunk_with_sketch, restore_chunk,
+    OdessSketch, PayloadKind, ReducedChunk, SimilarityIndex,
 };
 use hyperram_pool::{PageId, VirtualRamPool};
 use midas_store::{
     FileManifestEntry, LearnedIndex, MidasClassifier, StoreStats, StoredChunkMeta, StreamTemp,
-    SuperblockStore,
+    SuperblockFileReader, SuperblockStore, SuperblockStreamWriter,
 };
+use vector_cdc::{sha256, sha256_batch};
 
 /// Default sampled Shannon entropy threshold (bits/byte) for skipping LZ on high-entropy pages.
 pub const SPILL_ENTROPY_THRESHOLD: f32 = 7.65;
 
 const PAGE_BYTES: usize = 4096;
+const SWAP_COMPACT_MANIFEST_V2: &str = "vmem.swap.map.v2";
 const SWAP_ENTRY_PREFIX: &str = "swap_page_";
 const SWAP_ENTRY_SUFFIX: &str = ".4k";
+const RESTORE_SHA_BATCH: usize = 64;
+const MAX_RESTORE_BASE_CACHE: usize = 1024; // <= 4 MiB temporary base cache during bulk restore
 
 /// Telemetry returned for a single batch eviction wave into [`HyperRamSpillStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,112 +67,11 @@ pub struct FinalizedSpillStats {
     pub raw_index_bytes: usize,
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest for 100% bit-exact swap page verification.
+/// Hardware-accelerated (`SHA-NI` / `AVX2` with bit-identical scalar fallback) FIPS 180-4 SHA-256 digest
+/// for 100% bit-exact swap page verification.
+#[inline]
 pub fn sha256_page(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64) * 8;
-    let full_blocks = data.len() / 64;
-
-    let process_block = |blk: &[u8; 64], state: &mut [u32; 8]| {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                blk[i * 4],
-                blk[i * 4 + 1],
-                blk[i * 4 + 2],
-                blk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let mut a = state[0];
-        let mut b = state[1];
-        let mut c = state[2];
-        let mut d = state[3];
-        let mut e = state[4];
-        let mut f = state[5];
-        let mut g = state[6];
-        let mut hh = state[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(hh);
-    };
-
-    for b_idx in 0..full_blocks {
-        let slice = &data[b_idx * 64..(b_idx + 1) * 64];
-        process_block(slice.try_into().unwrap(), &mut h);
-    }
-
-    let rem = &data[full_blocks * 64..];
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    if rem.len() < 56 {
-        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        process_block(tail[..64].try_into().unwrap(), &mut h);
-    } else {
-        tail[120..128].copy_from_slice(&bit_len.to_be_bytes());
-        process_block(tail[..64].try_into().unwrap(), &mut h);
-        process_block(tail[64..128].try_into().unwrap(), &mut h);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256(data)
 }
 
 #[inline]
@@ -187,13 +95,15 @@ fn tag_to_kind(tag: u8, base_id: u32) -> Result<PayloadKind, String> {
     }
 }
 
-/// Verified delta/LZ chunk reduction guaranteeing 100% roundtrip bit-exactness.
-pub fn reduce_page_verified(
+/// Verified delta/LZ chunk reduction using a precomputed [`OdessSketch`] (eliminating duplicate
+/// `compute_sketch` calls) while guaranteeing 100% roundtrip bit-exactness.
+pub fn reduce_page_with_sketch_verified(
     data: &[u8; PAGE_BYTES],
+    sketch: OdessSketch,
     base_lookup: Option<(u32, &[u8])>,
     entropy_threshold: f32,
 ) -> ReducedChunk {
-    let red = reduce_chunk(data, base_lookup, entropy_threshold);
+    let red = reduce_chunk_with_sketch(data, sketch, base_lookup, entropy_threshold);
     if red.kind == PayloadKind::Raw {
         return red;
     }
@@ -226,6 +136,79 @@ pub fn reduce_page_verified(
         entropy: red.entropy,
         sketch: red.sketch,
     }
+}
+
+/// Verified delta/LZ chunk reduction guaranteeing 100% roundtrip bit-exactness.
+pub fn reduce_page_verified(
+    data: &[u8; PAGE_BYTES],
+    base_lookup: Option<(u32, &[u8])>,
+    entropy_threshold: f32,
+) -> ReducedChunk {
+    let sketch = compute_sketch(data);
+    reduce_page_with_sketch_verified(data, sketch, base_lookup, entropy_threshold)
+}
+
+/// Serializes active `(PageId, ChunkId)` pairs into a single compact binary `FileManifestEntry`
+/// (`"vmem.swap.map.v2"`, `8 B/page`, `1` heap allocation total instead of `2 * N` string allocations).
+fn build_compact_manifest(latest_chunk_for_page: &HashMap<PageId, u32>) -> Vec<FileManifestEntry> {
+    if latest_chunk_for_page.is_empty() {
+        return Vec::new();
+    }
+    let mut entries: Vec<(u32, u32)> = latest_chunk_for_page
+        .iter()
+        .map(|(pid, &cid)| (pid.0, cid))
+        .collect();
+    entries.sort_unstable_by_key(|&(pid_raw, _)| pid_raw);
+
+    let total_size = (entries.len() * PAGE_BYTES) as u64;
+    let mut packed_pairs = Vec::with_capacity(entries.len() * 2);
+    for (pid_raw, cid) in entries {
+        packed_pairs.push(pid_raw);
+        packed_pairs.push(cid);
+    }
+
+    vec![FileManifestEntry {
+        relative_path: SWAP_COMPACT_MANIFEST_V2.to_string(),
+        size: total_size,
+        chunk_ids: packed_pairs,
+    }]
+}
+
+/// Parses both v5 compact binary swap manifests (`"vmem.swap.map.v2"`) and legacy v4
+/// `"swap_page_000123.4k"` manifest entries with 100% backwards compatibility.
+fn parse_swap_manifest_entries(
+    entries: &[FileManifestEntry],
+) -> Result<HashMap<PageId, u32>, String> {
+    let mut page_to_chunk = HashMap::new();
+    for entry in entries {
+        if entry.relative_path == SWAP_COMPACT_MANIFEST_V2 {
+            if entry.chunk_ids.len() % 2 != 0 {
+                return Err(format!(
+                    "corrupt compact swap manifest {}: odd chunk_ids length {}",
+                    SWAP_COMPACT_MANIFEST_V2,
+                    entry.chunk_ids.len()
+                ));
+            }
+            page_to_chunk.reserve(entry.chunk_ids.len() / 2);
+            for pair in entry.chunk_ids.chunks_exact(2) {
+                page_to_chunk.insert(PageId(pair[0]), pair[1]);
+            }
+        } else if let Some(mid) = entry
+            .relative_path
+            .strip_prefix(SWAP_ENTRY_PREFIX)
+            .and_then(|s| s.strip_suffix(SWAP_ENTRY_SUFFIX))
+        {
+            let pid_raw: u32 = mid
+                .parse()
+                .map_err(|e| format!("invalid swap manifest page id '{mid}': {e}"))?;
+            let &cid = entry
+                .chunk_ids
+                .first()
+                .ok_or_else(|| format!("empty chunk_ids for swap page {pid_raw}"))?;
+            page_to_chunk.insert(PageId(pid_raw), cid);
+        }
+    }
+    Ok(page_to_chunk)
 }
 
 /// Tier-4 Cold Spill Writer packing evicted 4 KB pages from [`VirtualRamPool`] into
@@ -280,7 +263,9 @@ impl HyperRamSpillStore {
         self.spill_evicted_batch(&evicted)
     }
 
-    /// Spills an already-evicted batch of `(PageId, [u8; 4096])` pages into Tier-4 Superblocks.
+    /// Spills an already-evicted batch of `(PageId, [u8; 4096])` pages into Tier-4 Superblocks,
+    /// using `vector_cdc::sha256_batch` (`SHA-NI` / `AVX2 8-Way` multi-buffer SIMD) and single-pass
+    /// `Odess` sketching (`reduce_chunk_with_sketch`).
     pub fn spill_evicted_batch(&mut self, batch: &[(PageId, [u8; PAGE_BYTES])]) -> SpillBatchStats {
         let mut compressed_payload_bytes = 0u64;
         let mut lz_pages = 0usize;
@@ -288,14 +273,31 @@ impl HyperRamSpillStore {
         let mut raw_entropy_bypass_pages = 0usize;
         let mut stream_page_counts = [0usize; 4];
 
-        for (pid, page_bytes) in batch {
+        if batch.is_empty() {
+            return SpillBatchStats {
+                pages_evicted: 0,
+                logical_bytes: 0,
+                compressed_payload_bytes: 0,
+                lz_pages: 0,
+                delta_pages: 0,
+                raw_entropy_bypass_pages: 0,
+                stream_page_counts,
+            };
+        }
+
+        // Batch-compute all FIPS 180-4 SHA-256 digests upfront via `SHA-NI` / `AVX2 8-Way` SIMD!
+        let page_slices: Vec<&[u8]> = batch.iter().map(|(_, p)| p.as_slice()).collect();
+        let sha_digests = sha256_batch(&page_slices);
+
+        for ((pid, page_bytes), sha256_digest) in batch.iter().zip(sha_digests) {
             self.tick += 1;
             let stream = self
                 .classifier
                 .record_and_classify(pid.0 as u64, self.tick, false);
             stream_page_counts[stream as usize] += 1;
 
-            let sketch = delta_lz::compute_sketch(page_bytes);
+            // Compute Odess sketch ONCE and pass directly into `reduce_page_with_sketch_verified`!
+            let sketch = compute_sketch(page_bytes);
             let anchor_cid = self
                 .page_base_anchor
                 .get(pid)
@@ -304,16 +306,22 @@ impl HyperRamSpillStore {
 
             let reduced = if let Some(bid) = anchor_cid {
                 if let Some(base_box) = self.base_pages.get(&bid) {
-                    reduce_page_verified(
+                    reduce_page_with_sketch_verified(
                         page_bytes,
+                        sketch,
                         Some((bid, base_box.as_slice())),
                         SPILL_ENTROPY_THRESHOLD,
                     )
                 } else {
-                    reduce_page_verified(page_bytes, None, SPILL_ENTROPY_THRESHOLD)
+                    reduce_page_with_sketch_verified(
+                        page_bytes,
+                        sketch,
+                        None,
+                        SPILL_ENTROPY_THRESHOLD,
+                    )
                 }
             } else {
-                reduce_page_verified(page_bytes, None, SPILL_ENTROPY_THRESHOLD)
+                reduce_page_with_sketch_verified(page_bytes, sketch, None, SPILL_ENTROPY_THRESHOLD)
             };
 
             let chunk_id = self.next_chunk_id;
@@ -344,7 +352,7 @@ impl HyperRamSpillStore {
             let (kind_tag, base_id) = kind_to_tag_and_base(reduced.kind);
             let meta = StoredChunkMeta {
                 chunk_id,
-                sha256: sha256_page(page_bytes),
+                sha256: sha256_digest,
                 kind_tag,
                 base_id,
                 original_len: PAGE_BYTES as u32,
@@ -368,21 +376,133 @@ impl HyperRamSpillStore {
         }
     }
 
+    /// Streams an evicted batch directly to `path` via [`SuperblockStreamWriter`] (`<= 16 MiB`
+    /// constant-RAM 2 MiB `Win11 IoRing v3` / `Linux io_uring` ring) without buffering all superblocks in RAM.
+    pub fn stream_evicted_batch_to_file(
+        batch: &[(PageId, [u8; PAGE_BYTES])],
+        path: &Path,
+    ) -> io::Result<(SpillBatchStats, FinalizedSpillStats)> {
+        let mut writer = SuperblockStreamWriter::create(path)?;
+        let mut classifier = MidasClassifier::new();
+        let mut sim_index = SimilarityIndex::new();
+        let mut base_pages: HashMap<u32, Box<[u8; PAGE_BYTES]>> = HashMap::new();
+        let mut page_base_anchor: HashMap<PageId, u32> = HashMap::new();
+        let mut latest_chunk_for_page: HashMap<PageId, u32> = HashMap::new();
+
+        let mut compressed_payload_bytes = 0u64;
+        let mut lz_pages = 0usize;
+        let mut delta_pages = 0usize;
+        let mut raw_entropy_bypass_pages = 0usize;
+        let mut stream_page_counts = [0usize; 4];
+        let mut next_chunk_id = 0u32;
+        let mut tick = 1u64;
+
+        let page_slices: Vec<&[u8]> = batch.iter().map(|(_, p)| p.as_slice()).collect();
+        let sha_digests = sha256_batch(&page_slices);
+
+        for ((pid, page_bytes), sha256_digest) in batch.iter().zip(sha_digests) {
+            tick += 1;
+            let stream = classifier.record_and_classify(pid.0 as u64, tick, false);
+            stream_page_counts[stream as usize] += 1;
+
+            let sketch = compute_sketch(page_bytes);
+            let anchor_cid = page_base_anchor
+                .get(pid)
+                .copied()
+                .or_else(|| sim_index.find_similar(&sketch));
+
+            let reduced = if let Some(bid) = anchor_cid {
+                if let Some(base_box) = base_pages.get(&bid) {
+                    reduce_page_with_sketch_verified(
+                        page_bytes,
+                        sketch,
+                        Some((bid, base_box.as_slice())),
+                        SPILL_ENTROPY_THRESHOLD,
+                    )
+                } else {
+                    reduce_page_with_sketch_verified(
+                        page_bytes,
+                        sketch,
+                        None,
+                        SPILL_ENTROPY_THRESHOLD,
+                    )
+                }
+            } else {
+                reduce_page_with_sketch_verified(page_bytes, sketch, None, SPILL_ENTROPY_THRESHOLD)
+            };
+
+            let chunk_id = next_chunk_id;
+            next_chunk_id += 1;
+
+            match reduced.kind {
+                PayloadKind::Raw => {
+                    raw_entropy_bypass_pages += 1;
+                    if base_pages.len() < 4096 {
+                        base_pages.insert(chunk_id, Box::new(*page_bytes));
+                        sim_index.insert(chunk_id, reduced.sketch);
+                        page_base_anchor.insert(*pid, chunk_id);
+                    }
+                }
+                PayloadKind::LzCompressed => {
+                    lz_pages += 1;
+                    if base_pages.len() < 4096 {
+                        base_pages.insert(chunk_id, Box::new(*page_bytes));
+                        sim_index.insert(chunk_id, reduced.sketch);
+                        page_base_anchor.insert(*pid, chunk_id);
+                    }
+                }
+                PayloadKind::DeltaCompressed { .. } | PayloadKind::DeltaThenLz { .. } => {
+                    delta_pages += 1;
+                }
+            }
+
+            let (kind_tag, base_id) = kind_to_tag_and_base(reduced.kind);
+            let meta = StoredChunkMeta {
+                chunk_id,
+                sha256: sha256_digest,
+                kind_tag,
+                base_id,
+                original_len: PAGE_BYTES as u32,
+                payload_len: reduced.payload.len() as u32,
+                stream,
+            };
+            compressed_payload_bytes += reduced.payload.len() as u64;
+            writer.put_chunk(meta, &reduced.payload)?;
+            latest_chunk_for_page.insert(*pid, chunk_id);
+        }
+
+        drop(base_pages);
+        drop(page_base_anchor);
+        drop(sim_index);
+
+        let active_spilled_pages = latest_chunk_for_page.len();
+        writer.set_file_entries(build_compact_manifest(&latest_chunk_for_page));
+        let (_written_bytes, st) = writer.finish()?;
+
+        let batch_stats = SpillBatchStats {
+            pages_evicted: batch.len(),
+            logical_bytes: (batch.len() * PAGE_BYTES) as u64,
+            compressed_payload_bytes,
+            lz_pages,
+            delta_pages,
+            raw_entropy_bypass_pages,
+            stream_page_counts,
+        };
+        let fin_stats = FinalizedSpillStats {
+            total_chunk_records: next_chunk_id as usize,
+            active_spilled_pages,
+            superblocks_written: st.superblocks_written,
+            stream_superblocks: st.stream_superblocks,
+            payload_bytes: st.payload_bytes,
+            container_bytes: st.container_bytes,
+            learned_index_bytes: st.learned_index_bytes,
+            raw_index_bytes: st.raw_index_bytes,
+        };
+        Ok((batch_stats, fin_stats))
+    }
+
     fn sync_manifest_and_release_scratch(&mut self) {
-        let mut entries: Vec<(u32, u32)> = self
-            .latest_chunk_for_page
-            .iter()
-            .map(|(pid, &cid)| (pid.0, cid))
-            .collect();
-        entries.sort_unstable_by_key(|&(pid_raw, _)| pid_raw);
-        let manifest = entries
-            .into_iter()
-            .map(|(pid_raw, cid)| FileManifestEntry {
-                relative_path: format!("{SWAP_ENTRY_PREFIX}{pid_raw:06}{SWAP_ENTRY_SUFFIX}"),
-                size: PAGE_BYTES as u64,
-                chunk_ids: vec![cid],
-            })
-            .collect();
+        let manifest = build_compact_manifest(&self.latest_chunk_for_page);
         self.store.set_file_entries(manifest);
 
         // Drop temporary base cache prior to allocating finalized superblock bytes to keep peak RAM low,
@@ -403,7 +523,8 @@ impl HyperRamSpillStore {
         (bytes, stats)
     }
 
-    /// Saves the finalized 2 MiB-aligned `.fls` swap container to `path`.
+    /// Saves the finalized 2 MiB-aligned `.fls` swap container (with serialized on-disk `LeaFTL`
+    /// `LearnedIndex` + compact binary manifest) to `path`.
     pub fn save_to_file(&mut self, path: &Path) -> io::Result<FinalizedSpillStats> {
         self.sync_manifest_and_release_scratch();
 
@@ -446,47 +567,137 @@ impl HyperRamSpillStore {
     }
 }
 
+enum SpillReaderBackend {
+    /// Disk-backed `O(1)` positioned reader using a mounted `SuperblockFileReader` + serialized on-disk `LearnedIndex`.
+    /// Keeps the mounted `SuperblockFileReader` cached across single-page demand faults (`0` `File::open` and
+    /// `0` `LearnedIndex` re-deserialization per 4 KiB page fault!) while automatically releasing the OS file handle
+    /// upon `restore_all_into_pool` (or explicit `release_file_handle`) so Windows NTFS `remove_dir_all` never hits `DELETE_PENDING`.
+    PositionedFile {
+        path: PathBuf,
+        stats: StoreStats,
+        reader_mount_ram_bytes: usize,
+        learned_index: LearnedIndex,
+        cached_reader: RwLock<Option<SuperblockFileReader>>,
+    },
+    /// In-memory byte-slice container backend (`load_from_bytes`).
+    InMemory(SuperblockStore),
+}
+
 /// Tier-4 Cold Spill Reader restoring spilled 4 KB pages from a `.fls` container back into [`VirtualRamPool`].
 pub struct HyperRamSpillReader {
-    store: SuperblockStore,
+    backend: SpillReaderBackend,
     page_to_chunk: HashMap<PageId, u32>,
 }
 
 impl HyperRamSpillReader {
-    /// Loads and verifies a `.fls` swap container (`FLSHSTRM` magic + 64-bit atomic footer checksum) from disk.
+    /// Mounts and verifies a `.fls` swap container on disk via [`SuperblockFileReader::open`] in `< 1 ms`
+    /// `O(M)` RAM (reading ONLY the header, 112B hierarchical footer, serialized `LeaFTL` `LearnedIndex`,
+    /// and compact swap manifest — **never** calling `std::fs::read` on the `.fls` superblocks!).
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let store = SuperblockStore::load_from_file(path).map_err(|e| e.to_string())?;
-        Self::from_store(store)
+        let reader = SuperblockFileReader::open(path)?;
+        let stats = reader.stats();
+        let reader_mount_ram_bytes = reader.mount_ram_bytes();
+        let learned_index = reader.learned_index().clone();
+        let manifest = reader.read_manifest()?;
+
+        let page_to_chunk = parse_swap_manifest_entries(&manifest)?;
+        Ok(Self {
+            backend: SpillReaderBackend::PositionedFile {
+                path: path.to_path_buf(),
+                stats,
+                reader_mount_ram_bytes,
+                learned_index,
+                cached_reader: RwLock::new(Some(reader)),
+            },
+            page_to_chunk,
+        })
+    }
+
+    /// Explicitly closes any cached OS file handle for disk-backed readers (useful on Windows NTFS
+    /// before unlinking a parent directory while keeping this `HyperRamSpillReader` alive; subsequent
+    /// `decode_spilled_page` calls lazily re-open the container if still present).
+    pub fn release_file_handle(&self) {
+        if let SpillReaderBackend::PositionedFile { cached_reader, .. } = &self.backend {
+            if let Ok(mut guard) = cached_reader.write() {
+                *guard = None;
+            }
+        }
+    }
+
+    fn with_positioned_reader<T, F>(
+        path: &Path,
+        cached_reader: &RwLock<Option<SuperblockFileReader>>,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&SuperblockFileReader) -> Result<T, String>,
+    {
+        {
+            let guard = cached_reader
+                .read()
+                .map_err(|_| "spill reader RwLock poisoned".to_string())?;
+            if let Some(ref reader) = *guard {
+                return f(reader);
+            }
+        }
+        {
+            let mut wguard = cached_reader
+                .write()
+                .map_err(|_| "spill reader RwLock poisoned".to_string())?;
+            if wguard.is_none() {
+                *wguard = Some(SuperblockFileReader::open(path)?);
+            }
+        }
+        let guard = cached_reader
+            .read()
+            .map_err(|_| "spill reader RwLock poisoned".to_string())?;
+        if let Some(ref reader) = *guard {
+            return f(reader);
+        }
+        let temp = SuperblockFileReader::open(path)?;
+        f(&temp)
     }
 
     /// Loads and verifies a `.fls` swap container from an in-memory byte slice.
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let store = SuperblockStore::load_from_bytes(bytes)?;
-        Self::from_store(store)
-    }
-
-    fn from_store(store: SuperblockStore) -> Result<Self, String> {
-        let mut page_to_chunk = HashMap::with_capacity(store.files().len());
-        for entry in store.files() {
-            if let Some(mid) = entry
-                .relative_path
-                .strip_prefix(SWAP_ENTRY_PREFIX)
-                .and_then(|s| s.strip_suffix(SWAP_ENTRY_SUFFIX))
-            {
-                let pid_raw: u32 = mid
-                    .parse()
-                    .map_err(|e| format!("invalid swap manifest page id '{mid}': {e}"))?;
-                let &cid = entry
-                    .chunk_ids
-                    .first()
-                    .ok_or_else(|| format!("empty chunk_ids for swap page {pid_raw}"))?;
-                page_to_chunk.insert(PageId(pid_raw), cid);
-            }
-        }
+        let page_to_chunk = parse_swap_manifest_entries(store.files())?;
         Ok(Self {
-            store,
+            backend: SpillReaderBackend::InMemory(store),
             page_to_chunk,
         })
+    }
+
+    /// Returns `true` when backed by positioned disk reads (`SuperblockFileReader` + `LeaFTL LearnedIndex`)
+    /// rather than an in-RAM copy of the `.fls` container.
+    #[inline]
+    pub fn is_positioned_file_reader(&self) -> bool {
+        matches!(self.backend, SpillReaderBackend::PositionedFile { .. })
+    }
+
+    /// Approximate in-RAM footprint of this mounted reader (excluding superblock payloads on disk).
+    pub fn mount_ram_bytes(&self) -> usize {
+        let map_bytes = self.page_to_chunk.capacity() * (size_of::<PageId>() + size_of::<u32>());
+        match &self.backend {
+            SpillReaderBackend::PositionedFile {
+                reader_mount_ram_bytes,
+                learned_index,
+                ..
+            } => size_of::<Self>() + *reader_mount_ram_bytes + learned_index.memory_bytes() + map_bytes,
+            SpillReaderBackend::InMemory(store) => {
+                size_of::<Self>() + (store.stats().container_bytes as usize) + map_bytes
+            }
+        }
+    }
+
+    /// Pure in-RAM `O(log M)` `LeaFTL LearnedIndex` lookup returning the exact `.fls` byte offset
+    /// of `pid`'s latest spilled chunk (`0` disk I/O).
+    pub fn lookup_page_offset(&self, pid: PageId) -> Option<u64> {
+        let &cid = self.page_to_chunk.get(&pid)?;
+        match &self.backend {
+            SpillReaderBackend::PositionedFile { learned_index, .. } => learned_index.lookup(cid),
+            SpillReaderBackend::InMemory(store) => store.lookup_chunk_offset(cid),
+        }
     }
 
     /// Number of active spilled pages indexed in the loaded `.fls` container.
@@ -496,21 +707,125 @@ impl HyperRamSpillReader {
 
     /// Returns container and `LearnedIndex` statistics.
     pub fn stats(&self) -> StoreStats {
-        self.store.stats()
+        match &self.backend {
+            SpillReaderBackend::PositionedFile { stats, .. } => stats.clone(),
+            SpillReaderBackend::InMemory(store) => store.stats(),
+        }
     }
 
-    /// Decodes a single 4 KB page by `PageId` and verifies its cryptographic SHA-256 digest.
+    /// Decodes a single 4 KB page by `PageId` (using `O(1)` `LeaFTL` positioned reads when disk-backed)
+    /// and verifies its cryptographic SHA-256 digest.
     pub fn decode_spilled_page(&self, pid: PageId) -> Result<[u8; PAGE_BYTES], String> {
         let &cid = self
             .page_to_chunk
             .get(&pid)
             .ok_or_else(|| format!("PageId({}) not found in spill container", pid.0))?;
-        self.decode_chunk_4k(cid)
+
+        match &self.backend {
+            SpillReaderBackend::PositionedFile {
+                path,
+                cached_reader,
+                ..
+            } => {
+                let (expected_sha, page) =
+                    Self::with_positioned_reader(path, cached_reader, |reader| {
+                        let mut payload_buf = Vec::with_capacity(PAGE_BYTES);
+                        let mut base_buf = Vec::new();
+                        Self::decode_chunk_positioned_unverified(
+                            reader,
+                            cid,
+                            &mut payload_buf,
+                            &mut base_buf,
+                            None,
+                        )
+                    })?;
+                let actual_sha = sha256_page(&page);
+                if actual_sha != expected_sha {
+                    return Err(format!("SHA-256 integrity mismatch on spilled chunk {cid}"));
+                }
+                Ok(page)
+            }
+            SpillReaderBackend::InMemory(store) => {
+                let (expected_sha, page) = Self::decode_chunk_in_memory_unverified(store, cid)?;
+                let actual_sha = sha256_page(&page);
+                if actual_sha != expected_sha {
+                    return Err(format!("SHA-256 integrity mismatch on spilled chunk {cid}"));
+                }
+                Ok(page)
+            }
+        }
     }
 
-    fn decode_chunk_4k(&self, chunk_id: u32) -> Result<[u8; PAGE_BYTES], String> {
-        let (meta, payload) = self
-            .store
+    fn decode_chunk_positioned_unverified(
+        reader: &SuperblockFileReader,
+        chunk_id: u32,
+        payload_buf: &mut Vec<u8>,
+        base_payload_buf: &mut Vec<u8>,
+        mut base_cache: Option<&mut HashMap<u32, Box<[u8; PAGE_BYTES]>>>,
+    ) -> Result<([u8; 32], [u8; PAGE_BYTES]), String> {
+        let meta = reader
+            .read_chunk_into(chunk_id, payload_buf)?
+            .ok_or_else(|| format!("missing chunk_id={chunk_id} in SuperblockFileReader"))?;
+
+        let kind = tag_to_kind(meta.kind_tag, meta.base_id)?;
+        let decoded_vec = match kind {
+            PayloadKind::Raw | PayloadKind::LzCompressed => {
+                restore_chunk(kind, payload_buf, meta.original_len as usize, None)?
+            }
+            PayloadKind::DeltaCompressed { base_id } | PayloadKind::DeltaThenLz { base_id } => {
+                if let Some(ref cache) = base_cache {
+                    if let Some(cached_base) = cache.get(&base_id) {
+                        let out = restore_chunk(
+                            kind,
+                            payload_buf,
+                            meta.original_len as usize,
+                            Some(cached_base.as_slice()),
+                        )?;
+                        return Self::finalize_page_array(chunk_id, meta.sha256, &out);
+                    }
+                }
+
+                let base_meta = reader
+                    .read_chunk_into(base_id, base_payload_buf)?
+                    .ok_or_else(|| {
+                        format!("missing delta base_id={base_id} for chunk {chunk_id}")
+                    })?;
+                let base_kind = tag_to_kind(base_meta.kind_tag, base_meta.base_id)?;
+                if matches!(
+                    base_kind,
+                    PayloadKind::DeltaCompressed { .. } | PayloadKind::DeltaThenLz { .. }
+                ) {
+                    return Err(format!(
+                        "corrupt delta chain: base_id={base_id} must be depth-0 Raw/Lz"
+                    ));
+                }
+                let base_vec = restore_chunk(
+                    base_kind,
+                    base_payload_buf,
+                    base_meta.original_len as usize,
+                    None,
+                )?;
+                if base_vec.len() == PAGE_BYTES {
+                    if let Some(ref mut cache) = base_cache {
+                        if cache.len() < MAX_RESTORE_BASE_CACHE {
+                            let mut base_arr = Box::new([0u8; PAGE_BYTES]);
+                            base_arr.copy_from_slice(&base_vec);
+                            cache.insert(base_id, base_arr);
+                        }
+                    }
+                }
+                restore_chunk(kind, payload_buf, meta.original_len as usize, Some(&base_vec))?
+            }
+        };
+
+        Self::finalize_page_array(chunk_id, meta.sha256, &decoded_vec)
+    }
+
+    fn decode_chunk_in_memory_unverified(
+        store: &SuperblockStore,
+        chunk_id: u32,
+    ) -> Result<([u8; 32], [u8; PAGE_BYTES]), String> {
+        let (meta, payload) = store
             .get_chunk(chunk_id)
             .ok_or_else(|| format!("missing chunk_id={chunk_id} in SuperblockStore"))?;
 
@@ -520,8 +835,7 @@ impl HyperRamSpillReader {
                 restore_chunk(kind, payload, meta.original_len as usize, None)?
             }
             PayloadKind::DeltaCompressed { base_id } | PayloadKind::DeltaThenLz { base_id } => {
-                let (base_meta, base_payload) = self
-                    .store
+                let (base_meta, base_payload) = store
                     .get_chunk(base_id)
                     .ok_or_else(|| format!("missing delta base_id={base_id} for chunk {chunk_id}"))?;
                 let base_kind = tag_to_kind(base_meta.kind_tag, base_meta.base_id)?;
@@ -539,21 +853,24 @@ impl HyperRamSpillReader {
             }
         };
 
-        if decoded_vec.len() != PAGE_BYTES {
+        Self::finalize_page_array(chunk_id, meta.sha256, &decoded_vec)
+    }
+
+    #[inline]
+    fn finalize_page_array(
+        chunk_id: u32,
+        expected_sha: [u8; 32],
+        decoded: &[u8],
+    ) -> Result<([u8; 32], [u8; PAGE_BYTES]), String> {
+        if decoded.len() != PAGE_BYTES {
             return Err(format!(
                 "restored page size mismatch for chunk {chunk_id}: got {}, expected {PAGE_BYTES}",
-                decoded_vec.len()
+                decoded.len()
             ));
         }
-
-        let actual_sha = sha256_page(&decoded_vec);
-        if actual_sha != meta.sha256 {
-            return Err(format!("SHA-256 integrity mismatch on spilled chunk {chunk_id}"));
-        }
-
         let mut page = [0u8; PAGE_BYTES];
-        page.copy_from_slice(&decoded_vec);
-        Ok(page)
+        page.copy_from_slice(decoded);
+        Ok((expected_sha, page))
     }
 
     /// Faults a single `Spilled` page back into `pool` (`VirtualRamPool::restore_spilled_page`).
@@ -568,14 +885,105 @@ impl HyperRamSpillReader {
         Ok(())
     }
 
-    /// Restores all active spilled pages in the container back into `pool`.
+    /// Restores all active spilled pages in the container back into `pool`, batching cryptographic
+    /// SHA-256 verification via `vector_cdc::sha256_batch` (`SHA-NI` / `AVX2 8-Way` SIMD) and
+    /// caching shared depth-0 delta anchors across positioned reads.
     pub fn restore_all_into_pool(&self, pool: &mut VirtualRamPool) -> Result<usize, String> {
-        let mut pids: Vec<PageId> = self.page_to_chunk.keys().copied().collect();
-        pids.sort_unstable_by_key(|p| p.0);
-        for pid in &pids {
-            self.fault_in_page(pool, *pid)?;
+        let mut pairs: Vec<(PageId, u32)> = self
+            .page_to_chunk
+            .iter()
+            .map(|(&pid, &cid)| (pid, cid))
+            .collect();
+        pairs.sort_unstable_by_key(|(p, _)| p.0);
+
+        match &self.backend {
+            SpillReaderBackend::PositionedFile {
+                path,
+                cached_reader,
+                ..
+            } => {
+                let res = Self::with_positioned_reader(path, cached_reader, |reader| {
+                    let mut payload_buf = Vec::with_capacity(PAGE_BYTES);
+                    let mut base_payload_buf = Vec::with_capacity(PAGE_BYTES);
+                    let mut base_cache: HashMap<u32, Box<[u8; PAGE_BYTES]>> = HashMap::new();
+
+                    for group in pairs.chunks(RESTORE_SHA_BATCH) {
+                        let mut decoded_batch: Vec<(PageId, u32, [u8; 32], [u8; PAGE_BYTES])> =
+                            Vec::with_capacity(group.len());
+                        for &(pid, cid) in group {
+                            let (expected_sha, page) = Self::decode_chunk_positioned_unverified(
+                                reader,
+                                cid,
+                                &mut payload_buf,
+                                &mut base_payload_buf,
+                                Some(&mut base_cache),
+                            )?;
+                            decoded_batch.push((pid, cid, expected_sha, page));
+                        }
+
+                        let actual_shas = {
+                            let slices: Vec<&[u8]> = decoded_batch
+                                .iter()
+                                .map(|(_, _, _, p)| p.as_slice())
+                                .collect();
+                            sha256_batch(&slices)
+                        };
+                        for ((pid, cid, expected_sha, page), actual_sha) in
+                            decoded_batch.iter().zip(actual_shas)
+                        {
+                            if actual_sha != *expected_sha {
+                                return Err(format!(
+                                    "SHA-256 integrity mismatch on spilled chunk {cid}"
+                                ));
+                            }
+                            if !pool.restore_spilled_page(*pid, page) {
+                                return Err(format!(
+                                    "VirtualRamPool::restore_spilled_page rejected PageId({})",
+                                    pid.0
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                // Release the OS file handle after bulk restoration so Windows NTFS callers can
+                // immediately `remove_dir_all` temp directories even while `self` remains in scope.
+                self.release_file_handle();
+                res?;
+            }
+            SpillReaderBackend::InMemory(store) => {
+                for group in pairs.chunks(RESTORE_SHA_BATCH) {
+                    let mut decoded_batch: Vec<(PageId, u32, [u8; 32], [u8; PAGE_BYTES])> =
+                        Vec::with_capacity(group.len());
+                    for &(pid, cid) in group {
+                        let (expected_sha, page) =
+                            Self::decode_chunk_in_memory_unverified(store, cid)?;
+                        decoded_batch.push((pid, cid, expected_sha, page));
+                    }
+
+                    let actual_shas = {
+                        let slices: Vec<&[u8]> =
+                            decoded_batch.iter().map(|(_, _, _, p)| p.as_slice()).collect();
+                        sha256_batch(&slices)
+                    };
+                    for ((pid, cid, expected_sha, page), actual_sha) in
+                        decoded_batch.iter().zip(actual_shas)
+                    {
+                        if actual_sha != *expected_sha {
+                            return Err(format!("SHA-256 integrity mismatch on spilled chunk {cid}"));
+                        }
+                        if !pool.restore_spilled_page(*pid, page) {
+                            return Err(format!(
+                                "VirtualRamPool::restore_spilled_page rejected PageId({})",
+                                pid.0
+                            ));
+                        }
+                    }
+                }
+            }
         }
-        Ok(pids.len())
+
+        Ok(pairs.len())
     }
 }
 
@@ -643,5 +1051,146 @@ mod tests {
 
         let _ = std::fs::remove_file(&path_v1);
         let _ = std::fs::remove_file(&path_v2);
+    }
+
+    #[test]
+    fn test_v5_positioned_leaftl_single_page_restore_streaming_and_legacy_manifest_compat() {
+        let dir = std::env::temp_dir();
+        let pid_sys = std::process::id();
+        let stream_fls = dir.join(format!("vmem_spill_v5_stream_{pid_sys}.fls"));
+        let legacy_fls = dir.join(format!("vmem_spill_v5_legacy_{pid_sys}.fls"));
+
+        // 1. Build 128 pages (including delta-similar pages & high-entropy pages) and stream via `SuperblockStreamWriter`
+        let mut batch = Vec::with_capacity(128);
+        for i in 0..128usize {
+            let mut p = [0u8; PAGE_BYTES];
+            if i % 8 == 7 {
+                // High-entropy page
+                let mut s = 0xDEAD_BEEF_1234_0000u64 ^ (i as u64);
+                for ch in p.chunks_exact_mut(8) {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ch.copy_from_slice(&s.to_le_bytes());
+                }
+            } else {
+                // Structured delta-friendly page family
+                let fam = (i / 4) as u64;
+                for (w, ch) in p.chunks_exact_mut(8).enumerate() {
+                    let val = if w == 511 {
+                        i as u64
+                    } else {
+                        0x0000_7FF7_0000_0000u64 + (fam << 16) + (w as u64) * 8
+                    };
+                    ch.copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            batch.push((PageId(i as u32), p));
+        }
+
+        let (b_stats, fin_stats) =
+            HyperRamSpillStore::stream_evicted_batch_to_file(&batch, &stream_fls)
+                .expect("stream_evicted_batch_to_file must succeed");
+        assert_eq!(b_stats.pages_evicted, 128);
+        assert!(b_stats.delta_pages > 0, "expected delta hits in streamed batch");
+        assert!(fin_stats.container_bytes >= 2 * 1024 * 1024);
+
+        // 2. Mount via `HyperRamSpillReader::load_from_file` -> MUST use `PositionedFile` (`< 64 KiB` RAM << 2 MiB container!)
+        let reader = HyperRamSpillReader::load_from_file(&stream_fls).unwrap();
+        assert!(reader.is_positioned_file_reader());
+        assert!(
+            reader.mount_ram_bytes() < 64 * 1024,
+            "PositionedFile mount RAM ({}) must be << 2 MiB container ({})",
+            reader.mount_ram_bytes(),
+            fin_stats.container_bytes
+        );
+        assert_eq!(reader.spilled_page_count(), 128);
+
+        // Verify `lookup_page_offset` via serialized LeaFTL LearnedIndex + single-page O(1) positioned restore!
+        for &(pid, ref expected_page) in &[batch[0], batch[3], batch[7], batch[65], batch[127]] {
+            assert!(reader.lookup_page_offset(pid).is_some());
+            let got = reader.decode_spilled_page(pid).unwrap();
+            assert_eq!(&got, expected_page);
+        }
+        let _ = std::fs::remove_file(&stream_fls);
+
+        // 3. Backwards compatibility proof for legacy `"swap_page_000042.4k"` manifest format!
+        let mut legacy_store = SuperblockStore::new();
+        let sample_page = batch[42].1;
+        legacy_store.put_chunk(
+            StoredChunkMeta {
+                chunk_id: 0,
+                sha256: sha256_page(&sample_page),
+                kind_tag: 0,
+                base_id: 0,
+                original_len: PAGE_BYTES as u32,
+                payload_len: PAGE_BYTES as u32,
+                stream: StreamTemp::ColdArchive,
+            },
+            &sample_page,
+        );
+        legacy_store.set_file_entries(vec![FileManifestEntry {
+            relative_path: "swap_page_000042.4k".to_string(),
+            size: PAGE_BYTES as u64,
+            chunk_ids: vec![0],
+        }]);
+        legacy_store.save_to_file(&legacy_fls).unwrap();
+
+        let legacy_reader = HyperRamSpillReader::load_from_file(&legacy_fls).unwrap();
+        assert_eq!(legacy_reader.spilled_page_count(), 1);
+        assert_eq!(legacy_reader.decode_spilled_page(PageId(42)).unwrap(), sample_page);
+        let _ = std::fs::remove_file(&legacy_fls);
+
+        // 4. Edge cases: empty spill container (0 pages) + on-disk single-chunk bit-flip corruption rejection!
+        let empty_fls = dir.join(format!("vmem_spill_v5_empty_{pid_sys}.fls"));
+        let mut empty_spill = HyperRamSpillStore::new();
+        assert_eq!(empty_spill.spill_evicted_batch(&[]).pages_evicted, 0);
+        let empty_fin = empty_spill.save_to_file(&empty_fls).unwrap();
+        assert_eq!(empty_fin.active_spilled_pages, 0);
+        let empty_reader = HyperRamSpillReader::load_from_file(&empty_fls).unwrap();
+        assert_eq!(empty_reader.spilled_page_count(), 0);
+        assert!(empty_reader.decode_spilled_page(PageId(0)).is_err());
+        let mut empty_pool = VirtualRamPool::new();
+        assert_eq!(empty_reader.restore_all_into_pool(&mut empty_pool).unwrap(), 0);
+        let _ = std::fs::remove_file(&empty_fls);
+
+        // Single-chunk bit-flip on disk must be caught on positioned `decode_spilled_page`
+        // while leaving uncorrupted chunks readable!
+        let tamper_fls = dir.join(format!("vmem_spill_v5_tamper_{pid_sys}.fls"));
+        HyperRamSpillStore::stream_evicted_batch_to_file(&batch[..8], &tamper_fls).unwrap();
+        let tamper_reader = HyperRamSpillReader::load_from_file(&tamper_fls).unwrap();
+        let p4_off = tamper_reader.lookup_page_offset(PageId(4)).unwrap() as usize;
+        let mut raw_disk = std::fs::read(&tamper_fls).unwrap();
+        raw_disk[p4_off + 2] ^= 0x40;
+        std::fs::write(&tamper_fls, &raw_disk).unwrap();
+        assert!(tamper_reader.decode_spilled_page(PageId(4)).is_err());
+        assert_eq!(tamper_reader.decode_spilled_page(PageId(0)).unwrap(), batch[0].1);
+        tamper_reader.release_file_handle();
+        let _ = std::fs::remove_file(&tamper_fls);
+
+        // 5. Multi-threaded 8-thread concurrent `decode_spilled_page` stress on mounted `PositionedFile`
+        //    + lazy re-open verification after `release_file_handle()`!
+        let mt_fls = dir.join(format!("vmem_spill_v5_mt_{pid_sys}.fls"));
+        HyperRamSpillStore::stream_evicted_batch_to_file(&batch, &mt_fls).unwrap();
+        let mt_reader = HyperRamSpillReader::load_from_file(&mt_fls).unwrap();
+        std::thread::scope(|s| {
+            for tid in 0..8usize {
+                let r_ref = &mt_reader;
+                let b_ref = &batch;
+                s.spawn(move || {
+                    for step in 0..64usize {
+                        let idx = (tid * 17 + step * 13) & 127;
+                        let (pid, ref expected) = b_ref[idx];
+                        let got = r_ref
+                            .decode_spilled_page(pid)
+                            .expect("concurrent positioned decode_spilled_page must succeed");
+                        assert_eq!(&got, expected);
+                    }
+                });
+            }
+        });
+        // Release handle explicitly, then verify subsequent single-page fault lazily re-opens cleanly!
+        mt_reader.release_file_handle();
+        assert_eq!(mt_reader.decode_spilled_page(batch[63].0).unwrap(), batch[63].1);
+        mt_reader.release_file_handle();
+        let _ = std::fs::remove_file(&mt_fls);
     }
 }

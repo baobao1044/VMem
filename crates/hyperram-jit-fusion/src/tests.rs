@@ -582,3 +582,396 @@ fn test_benchmark_jit_operator_fusion_vs_unfused_and_interpreted() {
         );
     }
 }
+
+#[test]
+fn test_section_7_3_skewed_wide_range_probe_and_256bit_presence_bitmap() {
+    use crate::{DomainPresence256, FilterSynopsisIndex};
+
+    // 1. Exact 256-bit DomainPresence256 pruning on bimodal `{0, 255}` block where ZoneMap `[0, 255]` CANNOT prune!
+    let bimodal = [0u8, 255, 0, 255, 0, 0, 255, 0];
+    let p_bimodal = DomainPresence256::from_slice(&bimodal);
+    let q_mid = DomainPresence256::from_range(50, 250);
+    assert!(
+        !p_bimodal.may_intersect(&q_mid),
+        "256-bit presence bitmap must prune [50..=250] over {{0, 255}} in O(1)!"
+    );
+    let p_inside = DomainPresence256::from_slice(&[60u8, 120, 240]);
+    assert!(p_inside.is_subset_of(&q_mid));
+
+    // 2. Exact §7.3 Adversarial Skew Workload:
+    //    Wide syntactic predicate `WHERE filter_u8 BETWEEN 50 AND 250` (`span = 201 >> 24`!),
+    //    over 4,194,304 rows (`12.0 MiB` logical) where 99.5% of rows lie in `{0..20, 255}` (`< 0.5%` match rate),
+    //    PLUS a final dense 65,536-row burst (`80%` match rate) to verify dynamic mid-scan window switching!
+    const N: usize = 4_194_304;
+    let mut rng = SplitMix64::new(0x7373_2026_ABCD_7777);
+    let mut filter_u8 = Vec::with_capacity(N);
+    let mut x_u8 = Vec::with_capacity(N);
+    let mut w_i8 = Vec::with_capacity(N);
+
+    for i in 0..N {
+        let f = if i >= N - 65_536 {
+            // Dense tail phase (~80% match inside [50..=250])
+            50 + (rng.next_u8() % 200)
+        } else if (i / 4096) % 2 == 0 {
+            // Completely disjoint bimodal block `{0..15, 254..=255}` (min=0, max=255 -> ZoneMap fooled, Presence256 prunes!)
+            if (rng.next_u8() & 1) == 0 {
+                rng.next_u8() & 0x0F
+            } else {
+                254 + (rng.next_u8() & 1)
+            }
+        } else if i % 250 == 17 {
+            // ~0.4% sparse matches inside [50..=250]
+            50 + (rng.next_u8() % 201)
+        } else {
+            rng.next_u8() % 20
+        };
+        filter_u8.push(f);
+        x_u8.push(rng.next_u8());
+        w_i8.push(rng.next_u8() as i8);
+    }
+
+    let jit = JitFusedFilterDotI8::compile(50, 250).unwrap();
+    let synopsis = FilterSynopsisIndex::build(&filter_u8, FilterSynopsisIndex::DEFAULT_BLOCK_ROWS);
+    let truth = scalar_filter_dot_i8(&filter_u8, &x_u8, &w_i8, 50, 250);
+
+    // Bit-exact across AdaptiveProbe (1T & 8T), Synopsis (1T & 8T), and explicit Branchless/Sparse entries!
+    assert_eq!(jit.execute(&filter_u8, &x_u8, &w_i8), truth);
+    assert_eq!(jit.execute_mt(&filter_u8, &x_u8, &w_i8, 8), truth);
+    assert_eq!(
+        jit.execute_with_synopsis(&filter_u8, &synopsis, &x_u8, &w_i8),
+        truth
+    );
+    assert_eq!(
+        jit.execute_with_synopsis_mt(&filter_u8, &synopsis, &x_u8, &w_i8, 8),
+        truth
+    );
+
+    // Compare old §7.3 forced-branchless entry vs new AdaptiveProbe vs Synopsis+Presence256!
+    let call_entry = |fn_entry: crate::RawDotJitFn| -> FusedDotResult {
+        let mut out = FusedDotResult::default();
+        let args = DotKernelArgs {
+            filter_ptr: filter_u8.as_ptr(),
+            x_ptr: x_u8.as_ptr(),
+            w_ptr: w_i8.as_ptr(),
+            simd_vecs: N >> 5,
+            out_ptr: &mut out as *mut FusedDotResult,
+        };
+        unsafe { fn_entry(&args) };
+        out
+    };
+    assert_eq!(call_entry(jit.branchless_fn_ptr()), truth);
+    assert_eq!(call_entry(jit.sparse_fn_ptr()), truth);
+
+    let iters = 20usize;
+    let logical_gb = ((N * 3 * iters) as f64) / 1e9;
+
+    let t_br = Instant::now();
+    for _ in 0..iters {
+        black_box(call_entry(jit.branchless_fn_ptr()));
+    }
+    let gbs_branchless = logical_gb / t_br.elapsed().as_secs_f64();
+
+    let t_ad = Instant::now();
+    for _ in 0..iters {
+        black_box(jit.execute(black_box(&filter_u8), black_box(&x_u8), black_box(&w_i8)));
+    }
+    let gbs_adaptive = logical_gb / t_ad.elapsed().as_secs_f64();
+
+    let t_syn = Instant::now();
+    for _ in 0..iters {
+        black_box(jit.execute_with_synopsis(
+            black_box(&filter_u8),
+            black_box(&synopsis),
+            black_box(&x_u8),
+            black_box(&w_i8),
+        ));
+    }
+    let gbs_synopsis_1t = logical_gb / t_syn.elapsed().as_secs_f64();
+
+    let t_syn8 = Instant::now();
+    for _ in 0..iters {
+        black_box(jit.execute_with_synopsis_mt(
+            black_box(&filter_u8),
+            black_box(&synopsis),
+            black_box(&x_u8),
+            black_box(&w_i8),
+            8,
+        ));
+    }
+    let gbs_synopsis_8t = logical_gb / t_syn8.elapsed().as_secs_f64();
+
+    println!(
+        "\n=== Closing §7.3 (`BETWEEN 50 AND 250` span=201, Skewed <1%): Branchless={:.2} GB/s -> AdaptiveProbe 1T={:.2} GB/s ({:.2}x) -> Presence256 1T={:.2} GB/s, 8T={:.2} GB/s ===",
+        gbs_branchless,
+        gbs_adaptive,
+        gbs_adaptive / gbs_branchless,
+        gbs_synopsis_1t,
+        gbs_synopsis_8t
+    );
+}
+
+#[test]
+fn test_direct_varpfor_jit_groupby_above_64_groups_dot_sum_zero_aux_clickbench() {
+    use crate::{
+        FusedSumResult, JitVarPforFilterDotI8, JitVarPforFilterGroupBySum, JitVarPforFilterSum,
+        VarPforPredicate, MAX_VARPFOR_GROUPS,
+    };
+    use hyperram_varpfor::VarWidthPforColumn;
+
+    assert_eq!(
+        JitVarPforFilterGroupBySum::compile(0).err(),
+        Some(JitFusionError::InvalidNumGroups(0))
+    );
+    assert_eq!(
+        JitVarPforFilterGroupBySum::compile(MAX_VARPFOR_GROUPS + 1).err(),
+        Some(JitFusionError::InvalidNumGroups(MAX_VARPFOR_GROUPS + 1))
+    );
+
+    // ClickBench-modeled multi-column schema (`131,513` rows = 128 full blocks + 441-row tail block!)
+    // WITH ZERO AUXILIARY PROJECTION ARRAYS:
+    // - `is_refresh` (`bw == 1`)
+    // - `resolution_width` (with 5120..7680 outliers)
+    // - `response_time_ms` (7-bit core + 0.5% `70,000..220,000 > u16::MAX` 32-bit PFOR outliers!)
+    // - `region_u8` (`0..256`, `> 64` groups!)
+    // - `high_card_group_pfor` (`0..4096` + intentional out-of-range keys `5000` to test baked bounds guard!)
+    // - `w_i8` signed telemetry weights
+    let n = 131_513usize;
+    let mut rng = SplitMix64::new(0xCB05_7777_2026_3333);
+    let resolutions = [390u32, 412, 768, 1366, 1440, 1920, 2560, 3840];
+
+    let mut is_refresh_raw = Vec::with_capacity(n);
+    let mut res_width_raw = Vec::with_capacity(n);
+    let mut resp_ms_raw = Vec::with_capacity(n);
+    let mut region_u8 = Vec::with_capacity(n);
+    let mut high_group_raw = Vec::with_capacity(n);
+    let mut w_i8 = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let r = rng.next_u64();
+        // Make every 4th 1024-block pure refresh=1 so ZoneMap / bitmap prunes whole blocks!
+        let ir = if ((i >> 10) & 3) == 2 {
+            1u32
+        } else if (r & 7) == 0 {
+            1u32
+        } else {
+            0u32
+        };
+        let rw = if i % 250 == 0 {
+            7680u32
+        } else {
+            resolutions[((r >> 8) & 7) as usize]
+        };
+        let rt = if i % 200 == 77 {
+            70_000u32 + ((r >> 16) as u32 % 150_000) // > u16::MAX 32-bit outlier!
+        } else {
+            15u32 + (((r >> 16) as u32) & 0x7F)
+        };
+        let reg256 = ((r >> 32) & 0xFF) as u8;
+        // Inject occasional out-of-bounds group key `5000 >= 2053` to verify W^X JIT bounds safety!
+        let hg = if i % 997 == 0 {
+            5000u32
+        } else {
+            ((r >> 40) as u32) % 2053
+        };
+        let weight = (((r >> 56) as i32) - 128).clamp(-120, 120) as i8;
+
+        is_refresh_raw.push(ir);
+        res_width_raw.push(rw);
+        resp_ms_raw.push(rt);
+        region_u8.push(reg256);
+        high_group_raw.push(hg);
+        w_i8.push(weight);
+    }
+
+    let is_refresh_pfor = VarWidthPforColumn::from_slice(&is_refresh_raw);
+    let res_width_pfor = VarWidthPforColumn::from_slice(&res_width_raw);
+    let resp_ms_pfor = VarWidthPforColumn::from_slice(&resp_ms_raw);
+    let high_group_pfor = VarWidthPforColumn::from_slice(&high_group_raw);
+
+    let preds = [
+        (&is_refresh_pfor, VarPforPredicate::eq_val(0)),
+        (&res_width_pfor, VarPforPredicate::ge(1920)),
+    ];
+
+    // Ground-truth scalar evaluation for CB-Q3 (`256` u8 groups AND `2053` non-power-of-2 PFOR groups!)
+    let mut exp_c256 = vec![0u64; 256];
+    let mut exp_s256 = vec![0u64; 256];
+    let mut exp_c2053 = vec![0u64; 2053];
+    let mut exp_s2053 = vec![0u64; 2053];
+    let mut exp_sum = FusedSumResult::default();
+    let mut exp_dot_pfor = FusedDotResult::default();
+    let mut exp_dot_u8 = FusedDotResult::default();
+
+    for i in 0..n {
+        if is_refresh_raw[i] == 0 && res_width_raw[i] >= 1920 {
+            let v = resp_ms_raw[i] as u64;
+            let g256 = region_u8[i] as usize;
+            exp_c256[g256] += 1;
+            exp_s256[g256] += v;
+
+            let gh = high_group_raw[i] as usize;
+            if gh < 2053 {
+                exp_c2053[gh] += 1;
+                exp_s2053[gh] += v;
+            }
+
+            exp_sum.count += 1;
+            exp_sum.sum += v;
+
+            exp_dot_pfor.count += 1;
+            exp_dot_pfor.dot += (resp_ms_raw[i] as i64) * (w_i8[i] as i64);
+
+            exp_dot_u8.count += 1;
+            exp_dot_u8.dot += (region_u8[i] as i64) * (w_i8[i] as i64);
+        }
+    }
+
+    // 1. Direct `VarWidthPforColumn` GroupBy with `256 > 64` u8 groups (1T & 8T)
+    let jit_gb256 = JitVarPforFilterGroupBySum::compile(256).unwrap();
+    assert_eq!(
+        jit_gb256.executable_buffer().query_protection().unwrap(),
+        PAGE_EXECUTE_READ
+    );
+    let mut c256 = vec![0u64; 256];
+    let mut s256 = vec![0u64; 256];
+    jit_gb256.execute_pfor(&preds, &region_u8, &resp_ms_pfor, &mut c256, &mut s256);
+    assert_eq!(c256, exp_c256);
+    assert_eq!(s256, exp_s256);
+
+    c256.fill(0);
+    s256.fill(0);
+    jit_gb256.execute_pfor_mt(&preds, &region_u8, &resp_ms_pfor, &mut c256, &mut s256, 8);
+    assert_eq!(c256, exp_c256);
+    assert_eq!(s256, exp_s256);
+
+    // 2. All-`VarWidthPforColumn` GroupBy with `2,053 > 64` non-power-of-2 groups + out-of-bounds key guard (1T & 8T)!
+    let jit_gb2053 = JitVarPforFilterGroupBySum::compile(2053).unwrap();
+    let mut c2053 = vec![0u64; 2053];
+    let mut s2053 = vec![0u64; 2053];
+    jit_gb2053.execute_all_pfor(&preds, &high_group_pfor, &resp_ms_pfor, &mut c2053, &mut s2053);
+    assert_eq!(c2053, exp_c2053);
+    assert_eq!(s2053, exp_s2053);
+
+    c2053.fill(0);
+    s2053.fill(0);
+    jit_gb2053.execute_all_pfor_mt(
+        &preds,
+        &high_group_pfor,
+        &resp_ms_pfor,
+        &mut c2053,
+        &mut s2053,
+        8,
+    );
+    assert_eq!(c2053, exp_c2053);
+    assert_eq!(s2053, exp_s2053);
+
+    // 3. Direct `JitVarPforFilterSum` (1T & 8T, including tautology empty-predicates homomorphic path!)
+    let jit_sum = JitVarPforFilterSum::compile().unwrap();
+    assert_eq!(jit_sum.execute(&preds, &resp_ms_pfor), exp_sum);
+    assert_eq!(jit_sum.execute_mt(&preds, &resp_ms_pfor, 8), exp_sum);
+    let full_sum = jit_sum.execute(&[], &resp_ms_pfor);
+    assert_eq!(full_sum.count, n as u64);
+    assert_eq!(full_sum.sum, resp_ms_pfor.sum_u64());
+
+    // 4. Direct `JitVarPforFilterDotI8` (`u32 * i8` with 32-bit PFOR outliers AND `u8 * i8`, 1T & 8T!)
+    let jit_vdot = JitVarPforFilterDotI8::compile().unwrap();
+    assert_eq!(
+        jit_vdot.execute_pfor(&preds, &resp_ms_pfor, &w_i8),
+        exp_dot_pfor
+    );
+    assert_eq!(
+        jit_vdot.execute_pfor_mt(&preds, &resp_ms_pfor, &w_i8, 8),
+        exp_dot_pfor
+    );
+    assert_eq!(
+        jit_vdot.execute_u8(&preds, &region_u8, &w_i8),
+        exp_dot_u8
+    );
+    assert_eq!(
+        jit_vdot.execute_u8_mt(&preds, &region_u8, &w_i8, 8),
+        exp_dot_u8
+    );
+
+    // 5. Also verify `Ne` (`AdvEngineID != 0`) predicate parity AND `threads > MAX_POOL_TASKS` (`300` threads on `300+` blocks)!
+    let ne_res = jit_sum.execute(&[(&is_refresh_pfor, VarPforPredicate::ne_val(0))], &resp_ms_pfor);
+    let exp_ne_cnt = is_refresh_raw.iter().filter(|&&x| x != 0).count() as u64;
+    assert_eq!(ne_res.count, exp_ne_cnt);
+
+    let big_n = 300 * 1024 + 19;
+    let big_val_raw: Vec<u32> = (0..big_n).map(|i| (i as u32 % 50) + 1).collect();
+    let big_grp_u8: Vec<u8> = (0..big_n).map(|i| (i & 255) as u8).collect();
+    let big_val_pfor = VarWidthPforColumn::from_slice(&big_val_raw);
+    let mut c_big_1t = vec![0u64; 256];
+    let mut s_big_1t = vec![0u64; 256];
+    let mut c_big_300t = vec![0u64; 256];
+    let mut s_big_300t = vec![0u64; 256];
+    jit_gb256.execute_pfor(&[], &big_grp_u8, &big_val_pfor, &mut c_big_1t, &mut s_big_1t);
+    jit_gb256.execute_pfor_mt(&[], &big_grp_u8, &big_val_pfor, &mut c_big_300t, &mut s_big_300t, 300);
+    assert_eq!(c_big_300t, c_big_1t, "threads=300 must not drop blocks > 256!");
+    assert_eq!(s_big_300t, s_big_1t, "threads=300 sums must match 1T!");
+}
+
+#[test]
+fn test_fusion_evex_bytes_and_cpuid_guards() {
+    use crate::{EvexCapabilities, Gpr, Opmask, X64Assembler, Zmm};
+
+    let mut asm = X64Assembler::new();
+    asm.evex_vpdpbusd_rr(Zmm::Zmm0, Zmm::Zmm1, Zmm::Zmm2);
+    asm.evex_vpdpbusd_masked(Zmm::Zmm31, Opmask::K3, true, Zmm::Zmm16, Zmm::Zmm8);
+    asm.evex_vpopcntq_rr(Zmm::Zmm17, Zmm::Zmm28);
+    asm.evex_vpopcntd_rr(Zmm::Zmm4, Zmm::Zmm5);
+    asm.evex_vpermb_rr(Zmm::Zmm20, Zmm::Zmm21, Zmm::Zmm22);
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::R12, 0);
+    asm.evex_vmovdqu32_load(Zmm::Zmm0, Gpr::R13, 0);
+    asm.evex_vpsadbw_rr(Zmm::Zmm15, Zmm::Zmm16, Zmm::Zmm31);
+    asm.ret();
+
+    assert_eq!(
+        asm.check_evex_support_against(EvexCapabilities {
+            avx512f: true,
+            avx512bw: false,
+            avx512vnni: true,
+            avx512vpopcntdq: true,
+            avx512vbmi: true,
+        }),
+        Err(JitFusionError::Avx512Unsupported("avx512bw"))
+    );
+    assert_eq!(
+        asm.check_evex_support_against(EvexCapabilities {
+            avx512f: true,
+            avx512bw: true,
+            avx512vnni: false,
+            avx512vpopcntdq: true,
+            avx512vbmi: true,
+        }),
+        Err(JitFusionError::Avx512Unsupported("avx512vnni"))
+    );
+
+    let (bytes, len) = asm.encode_unsealed().unwrap();
+    assert_eq!(
+        &bytes[..len],
+        &[
+            0x62, 0xF2, 0x75, 0x48, 0x50, 0xC2,
+            0x62, 0x42, 0x7D, 0xC3, 0x50, 0xF8,
+            0x62, 0x82, 0xFD, 0x48, 0x55, 0xCC,
+            0x62, 0xF2, 0x7D, 0x48, 0x55, 0xE5,
+            0x62, 0xA2, 0x55, 0x40, 0x8D, 0xE6,
+            0x62, 0xD1, 0x7E, 0x48, 0x6F, 0x04, 0x24,
+            0x62, 0xD1, 0x7E, 0x48, 0x6F, 0x45, 0x00,
+            0x62, 0x11, 0x7D, 0x40, 0xF6, 0xFF,
+            0xC3,
+        ]
+    );
+
+    // Regression: `clear_lowest_bit_gpr32` on `Gpr::R12` (`rm=4` -> mandatory SIB 0x24) live W^X test!
+    let mut r12_asm = X64Assembler::new();
+    let frame = r12_asm.emit_win64_prologue(&[Gpr::R12], &[]);
+    r12_asm.mov_gpr64(Gpr::R12, Gpr::Rcx);
+    r12_asm.clear_lowest_bit_gpr32(Gpr::R12, Gpr::Rax);
+    r12_asm.mov_gpr64(Gpr::Rax, Gpr::R12);
+    r12_asm.emit_win64_epilogue(&frame);
+    let r12_exec = r12_asm.finalize().unwrap();
+    let r12_fn: unsafe extern "win64" fn(u64) -> u64 = unsafe { r12_exec.as_fn() };
+    assert_eq!(unsafe { r12_fn(0b1011_0100) }, 0b1011_0000);
+    assert_eq!(unsafe { r12_fn(0b0000_1000) }, 0);
+}

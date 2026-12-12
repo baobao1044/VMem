@@ -582,3 +582,172 @@ fn bench_out_of_l3_64mb_simd_for_vs_raw_avx2() {
         "================================================================================\n"
     );
 }
+
+#[test]
+fn test_bdi_simd_all_modes_null_pointers_and_avx2_scalar_parity() {
+    use crate::bdi_simd::{
+        bdi_decode_line_scalar, bdi_decode_page_fast, bdi_encode_line, bdi_encode_line_scalar,
+        bdi_encode_page_fast, bdi_nonzero_mask8, bdi_nonzero_mask8_scalar, bdi_read_u64_line,
+        BdiSimdMode, BDI_DIR_BYTES, BDI_LINE_BYTES, BDI_PAGE_BYTES,
+    };
+
+    let mut rng = Rng::new(0xBD15_2026_7777_8888);
+
+    // 1. Explicit test of the 0x7FF... pointer + NULL 0x0 blind-spot (`ZeroMask8Delta1` & `ZeroMask8Delta2`)
+    let ptr_base = 0x0000_7FF8_9ABC_1000u64;
+    let mut ptr_line1 = [0u8; BDI_LINE_BYTES];
+    let words1 = [
+        ptr_base,
+        0,
+        ptr_base + 32,
+        ptr_base - 48,
+        0,
+        ptr_base + 96,
+        0,
+        ptr_base + 16,
+    ];
+    for (k, &w) in words1.iter().enumerate() {
+        ptr_line1[k * 8..k * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(bdi_nonzero_mask8(&ptr_line1), 0b1010_1101);
+    assert_eq!(bdi_nonzero_mask8_scalar(&ptr_line1), 0b1010_1101);
+
+    let mut pay_avx = [0u8; BDI_LINE_BYTES];
+    let mut pay_scl = [0u8; BDI_LINE_BYTES];
+    let (m1, l1) = bdi_encode_line(&ptr_line1, &mut pay_avx);
+    let (m1s, l1s) = bdi_encode_line_scalar(&ptr_line1, &mut pay_scl);
+    assert_eq!((m1, l1), (BdiSimdMode::ZeroMask8Delta1, 20));
+    assert_eq!((m1, l1), (m1s, l1s));
+    assert_eq!(&pay_avx[..l1], &pay_scl[..l1s]);
+
+    let mut dec_avx = [0u8; BDI_LINE_BYTES];
+    let mut dec_scl = [0u8; BDI_LINE_BYTES];
+    crate::bdi_decode_line(m1, &pay_avx[..l1], &mut dec_avx);
+    bdi_decode_line_scalar(m1, &pay_avx[..l1], &mut dec_scl);
+    assert_eq!(dec_avx, ptr_line1);
+    assert_eq!(dec_scl, ptr_line1);
+    for (k, &w) in words1.iter().enumerate() {
+        assert_eq!(bdi_read_u64_line(m1, &pay_avx[..l1], k), w);
+    }
+
+    // `ZeroMask8Delta2` (+-16 KiB heap pointer offsets interleaved with NULLs)
+    let mut ptr_line2 = [0u8; BDI_LINE_BYTES];
+    let words2 = [
+        0,
+        ptr_base,
+        ptr_base + 12_000,
+        0,
+        ptr_base - 9_500,
+        ptr_base + 4_096,
+        0,
+        ptr_base + 28_000,
+    ];
+    for (k, &w) in words2.iter().enumerate() {
+        ptr_line2[k * 8..k * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    let (m2, l2) = bdi_encode_line(&ptr_line2, &mut pay_avx);
+    assert_eq!((m2, l2), (BdiSimdMode::ZeroMask8Delta2, 28));
+    crate::bdi_decode_line(m2, &pay_avx[..l2], &mut dec_avx);
+    assert_eq!(dec_avx, ptr_line2);
+
+    // 2. Full 4096-byte heterogeneous page roundtrip across all 8 modes (0..=7)
+    let mut page = [0u8; BDI_PAGE_BYTES];
+    for li in 0..64usize {
+        let dst = &mut page[li * 64..(li + 1) * 64];
+        match li % 8 {
+            0 => {} // Zero
+            1 => {
+                for k in 0..8 {
+                    dst[k * 8..k * 8 + 8].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+                }
+            }
+            2 => {
+                for k in 0..8 {
+                    dst[k * 8..k * 8 + 8]
+                        .copy_from_slice(&(1_000_000u64 + (k as u64) * 19).to_le_bytes());
+                }
+            }
+            3 => {
+                for j in 0..16 {
+                    dst[j * 4..j * 4 + 4]
+                        .copy_from_slice(&(500_000u32 + (j as u32) * 7).to_le_bytes());
+                }
+            }
+            4 => {
+                for k in 0..8 {
+                    dst[k * 8..k * 8 + 8]
+                        .copy_from_slice(&(9_000_000u64 + (k as u64) * 4_000).to_le_bytes());
+                }
+            }
+            5 => dst.copy_from_slice(&ptr_line1),
+            6 => dst.copy_from_slice(&ptr_line2),
+            _ => {
+                for k in 0..8 {
+                    dst[k * 8..k * 8 + 8].copy_from_slice(&rng.next_u64().to_le_bytes());
+                }
+            }
+        }
+    }
+
+    let mut enc_buf = [0u8; BDI_DIR_BYTES + BDI_PAGE_BYTES];
+    let enc_len = bdi_encode_page_fast(&page, &mut enc_buf).expect("heterogeneous page must compress");
+    assert!(enc_len < 2200, "expected < 2200 B compressed, got {enc_len}");
+    let mut dec_page = [0u8; BDI_PAGE_BYTES];
+    bdi_decode_page_fast(&enc_buf[..enc_len], &mut dec_page);
+    assert_eq!(dec_page, page);
+}
+
+#[test]
+fn test_for_slope_linear_trends_homomorphic_sum_and_zonemap() {
+    use crate::for_slope::SimdForSlopeArray;
+
+    let mut rng = Rng::new(0x5109_E202_6A00_1111);
+    let len = 256 * 12 + 73;
+    let mut data = Vec::with_capacity(len);
+
+    for i in 0..len {
+        let blk = i >> 8;
+        let in_b = i & 255;
+        let v = match blk % 4 {
+            // Exact step-monotonic timestamp (0-bit residual under slope!)
+            0 => 1_700_000_000u32 + ((in_b as u32) * 37),
+            // Noisy positive linear ramp (14-bit span -> 2-bit residual under slope!)
+            1 => 50_000u32 + (in_b as u32) * 53 + (rng.next_u32() & 3),
+            // Decreasing linear ramp (`slope_q8 < 0`) + 3-bit noise
+            2 => 900_000u32 - (in_b as u32) * 41 + (rng.next_u32() & 7),
+            // Flat random block (`slope_q8 == 0` should win or tie)
+            _ => 10_000u32 + (rng.next_u32() & 0x1F),
+        };
+        data.push(v);
+    }
+
+    let flat = SimdForArray::from_slice(&data);
+    let sloped = SimdForSlopeArray::from_slice(&data);
+
+    assert!(sloped.sloped_blocks() >= 9, "expected linear blocks to pick FOR+Slope");
+    assert!(
+        sloped.compressed_bytes() * 2 < flat.compressed_bytes(),
+        "FOR+Slope ({} B) must compress linear ramps >2x smaller than flat FOR ({} B)",
+        sloped.compressed_bytes(),
+        flat.compressed_bytes()
+    );
+
+    assert_eq!(sloped.to_vec(), data);
+    let mut dec_scl = vec![0u32; len];
+    sloped.decode_all_scalar(&mut dec_scl);
+    assert_eq!(dec_scl, data);
+
+    for i in 0..len {
+        assert_eq!(sloped.get(i), data[i], "get({i}) mismatch");
+    }
+
+    let exp_sum: u64 = data.iter().map(|&x| x as u64).sum();
+    assert_eq!(sloped.sum_u64(), exp_sum);
+    assert_eq!(sloped.sum_u64_scalar(), exp_sum);
+
+    for &thr in &[0u32, 10_010, 55_000, 895_000, 1_700_005_000, u32::MAX] {
+        let exp_ge = data.iter().filter(|&&x| x >= thr).count();
+        assert_eq!(sloped.count_ge(thr), exp_ge, "count_ge({thr}) AVX2 mismatch");
+        assert_eq!(sloped.count_ge_scalar(thr), exp_ge, "count_ge({thr}) scalar mismatch");
+    }
+}

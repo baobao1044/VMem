@@ -18,6 +18,7 @@ hyperram_win11 = { path = "../hyperram-win11" }
 midas_store = { path = "../midas-store" }
 delta_lz = { path = "../delta-lz" }
 nand_womv = { path = "../nand-womv" }
+vector_cdc = { path = "../vector-cdc" }
 
 [lints]
 workspace = true

@@ -118,6 +118,7 @@ extern "C" {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JitError {
     Avx2Unsupported,
+    Avx512Unsupported(&'static str),
     EmptyCodeBuffer,
     UnboundLabel(usize),
     RelocationOverflow,
@@ -134,6 +135,9 @@ impl fmt::Display for JitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Avx2Unsupported => write!(f, "CPU does not support AVX2 + POPCNT"),
+            Self::Avx512Unsupported(feat) => {
+                write!(f, "CPU does not support required AVX-512 EVEX feature ({feat})")
+            }
             Self::EmptyCodeBuffer => write!(f, "cannot allocate empty JIT code buffer"),
             Self::UnboundLabel(id) => write!(f, "unbound branch label #{id} in X64Assembler"),
             Self::RelocationOverflow => write!(f, "32-bit RIP/branch displacement overflow"),
@@ -318,6 +322,23 @@ impl ExecutableBuffer {
     pub unsafe fn as_fn<F: Copy>(&self) -> F {
         debug_assert_eq!(size_of::<F>(), size_of::<*const u8>());
         core::mem::transmute_copy(&self.ptr)
+    }
+
+    /// Casts a secondary entry point at `code_offset` inside the sealed `W^X` buffer to `F`.
+    ///
+    /// # Safety
+    /// Caller must ensure `code_offset < self.code_bytes_len` is a valid instruction boundary
+    /// matching function signature `F`.
+    #[inline]
+    pub unsafe fn as_fn_at_offset<F: Copy>(&self, code_offset: usize) -> F {
+        assert!(
+            code_offset < self.code_bytes_len,
+            "JIT entry offset {code_offset} >= code_bytes_len {}",
+            self.code_bytes_len
+        );
+        debug_assert_eq!(size_of::<F>(), size_of::<*const u8>());
+        let entry = unsafe { self.ptr.add(code_offset) };
+        core::mem::transmute_copy(&entry)
     }
 
     /// Allocated virtual memory page size in bytes (multiple of 4096).

@@ -8,33 +8,45 @@
 pub mod dequant;
 pub mod engram;
 pub mod gguf;
+pub mod iq_grids;
 pub mod opencl_llm;
 pub mod qwen4_driver;
+pub mod tokenizer;
 
 pub use dequant::{
-    bf16_to_f32, decode_iq4_nl_slice, decode_iq4_nl_slice_scalar, dequantize_gguf_bytes,
-    encode_f32, encode_iq4_nl, encode_q8_0, f16_to_f32, f32_to_f16,
-    stream_transcode_matrix_to_hypervram, KVALUES_IQ4NL,
+    bf16_to_f32, compress_bf16_dfloat11, compress_f32_exp_plane_lossless, decode_bf16_bytes_slice,
+    decode_f16_bytes_slice, decode_iq4_nl_slice, decode_iq4_nl_slice_scalar,
+    decompress_bf16_dfloat11, decompress_f32_exp_plane_lossless, dequantize_gguf_bytes,
+    e8m0_to_fp32_half, encode_f32, encode_iq4_nl, encode_mxfp4, encode_q8_0, encode_tq1_0,
+    encode_tq2_0, f16_to_f32, f32_to_bf16, f32_to_f16, quantize_f32_to_gguf_q8_1,
+    stream_transcode_matrix_to_hypervram, vec_dot_gguf_q8_1, vec_dot_q8_0_q8_1_kulisch_i64,
+    GgufQ8_1Block, KVALUES_IQ4NL,
 };
 pub use engram::{EngramAccelerator, EngramLookupMetrics, PleConfig};
 pub use gguf::{
-    estimate_q4_kv_compute_headroom_mib, open_gguf_shards, read_exact_at, solve_three_tier_split,
-    GgmlType, GgufBuilder, GgufFile, GgufTensorInfo, GgufValue, ThreeTierPlacementPlan,
-    DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
+    estimate_q4_kv_compute_headroom_mib, find_tensor_across_shards, open_gguf_shards,
+    read_exact_at, solve_knapsack_moe_placement, solve_three_tier_split,
+    solve_three_tier_split_with_options, GgmlType, GgufBuilder, GgufFile, GgufTensorInfo,
+    GgufValue, ThreeTierPlacementPlan, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
 pub use opencl_llm::{
-    bench_real_gguf_tensor_opencl, draft_suffix_continuation, synthesize_demo_moe_engram_gguf,
-    CpuFp32ReferenceLlm, GenerationReport, MoELlmConfig, OpenClLlmRuntime, OpenClMoELlm,
-    RealGgufTensorBenchReport, TieredLinearInt4,
+    bench_real_gguf_tensor_opencl, cpu_gemv_int4_kulisch_i64, draft_suffix_continuation,
+    synthesize_demo_moe_engram_gguf, CompressedTokenEmbedding, CpuFp32ReferenceLlm,
+    DeterministicKulischActivation, GenerationReport, MoELlmConfig, OpenClLlmRuntime,
+    OpenClMoELlm, RealGgufTensorBenchReport, TieredLinearInt4, TriEngineLinearInt4,
+    LLM_GRAPH_OPENCL_SOURCE,
 };
 pub use qwen4_driver::{
-    build_anti_belady_repack_override, classify_shard1_tier_ranges,
+    build_anti_belady_repack_override, build_anti_belady_tier2_override,
+    build_decode_lookahead_ple_window, classify_shard1_tier_ranges, decode_http_chunked_body,
     detect_supported_speculative_args, detect_supported_speculative_args_for_ncmoe,
-    ensure_linux_engram_shield_so, extract_openai_json_prompts, fadvise_dontneed_range,
-    parse_llama_cli_tps, parse_speculative_args_from_help, prewarm_cpu_resident_spans,
-    reclaim_gpu_only_pagecache, run_qwen4_with_vmem, serve_qwen4_with_vmem, Qwen4VmemRunReport,
-    TierByteRanges,
+    ensure_linux_engram_shield_so, extract_openai_json_prompts, extract_sse_delta_content,
+    fadvise_dontneed_range, is_cpu_repack_supported, parse_llama_cli_tps,
+    parse_speculative_args_from_help, prewarm_cpu_resident_spans, proxy_http_with_engram_prestage,
+    reclaim_gpu_only_pagecache, run_qwen4_with_vmem, select_optimal_mtp_draft_fanout,
+    serve_qwen4_with_vmem, Qwen4VmemRunReport, TierByteRanges,
 };
+pub use tokenizer::GgufBpeTokenizer;
 
 #[cfg(test)]
 mod tests {
@@ -448,5 +460,1518 @@ mod tests {
         let sp = parse_speculative_args_from_help(b13171_help, 4);
         assert!(!sp.iter().any(|a| a == "--draft-max"));
         assert!(sp.iter().any(|a| a == "--spec-type"));
+    }
+
+    #[test]
+    fn test_08_all_26_ggml_type_dequantizers_f16c_q8_1_dot_and_dfloat11_lossless() {
+        // 1. Hardware F16C `_mm256_cvtph_ps` vs software `f16_to_f32` exhaustive 63,488 finite + ±Inf parity
+        //    plus tail boundary lengths (`0`, `1`, `7`, `15`).
+        let mut all_f16_bytes = Vec::with_capacity(63_490 * 2);
+        let mut expected_f32 = Vec::with_capacity(63_490);
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 10) & 0x1F;
+            let mant = bits & 0x03FF;
+            if exp != 0x1F || mant == 0 {
+                all_f16_bytes.extend_from_slice(&bits.to_le_bytes());
+                expected_f32.push(f16_to_f32(bits));
+            }
+        }
+        let mut hw_f32 = vec![0.0f32; expected_f32.len()];
+        decode_f16_bytes_slice(&all_f16_bytes, &mut hw_f32);
+        for i in 0..expected_f32.len() {
+            assert_eq!(
+                hw_f32[i].to_bits(),
+                expected_f32[i].to_bits(),
+                "F16C mismatch at idx {i}"
+            );
+        }
+        for tail_len in [0usize, 1, 7, 15] {
+            let mut out_t = vec![0.0f32; tail_len];
+            decode_f16_bytes_slice(&all_f16_bytes[..tail_len * 2], &mut out_t);
+            assert_eq!(out_t, expected_f32[..tail_len]);
+            let mut out_bf = vec![0.0f32; tail_len];
+            decode_bf16_bytes_slice(&all_f16_bytes[..tail_len * 2], &mut out_bf);
+            for j in 0..tail_len {
+                let b16 = u16::from_le_bytes([all_f16_bytes[j * 2], all_f16_bytes[j * 2 + 1]]);
+                if !out_bf[j].is_nan() {
+                    assert_eq!(out_bf[j].to_bits(), bf16_to_f32(b16).to_bits());
+                }
+            }
+        }
+
+        // 2. Exact closed-form block verification across ALL 26 `GgmlType`s!
+        let d_half = f32_to_f16(0.5).to_le_bytes();
+        let m_half = f32_to_f16(-0.25).to_le_bytes();
+
+        // Q4_1 (20 B / 32): d=0.5, m=-0.25, q=0x32 -> lo=2 -> 0.75, hi=3 -> 1.25
+        let mut blk_q4_1 = [0u8; 20];
+        blk_q4_1[0..2].copy_from_slice(&d_half);
+        blk_q4_1[2..4].copy_from_slice(&m_half);
+        blk_q4_1[4..20].fill(0x32);
+        let mut o32 = [0.0f32; 32];
+        dequantize_gguf_bytes(GgmlType::Q4_1, &blk_q4_1, &mut o32).unwrap();
+        assert!((o32[0] - 0.75).abs() < 1e-6);
+        assert!((o32[16] - 1.25).abs() < 1e-6);
+
+        // Q5_0 (22 B / 32): d=0.5, qh=0xFFFF_FFFF (5th bit = 16), qs=0x10 -> lo=(0+16-16)*0.5=0.0, hi=(1+16-16)*0.5=0.5
+        let mut blk_q5_0 = [0u8; 22];
+        blk_q5_0[0..2].copy_from_slice(&d_half);
+        blk_q5_0[2..6].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        blk_q5_0[6..22].fill(0x10);
+        dequantize_gguf_bytes(GgmlType::Q5_0, &blk_q5_0, &mut o32).unwrap();
+        assert!((o32[0] - 0.0).abs() < 1e-6);
+        assert!((o32[16] - 0.5).abs() < 1e-6);
+
+        // Q5_1 (24 B / 32): d=0.5, m=-0.25, qh=0xFFFF_FFFF, qs=0x10 -> lo=16*0.5-0.25=7.75, hi=17*0.5-0.25=8.25
+        let mut blk_q5_1 = [0u8; 24];
+        blk_q5_1[0..2].copy_from_slice(&d_half);
+        blk_q5_1[2..4].copy_from_slice(&m_half);
+        blk_q5_1[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        blk_q5_1[8..24].fill(0x10);
+        dequantize_gguf_bytes(GgmlType::Q5_1, &blk_q5_1, &mut o32).unwrap();
+        assert!((o32[0] - 7.75).abs() < 1e-6);
+        assert!((o32[16] - 8.25).abs() < 1e-6);
+
+        // MXFP4 E2M1 + E8M0 (17 B / 32) roundtrip & exact grid check
+        let mut src32 = [0.0f32; 32];
+        for i in 0..32 {
+            src32[i] = ((i as f32) - 16.0) * 0.25;
+        }
+        let mxfp4_raw = encode_mxfp4(&src32);
+        dequantize_gguf_bytes(GgmlType::Mxfp4, &mxfp4_raw, &mut o32).unwrap();
+        assert!(cosine_similarity(&src32, &o32) > 0.990);
+
+        // Ternary 1.58-bit TQ1_0 (54 B / 256) & TQ2_0 (66 B / 256) exact {-0.5, 0.0, +0.5} roundtrip!
+        let mut tern256 = [0.0f32; 256];
+        for i in 0..256 {
+            tern256[i] = match i % 3 {
+                0 => -0.5,
+                1 => 0.0,
+                _ => 0.5,
+            };
+        }
+        let tq1_raw = encode_tq1_0(&tern256);
+        let tq2_raw = encode_tq2_0(&tern256);
+        let mut o256_a = [0.0f32; 256];
+        let mut o256_b = [0.0f32; 256];
+        dequantize_gguf_bytes(GgmlType::Tq1_0, &tq1_raw, &mut o256_a).unwrap();
+        dequantize_gguf_bytes(GgmlType::Tq2_0, &tq2_raw, &mut o256_b).unwrap();
+        assert_eq!(max_abs_error(&tern256, &o256_a), 0.0);
+        assert_eq!(max_abs_error(&tern256, &o256_b), 0.0);
+
+        // Exhaustive check across ALL 26 supported `GgmlType`s + `vec_dot_gguf_q8_1` accuracy!
+        let all_26 = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Bf16,
+            GgmlType::I32,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_0,
+            GgmlType::Mxfp4,
+            GgmlType::Iq4Nl,
+            GgmlType::Iq4Xs,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Tq1_0,
+            GgmlType::Tq2_0,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+        ];
+        let mut x256 = [0.0f32; 256];
+        for i in 0..256 {
+            x256[i] = ((i as f32) - 120.0) * 0.0125;
+        }
+        let x_q8_1 = quantize_f32_to_gguf_q8_1(&x256);
+
+        for &gt in &all_26 {
+            let (be, bb) = gt.block_geometry().expect("All 26 types must have geometry");
+            let n_blks = 256 / be;
+            let mut raw = vec![0x15u8; n_blks * bb];
+            // Place valid finite `f16` (`0.25`) scales in block headers/trailers so no NaN `f16` pattern occurs
+            let h025 = f32_to_f16(0.25).to_le_bytes();
+            let h0125 = f32_to_f16(0.125).to_le_bytes();
+            for b in 0..n_blks {
+                let s = &mut raw[b * bb..(b + 1) * bb];
+                match gt {
+                    GgmlType::F32 => {
+                        s.copy_from_slice(&0.5f32.to_le_bytes());
+                    }
+                    GgmlType::I32 => {
+                        s.copy_from_slice(&7i32.to_le_bytes());
+                    }
+                    GgmlType::F16 => {
+                        s.copy_from_slice(&h025);
+                    }
+                    GgmlType::Bf16 => {
+                        s.copy_from_slice(&f32_to_bf16(0.25).to_le_bytes());
+                    }
+                    GgmlType::Q2K => {
+                        s[80..82].copy_from_slice(&h025);
+                        s[82..84].copy_from_slice(&h0125);
+                    }
+                    GgmlType::Q3K => {
+                        s[108..110].copy_from_slice(&h025);
+                    }
+                    GgmlType::Q6K => {
+                        s[208..210].copy_from_slice(&h025);
+                    }
+                    GgmlType::Tq1_0 => {
+                        s.copy_from_slice(&tq1_raw);
+                    }
+                    GgmlType::Tq2_0 => {
+                        s.copy_from_slice(&tq2_raw);
+                    }
+                    GgmlType::Iq1S => {
+                        s[0..2].copy_from_slice(&h025);
+                        // Ensure 11-bit `IQ1S_GRID` index <= 2047 (`qh[h] & 7 <= 7` is always <= 2047!)
+                    }
+                    GgmlType::Iq1M => {
+                        // Zero out top exponent bits in `scales[0..4]` so reconstructed f16 scale is finite
+                        for sc in &mut s[48..56] {
+                            *sc = 0x24;
+                        }
+                    }
+                    GgmlType::Iq2S => {
+                        s[0..2].copy_from_slice(&h025);
+                    }
+                    GgmlType::Q4K | GgmlType::Q5K => {
+                        s[0..2].copy_from_slice(&h025);
+                        s[2..4].copy_from_slice(&h0125);
+                    }
+                    GgmlType::Q4_1 | GgmlType::Q5_1 => {
+                        s[0..2].copy_from_slice(&h025);
+                        s[2..4].copy_from_slice(&h0125);
+                    }
+                    GgmlType::Mxfp4 => {
+                        s[0] = 127;
+                    }
+                    _ => {
+                        s[0..2].copy_from_slice(&h025);
+                    }
+                }
+            }
+            let mut deq = [0.0f32; 256];
+            dequantize_gguf_bytes(gt, &raw, &mut deq).unwrap();
+            assert!(
+                deq.iter().all(|v| v.is_finite()),
+                "Non-finite output for {:?}",
+                gt
+            );
+
+            // Verify `vec_dot_gguf_q8_1` against BOTH exact `Q8_1`-dequantized `x` AND raw `FP32` `x256`!
+            let dot_q8 = vec_dot_gguf_q8_1(gt, &raw, &x_q8_1).unwrap();
+            let mut dot_q8_exact = 0.0f32;
+            let mut norm_w_sq = 0.0f32;
+            let mut norm_x_sq = 0.0f32;
+            for b in 0..8 {
+                let xb = &x_q8_1[b];
+                for j in 0..32 {
+                    let w = deq[b * 32 + j];
+                    let x_hat = (xb.qs[j] as f32) * xb.d;
+                    dot_q8_exact += w * x_hat;
+                    norm_w_sq += w * w;
+                    norm_x_sq += x256[b * 32 + j] * x256[b * 32 + j];
+                }
+            }
+            let dot_fp32_ref: f32 = deq.iter().zip(x256.iter()).map(|(&w, &x)| w * x).sum();
+            let exact_tol = 1e-4 * dot_q8_exact.abs().max(1.0);
+            assert!(
+                (dot_q8 - dot_q8_exact).abs() <= exact_tol,
+                "vec_dot_gguf_q8_1 kernel error for {:?}: got {dot_q8} vs exact Q8_1 {dot_q8_exact}",
+                gt
+            );
+            let denom = (norm_w_sq.sqrt() * norm_x_sq.sqrt()).max(1.0);
+            assert!(
+                (dot_q8 - dot_fp32_ref).abs() / denom < 0.01,
+                "vec_dot_gguf_q8_1 normalized error vs FP32 too high for {:?}: q8={dot_q8}, fp32={dot_fp32_ref}",
+                gt
+            );
+        }
+
+        // Error path checks: wrong byte length & unsupported Unknown(u32)
+        assert!(dequantize_gguf_bytes(GgmlType::Iq1S, &[0u8; 49], &mut o256_a).is_err());
+        assert!(dequantize_gguf_bytes(GgmlType::Unknown(999), &[0u8; 292], &mut o256_a).is_err());
+
+        // 3. Lossless `DFloat11` (~10.9 bpw) & `DF32` Exponent-Plane Roundtrip (including empty, subnormals, Inf, NaN)
+        let mut bf16_weights = Vec::with_capacity(4096);
+        let mut f32_weights = Vec::with_capacity(4096);
+        for i in 0..4090 {
+            let v = (((i * 73 + 19) % 1021) as f32 - 510.0) * 0.00095;
+            bf16_weights.push(f32_to_bf16(v));
+            f32_weights.push(v);
+        }
+        // Edge-case IEEE-754 values: +0, -0, subnormal, +Inf, -Inf, quiet NaN
+        for special in [
+            0.0f32,
+            -0.0f32,
+            f32::from_bits(0x0000_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7FC0_1234),
+        ] {
+            bf16_weights.push((special.to_bits() >> 16) as u16);
+            f32_weights.push(special);
+        }
+
+        let df11 = compress_bf16_dfloat11(&bf16_weights);
+        let bpw = (df11.len() as f64 * 8.0) / (bf16_weights.len() as f64);
+        assert!(bpw < 11.3, "Expected DFloat11 < 11.3 bpw, got {bpw:.2}");
+        let mut rt_bf16 = vec![0u16; bf16_weights.len()];
+        decompress_bf16_dfloat11(&df11, &mut rt_bf16).unwrap();
+        assert_eq!(rt_bf16, bf16_weights, "DFloat11 must be 100% bit-exact");
+
+        let df32 = compress_f32_exp_plane_lossless(&f32_weights);
+        let mut rt_f32 = vec![0.0f32; f32_weights.len()];
+        decompress_f32_exp_plane_lossless(&df32, &mut rt_f32).unwrap();
+        for i in 0..f32_weights.len() {
+            assert_eq!(rt_f32[i].to_bits(), f32_weights[i].to_bits());
+        }
+
+        // Empty slice & corrupt header error paths
+        let empty_df11 = compress_bf16_dfloat11(&[]);
+        let mut empty_out: [u16; 0] = [];
+        decompress_bf16_dfloat11(&empty_df11, &mut empty_out).unwrap();
+        assert!(decompress_bf16_dfloat11(b"BAD!", &mut rt_bf16).is_err());
+    }
+
+    #[test]
+    fn test_09_engram_s3fifo_72b_no_page_amplification_warm2bit_and_pagecache_prestager() {
+        // Build a 128-dim IQ4_NL PLE Engram GGUF (`128 / 32 * 18 = 72 bytes/row`, matching Qwen4-35B-A3B!)
+        let guard = temp_gguf_path("engram_72b_s3fifo");
+        let ple_dim = 128usize;
+        let rows = 32_768usize;
+        let mut rng = 0x55AA_1234_99FF_0011u64;
+        let mut raw_f32 = Vec::with_capacity(rows * ple_dim);
+        for _ in 0..(rows * ple_dim) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            raw_f32.push((((rng & 0xFFFF) as f32) / 32768.0 - 1.0) * 0.05);
+        }
+        let mut b = GgufBuilder::new();
+        b.add_str("general.architecture", "qwen4exp");
+        b.add_u32("qwen4exp.ple.ngram_size", 3);
+        b.add_u32("qwen4exp.ple.heads_per_ngram", 2);
+        b.add_tensor(
+            "per_layer_token_embd.weight",
+            vec![ple_dim as u64, rows as u64],
+            GgmlType::Iq4Nl,
+            encode_iq4_nl(&raw_f32),
+        );
+        b.write_to_file(&guard.0).unwrap();
+        let gguf = GgufFile::open(&guard.0).unwrap();
+        let eng_info = gguf.tensor("per_layer_token_embd.weight").unwrap();
+
+        // 1. Prove ZERO 4,096 B page amplification on isolated 72 B row misses!
+        let mut acc = EngramAccelerator::new(core::slice::from_ref(&gguf), eng_info, 32, 0).unwrap();
+        assert_eq!(acc.row_bytes, 72);
+        assert!((acc.row_density_vs_4k_page() - (4096.0 / 72.0)).abs() < 1e-6);
+        acc.coalesce_gap_bytes = 0;
+
+        let toks = [11u32, 29, 53];
+        let (ref_v, _) = acc.lookup_batch_naive_serial(&gguf, &toks).unwrap();
+        let (cold_v, m_cold) = acc.lookup_batch_accelerated(&gguf, &toks, 4).unwrap();
+        assert_eq!(max_abs_error(&ref_v, &cold_v), 0.0);
+        // Every isolated 72 B miss reads `72 B` (unless two rows happen to be literally adjacent), NEVER `4,096 B`!
+        assert_eq!(
+            m_cold.physical_bytes_read,
+            m_cold.unique_rows_requested * 72,
+            "Expected exact 72 B/row reads without 4 KiB page inflation"
+        );
+
+        // 2. S3-FIFO + TinyLFU Scan-Resistance Proof:
+        //    Touch `toks` a second time so its rows get `freq >= 1` in Small, then flood with `200` one-hit-wonder
+        //    tokens (`>> max_hot_rows = 32`); when Small evicts, `toks` promotes to `Main` while one-hit scan
+        //    rows are evicted to Ghost without polluting `Main`!
+        let _ = acc.lookup_batch_accelerated(&gguf, &toks, 4).unwrap();
+        for scan_chunk in 0..25u32 {
+            let scan_toks = [
+                1000 + scan_chunk * 7,
+                2000 + scan_chunk * 11,
+                3000 + scan_chunk * 13,
+            ];
+            let _ = acc.lookup_batch_accelerated(&gguf, &scan_toks, 2).unwrap();
+        }
+        let (after_scan_v, m_after_scan) = acc.lookup_batch_accelerated(&gguf, &toks, 4).unwrap();
+        assert_eq!(max_abs_error(&ref_v, &after_scan_v), 0.0);
+        assert_eq!(
+            m_after_scan.hot_cache_hits, m_after_scan.unique_rows_requested,
+            "S3-FIFO Main queue must protect hot 72 B rows from one-hit-wonder scan floods!"
+        );
+
+        // 3. Optional 2-Bit Warm Eviction Tier (`36 B/row`) Hit Proof
+        let mut acc_warm =
+            EngramAccelerator::new(core::slice::from_ref(&gguf), eng_info, 8, 0).unwrap();
+        acc_warm.enable_warm_2bit_compression(512);
+        let _ = acc_warm.lookup_batch_accelerated(&gguf, &toks, 2).unwrap();
+        // Force eviction from tiny 8-row hot slab into 512-row 2-bit warm slab
+        for k in 0..16u32 {
+            let push_toks = [500 + k * 3, 600 + k * 5];
+            let _ = acc_warm.lookup_batch_accelerated(&gguf, &push_toks, 2).unwrap();
+        }
+        let (warm_v, m_w2) = acc_warm.lookup_batch_accelerated(&gguf, &toks, 2).unwrap();
+        assert_eq!(m_w2.coalesced_io_syscalls, 0, "Evicted rows must hit in 2-bit warm slab with 0 disk I/O");
+        assert!(cosine_similarity(&ref_v, &warm_v) > 0.90);
+
+        // 4. Zero-RAM OS PageCache Pre-Stager (`prestage_os_pagecache_only`) including 4 KiB straddling rows
+        assert_eq!(acc.prestage_os_pagecache_only(&gguf, &[], 4).unwrap(), 0);
+        let long_toks: Vec<u32> = (0..128u32).map(|i| i * 17 + 3).collect();
+        let touched_pages = acc.prestage_os_pagecache_only(&gguf, &long_toks, 8).unwrap();
+        assert!(touched_pages > 0);
+    }
+
+    #[test]
+    fn test_10_mtp_coupled_solver_knapsack_iq4xs_tier2_override_and_bpe_sse_lookahead() {
+        let guard = temp_gguf_path("mtp_knapsack");
+        synthesize_demo_moe_engram_gguf(&guard.0, 128, 1, 2, 64).unwrap();
+        let mut fake = GgufFile::open(&guard.0).unwrap();
+        let mib = 1024 * 1024u64;
+
+        // 1. `Iq4Xs` supports `CPU_REPACK`; `Iq2Xxs` / `Iq2S` / `Tq1_0` fall back to `=CPU` via `build_anti_belady_tier2_override`
+        assert!(is_cpu_repack_supported(GgmlType::Iq4Xs));
+        fake.tensors = (0..3usize)
+            .map(|b| GgufTensorInfo {
+                name: format!("blk.{b}.ffn_gate_exps.weight"),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Iq4Xs,
+                rel_offset: (b as u64) * 200 * mib,
+                abs_offset: 4096 + (b as u64) * 200 * mib,
+                byte_len: 200 * mib,
+            })
+            .collect();
+        let (ot_iq4xs, _, k_iq4xs) =
+            build_anti_belady_repack_override(&fake, 3, 700.0).expect("IQ4_XS must support CPU_REPACK");
+        assert_eq!(k_iq4xs, 2);
+        assert_eq!(ot_iq4xs, "^blk\\.(0|1)\\..*_exps\\.=CPU_REPACK");
+
+        for non_repack_ty in [GgmlType::Iq2Xxs, GgmlType::Iq2S, GgmlType::Tq1_0] {
+            fake.tensors[0].ggml_type = non_repack_ty;
+            assert!(build_anti_belady_repack_override(&fake, 3, 700.0).is_none());
+            let (ot_cpu_fb, _, k_fb) = build_anti_belady_tier2_override(&fake, 3, 700.0)
+                .expect("Tier-2 override must emit =CPU fallback on non-repackable quants");
+            assert_eq!(k_fb, 2);
+            assert_eq!(ot_cpu_fb, "^blk\\.(0|1)\\..*_exps\\.=CPU");
+        }
+
+        // 2. 0-1 Knapsack heterogeneous MoE placement vs prefix `-ncmoe`:
+        //    Blocks `[500, 200, 500, 200]` MiB with `450` MiB VRAM budget:
+        //    - Contiguous prefix `-ncmoe` can only keep `blk.3` (`200` MiB) on GPU (`ncmoe = 3`).
+        //    - 0-1 Knapsack keeps BOTH `blk.1` (`200`) + `blk.3` (`200`) = `400` MiB on GPU (`+200` MiB extra VRAM)!
+        let sizes = [500 * mib, 200 * mib, 500 * mib, 200 * mib];
+        let mut fake_knap = GgufFile::open(&guard.0).unwrap();
+        fake_knap.metadata.insert(
+            "qwen4exp.block_count".to_string(),
+            GgufValue::U64(4),
+        );
+        fake_knap.tensors = sizes
+            .iter()
+            .enumerate()
+            .map(|(b, &sz)| GgufTensorInfo {
+                name: format!("blk.{b}.ffn_gate_exps.weight"),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Q4K,
+                rel_offset: (b as u64) * 512 * mib,
+                abs_offset: 4096 + (b as u64) * 512 * mib,
+                byte_len: sz,
+            })
+            .collect();
+        fake_knap.file_size = 2048 * mib;
+
+        let plan_knap =
+            solve_three_tier_split_with_options(core::slice::from_ref(&fake_knap), 450.0, 0.0, 2000.0, false);
+        assert_eq!(plan_knap.recommended_ncmoe, 3);
+        assert_eq!(
+            plan_knap.knapsack_cpu_moe_override.as_deref(),
+            Some("^blk\\.(0|2)\\..*_exps\\.=CPU")
+        );
+        assert!((plan_knap.knapsack_extra_vram_moe_mib - 200.0).abs() < 1e-5);
+
+        // 3. Coupled MTP (`blk.40` = `90 MiB` non-MoE + `364 MiB` MoE = `454 MiB`) OOM-prevention solver:
+        let mut fake_mtp = GgufFile::open(&guard.0).unwrap();
+        fake_mtp
+            .metadata
+            .insert("qwen4exp.block_count".to_string(), GgufValue::U64(40));
+        let mut mtp_tensors = Vec::new();
+        for b in 0..40usize {
+            mtp_tensors.push(GgufTensorInfo {
+                name: format!("blk.{b}.ffn_gate_exps.weight"),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Q4K,
+                rel_offset: 0,
+                abs_offset: 4096,
+                byte_len: 400 * mib,
+            });
+        }
+        // Extra MTP head `blk.40` (with `.eh_proj.` marker matching real Qwen4-35B-A3B GGUF):
+        // 90 MiB non-MoE (`eh_proj` + `attn_q`) + 364 MiB routed MoE = 454 MiB
+        mtp_tensors.push(GgufTensorInfo {
+            name: "blk.40.eh_proj.weight".to_string(),
+            dims: vec![1024, 1024],
+            ggml_type: GgmlType::Q8_0,
+            rel_offset: 0,
+            abs_offset: 4096,
+            byte_len: 10 * mib,
+        });
+        mtp_tensors.push(GgufTensorInfo {
+            name: "blk.40.attn_q.weight".to_string(),
+            dims: vec![1024, 1024],
+            ggml_type: GgmlType::Q8_0,
+            rel_offset: 0,
+            abs_offset: 4096,
+            byte_len: 80 * mib,
+        });
+        mtp_tensors.push(GgufTensorInfo {
+            name: "blk.40.ffn_gate_exps.weight".to_string(),
+            dims: vec![1024, 1024],
+            ggml_type: GgmlType::Q4K,
+            rel_offset: 0,
+            abs_offset: 4096,
+            byte_len: 364 * mib,
+        });
+        fake_mtp.tensors = mtp_tensors;
+        fake_mtp.file_size = 17_000 * mib;
+
+        // With 12,150 MiB VRAM budget (`0` headroom):
+        // - Without MTP (`include_mtp = false`): `blk.40` skipped -> 30 x 400 = 12,000 MiB fits (`ncmoe = 10`).
+        // - With MTP (`include_mtp = true`): `blk.40` active non-MoE (`90 MiB`) leaves `12,060 MiB` for MoE!
+        //   Pinning `blk.40` MoE (`364 MiB`, `Q4_K`) to CPU via `^blk\.40\..*_exps\.=CPU_REPACK` keeps all 30 main MoE blocks
+        //   (`12,000 <= 12,060 MiB`) on GPU WITHOUT CUDA OOM!
+        let p_no_mtp =
+            solve_three_tier_split_with_options(core::slice::from_ref(&fake_mtp), 12_150.0, 0.0, 12_000.0, false);
+        let p_with_mtp =
+            solve_three_tier_split_with_options(core::slice::from_ref(&fake_mtp), 12_150.0, 0.0, 12_000.0, true);
+        assert_eq!(p_no_mtp.recommended_ncmoe, 10);
+        assert!(p_with_mtp.mtp_head_included);
+        assert_eq!(
+            p_with_mtp.mtp_cpu_moe_override.as_deref(),
+            Some("^blk\\.40\\..*_exps\\.=CPU_REPACK")
+        );
+        assert!(p_with_mtp.fits_without_oom);
+
+        // 4. Analytical Sparse-MoE MTP draft fanout breakeven selector & `--spec-type draft-mtp` CLI parser
+        let b_all_gpu = select_optimal_mtp_draft_fanout(256, 8, 0, 40, 0.78);
+        let b_heavy_cpu = select_optimal_mtp_draft_fanout(256, 8, 28, 40, 0.78);
+        assert!((1..=3).contains(&b_all_gpu) && (1..=3).contains(&b_heavy_cpu));
+        assert!(
+            b_all_gpu >= b_heavy_cpu,
+            "Higher GPU MoE residency should allow >= draft fanout ({b_all_gpu} vs {b_heavy_cpu})"
+        );
+        let mtp_help = "\
+  --spec-type none,draft-mtp,ngram-simple,ngram-mod\n\
+  --spec-draft-n-max N  max draft tokens\n\
+  --spec-draft-n-min N  min draft tokens\n";
+        let mtp_args = parse_speculative_args_from_help(mtp_help, 2);
+        assert_eq!(
+            mtp_args,
+            vec!["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-n-min", "1"]
+        );
+
+        // 5. Embedded GGUF BPE Tokenizer + SSE delta parser + decode-time lookahead window
+        let demo_gguf = GgufFile::open(&guard.0).unwrap();
+        let bpe = GgufBpeTokenizer::from_gguf(&demo_gguf).expect("Demo GGUF embeds BPE tokenizer");
+        assert_eq!(bpe.encode("", true), Vec::<u32>::new());
+        let ids = bpe.encode("<|im_start|>hello<|im_end|>", true);
+        assert_eq!(ids.first().copied(), Some(1));
+        assert_eq!(ids.last().copied(), Some(2));
+        let decoded = bpe.decode(&ids);
+        assert_eq!(decoded, "<|im_start|>hello<|im_end|>");
+
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"VMem!\\n\"}}]}\n\ndata: [DONE]\n";
+        assert_eq!(extract_sse_delta_content(sse), "Hello VMem!\n");
+
+        let mut uni = std::collections::HashMap::new();
+        uni.insert(9u32, vec![13u32, 21u32]);
+        let mut bi = std::collections::HashMap::new();
+        bi.insert((5u32, 9u32), vec![13u32]);
+        let win = build_decode_lookahead_ple_window(&[2, 5, 9, 13, 2, 5], 9, &uni, &bi, 248_044);
+        assert!(win.contains(&13) && win.contains(&21));
+    }
+
+    #[test]
+    fn test_11_on_device_graph_multi_arch_shexp_qknorm_tri_engine_and_kulisch_determinism() {
+        // 1. Multi-Shard (`shard1` + `shard2`) + Hybrid Dense (Layer 0, separate `attn_gate`) &
+        //    Sparse MoE + Shared Expert `_shexp` + `ffn_gate_inp_shexp` (Layer 1, per-head interleaved
+        //    `2 * q_dim` `attn_q` gate) + QK-RMSNorm + Dynamic `rope.freq_base = 500_000.0` + Tied `output.weight`!
+        let pid = std::process::id();
+        let sh1_path = TempFileGuard(
+            std::env::temp_dir().join(format!("vmem_v5_hybrid_{pid}-00001-of-00002.gguf")),
+        );
+        let sh2_path = TempFileGuard(
+            std::env::temp_dir().join(format!("vmem_v5_hybrid_{pid}-00002-of-00002.gguf")),
+        );
+
+        let d_model = 128usize;
+        let n_q_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 64usize;
+        let q_dim = n_q_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let ffn_dim = 128usize;
+        let shexp_dim = 64usize;
+        let n_experts = 4usize;
+        let vocab_size = 64usize;
+
+        let mut rng = 0x2026_0505_CAFE_BEEFu64;
+        let mut gen_v = |n: usize, sc: f32| -> Vec<f32> {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                v.push((((rng & 0xFFFF) as f32) / 32768.0 - 1.0) * sc);
+            }
+            v
+        };
+
+        let mut b1 = GgufBuilder::new();
+        b1.add_str("general.architecture", "qwen3next");
+        b1.add_u32("qwen3next.block_count", 2);
+        b1.add_u32("qwen3next.embedding_length", d_model as u32);
+        b1.add_u32("qwen3next.attention.head_count", n_q_heads as u32);
+        b1.add_u32("qwen3next.attention.head_count_kv", n_kv_heads as u32);
+        b1.add_u32("qwen3next.attention.key_length", head_dim as u32);
+        b1.add_u32("qwen3next.expert_feed_forward_length", ffn_dim as u32);
+        b1.add_u32("qwen3next.expert_shared_feed_forward_length", shexp_dim as u32);
+        b1.add_u32("qwen3next.expert_count", n_experts as u32);
+        b1.add_u32("qwen3next.expert_used_count", 2);
+        b1.add_f32("qwen3next.rope.freq_base", 500_000.0);
+        b1.add_f32("qwen3next.attention.layer_norm_rms_epsilon", 1e-6);
+
+        b1.add_tensor(
+            "token_embd.weight",
+            vec![d_model as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            encode_q8_0(&gen_v(vocab_size * d_model, 0.25)),
+        );
+        let qn0: Vec<f32> = (0..head_dim).map(|i| 0.42 + 0.06 * ((i % 5) as f32)).collect();
+        let kn0: Vec<f32> = (0..head_dim).map(|i| 0.45 + 0.05 * ((i % 4) as f32)).collect();
+        // Layer 0 in Shard 1: Pure Dense FFN + Separate `attn_gate` + 1D `[head_dim]` QK-RMSNorm
+        b1.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&vec![1.05; d_model]));
+        b1.add_tensor("blk.0.attn_q_norm.weight", vec![head_dim as u64], GgmlType::F32, encode_f32(&qn0));
+        b1.add_tensor("blk.0.attn_k_norm.weight", vec![head_dim as u64], GgmlType::F32, encode_f32(&kn0));
+        b1.add_tensor("blk.0.attn_q.weight", vec![d_model as u64, q_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(q_dim * d_model, 0.09)));
+        b1.add_tensor("blk.0.attn_gate.weight", vec![d_model as u64, q_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(q_dim * d_model, 0.12)));
+        b1.add_tensor("blk.0.attn_k.weight", vec![d_model as u64, kv_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(kv_dim * d_model, 0.09)));
+        b1.add_tensor("blk.0.attn_v.weight", vec![d_model as u64, kv_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(kv_dim * d_model, 0.09)));
+        b1.add_tensor("blk.0.attn_output.weight", vec![q_dim as u64, d_model as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(d_model * q_dim, 0.08)));
+        b1.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&vec![1.0; d_model]));
+        b1.add_tensor("blk.0.ffn_gate.weight", vec![d_model as u64, ffn_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(ffn_dim * d_model, 0.08)));
+        b1.add_tensor("blk.0.ffn_up.weight", vec![d_model as u64, ffn_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(ffn_dim * d_model, 0.08)));
+        b1.add_tensor("blk.0.ffn_down.weight", vec![ffn_dim as u64, d_model as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(d_model * ffn_dim, 0.08)));
+        b1.write_to_file(&sh1_path.0).unwrap();
+
+        // Layer 1 + `output_norm` in Shard 2 (note: `output.weight` omitted to test tied `token_embd.weight`!):
+        // Per-head interleaved `2 * q_dim` `attn_q` gate + QK-RMSNorm + Sparse MoE + `_shexp` + `ffn_gate_inp_shexp`!
+        let qn1: Vec<f32> = (0..head_dim).map(|i| 0.48 + 0.04 * ((i % 7) as f32)).collect();
+        let kn1: Vec<f32> = (0..head_dim).map(|i| 0.44 + 0.05 * ((i % 6) as f32)).collect();
+        let mut b2 = GgufBuilder::new();
+        b2.add_str("general.architecture", "qwen3next");
+        b2.add_tensor("blk.1.attn_norm.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&vec![0.98; d_model]));
+        b2.add_tensor("blk.1.attn_q_norm.weight", vec![head_dim as u64], GgmlType::F32, encode_f32(&qn1));
+        b2.add_tensor("blk.1.attn_k_norm.weight", vec![head_dim as u64], GgmlType::F32, encode_f32(&kn1));
+        b2.add_tensor("blk.1.attn_q.weight", vec![d_model as u64, (2 * q_dim) as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(2 * q_dim * d_model, 0.09)));
+        b2.add_tensor("blk.1.attn_k.weight", vec![d_model as u64, kv_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(kv_dim * d_model, 0.09)));
+        b2.add_tensor("blk.1.attn_v.weight", vec![d_model as u64, kv_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(kv_dim * d_model, 0.09)));
+        b2.add_tensor("blk.1.attn_output.weight", vec![q_dim as u64, d_model as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(d_model * q_dim, 0.08)));
+        b2.add_tensor("blk.1.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&vec![1.01; d_model]));
+        let mut router1 = gen_v(n_experts * d_model, 0.12);
+        for e in 0..n_experts {
+            for c in 0..16 {
+                router1[e * d_model + e * 16 + c] += 1.0;
+            }
+        }
+        b2.add_tensor("blk.1.ffn_gate_inp.weight", vec![d_model as u64, n_experts as u64], GgmlType::F32, encode_f32(&router1));
+        b2.add_tensor("blk.1.ffn_gate_exps.weight", vec![d_model as u64, ffn_dim as u64, n_experts as u64], GgmlType::Iq4Nl, encode_iq4_nl(&gen_v(n_experts * ffn_dim * d_model, 0.08)));
+        b2.add_tensor("blk.1.ffn_up_exps.weight", vec![d_model as u64, ffn_dim as u64, n_experts as u64], GgmlType::Iq4Nl, encode_iq4_nl(&gen_v(n_experts * ffn_dim * d_model, 0.08)));
+        b2.add_tensor("blk.1.ffn_down_exps.weight", vec![ffn_dim as u64, d_model as u64, n_experts as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(n_experts * d_model * ffn_dim, 0.08)));
+        b2.add_tensor("blk.1.ffn_gate_shexp.weight", vec![d_model as u64, shexp_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(shexp_dim * d_model, 0.09)));
+        b2.add_tensor("blk.1.ffn_up_shexp.weight", vec![d_model as u64, shexp_dim as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(shexp_dim * d_model, 0.09)));
+        b2.add_tensor("blk.1.ffn_down_shexp.weight", vec![shexp_dim as u64, d_model as u64], GgmlType::Q8_0, encode_q8_0(&gen_v(d_model * shexp_dim, 0.08)));
+        b2.add_tensor("blk.1.ffn_gate_inp_shexp.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&gen_v(d_model, 0.25)));
+        b2.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, encode_f32(&vec![1.0; d_model]));
+        b2.write_to_file(&sh2_path.0).unwrap();
+
+        let shards = open_gguf_shards(&sh1_path.0).unwrap();
+        assert_eq!(shards.len(), 2);
+
+        let prompt = [3u32, 11, 19, 27, 35];
+        let mut ref_hybrid = CpuFp32ReferenceLlm::load_shards(&shards).unwrap();
+        let ref_logits = ref_hybrid.forward_sequence_shards(&shards, &prompt).unwrap();
+
+        let mut cpu_hybrid = OpenClMoELlm::load_shards(&shards, None, 0).unwrap();
+        assert!(cpu_hybrid.cfg.has_shared_expert);
+        assert!(cpu_hybrid.cfg.has_qkv_gate);
+        assert!(cpu_hybrid.cfg.has_qk_norm);
+        assert!(cpu_hybrid.compressed_token_embd_bytes() < cpu_hybrid.fp32_equiv_token_embd_bytes());
+        let cpu_rep0 = cpu_hybrid.generate_greedy_shards(&shards, &prompt, 0).unwrap();
+        assert!(
+            cosine_similarity(&cpu_rep0.last_logits, &ref_logits) > 0.990,
+            "CPU multi-arch hybrid cosine {} <= 0.990",
+            cosine_similarity(&cpu_rep0.last_logits, &ref_logits)
+        );
+        let cpu_gen6 = cpu_hybrid.generate_greedy_shards(&shards, &prompt, 6).unwrap();
+
+        let gpus = list_opencl_gpus();
+        for gpu in &gpus {
+            let mut gpu_hybrid = OpenClMoELlm::load_shards(&shards, Some(gpu), 0).unwrap();
+            // Layer 0 is Dense (`0` MoE buffers), Layer 1 is MoE (`3` contiguous slab buffers!)
+            assert_eq!(gpu_hybrid.gpu_expert_cl_mem_count(), 3);
+            assert_eq!(gpu_hybrid.host_kv_ram_bytes(), 0, "GPU KV-cache must NOT duplicate KV in Host RAM!");
+
+            let gpu_rep0 = gpu_hybrid.generate_greedy_shards(&shards, &prompt, 0).unwrap();
+            let cos_vs_ref = cosine_similarity(&gpu_rep0.last_logits, &ref_logits);
+            let cos_vs_cpu = cosine_similarity(&gpu_rep0.last_logits, &cpu_rep0.last_logits);
+            assert!(cos_vs_ref > 0.990, "GPU `{}` hybrid cos vs FP32 = {cos_vs_ref}", gpu.device_name);
+            assert!(cos_vs_cpu > 0.9998, "GPU `{}` hybrid cos vs CPU = {cos_vs_cpu}", gpu.device_name);
+
+            // Prove ZERO KV DMA writes and SINGLE 4-byte (`1` u32) blocking PCIe readback per intermediate decode token!
+            let gpu_gen6 = gpu_hybrid.generate_greedy_shards(&shards, &prompt, 6).unwrap();
+            assert_eq!(gpu_gen6.generated_tokens, cpu_gen6.generated_tokens);
+            assert_eq!(gpu_hybrid.last_gpu_kv_dma_writes, 0);
+            assert_eq!(gpu_hybrid.last_gpu_blocking_readbacks, 1);
+            assert_eq!(gpu_hybrid.last_gpu_readback_bytes, 4);
+
+            // Prove pure on-GPU `kv_copy_grow_kernel` (> 256 tokens grows capacity 256 -> 512 with 0 Host RAM!)
+            let long_prompt: Vec<u32> = (0..264u32).map(|i| (i * 7 + 1) % 64).collect();
+            let rep_long = gpu_hybrid.generate_greedy_shards(&shards, &long_prompt, 2).unwrap();
+            assert_eq!(rep_long.generated_tokens.len(), 2);
+            assert_eq!(gpu_hybrid.host_kv_ram_bytes(), 0);
+
+            // Dynamic SwiGLU gate-threshold sparsity execution
+            gpu_hybrid.set_swiglu_gate_threshold(0.02);
+            let rep_sparse = gpu_hybrid.generate_greedy_shards(&shards, &prompt, 0).unwrap();
+            assert!(cosine_similarity(&rep_sparse.last_logits, &gpu_rep0.last_logits) > 0.985);
+        }
+
+        // 2. Tri-Engine (`dGPU + iGPU + CPU`) Simultaneous Execution & 0-ULP Cross-Vendor Kulisch `i64` Determinism!
+        let m = 128usize;
+        let k = 256usize;
+        let w_f32 = gen_v(m * k, 0.45);
+        let x_f32 = gen_v(k, 0.80);
+        let w_q4 = hyperram_vram::Group32Int4Tensor::quantize(&w_f32, k);
+        let mut y_cpu_ref = vec![0.0f32; m];
+        let cpu_lin = TieredLinearInt4::from_q4(None, w_q4.clone(), m, k, true).unwrap();
+        cpu_lin.forward(None, &x_f32, &mut y_cpu_ref).unwrap();
+
+        let mut y_cpu_kulisch = vec![0.0f32; m];
+        cpu_lin
+            .forward_deterministic_kulisch(None, &x_f32, &mut y_cpu_kulisch)
+            .unwrap();
+        assert!(cosine_similarity(&y_cpu_kulisch, &y_cpu_ref) > 0.9995);
+
+        for gpu in &gpus {
+            let mut rt = OpenClLlmRuntime::new(gpu, m.max(k)).unwrap();
+            let gpu_lin = TieredLinearInt4::from_q4(Some(&rt), w_q4.clone(), m, k, false).unwrap();
+            let mut y_gpu_kulisch = vec![0.0f32; m];
+            gpu_lin
+                .forward_deterministic_kulisch(Some(&mut rt), &x_f32, &mut y_gpu_kulisch)
+                .unwrap();
+
+            // 0-ULP BIT-FOR-BIT IDENTITY across CPU AVX2, AMD Radeon 520, and Intel UHD 620!
+            for r in 0..m {
+                assert_eq!(
+                    y_gpu_kulisch[r].to_bits(),
+                    y_cpu_kulisch[r].to_bits(),
+                    "0-ULP Kulisch determinism violated on `{}` at row {r}: gpu={} vs cpu={}",
+                    gpu.device_name,
+                    y_gpu_kulisch[r],
+                    y_cpu_kulisch[r]
+                );
+            }
+        }
+
+        if gpus.len() >= 2 {
+            let mut dgpu_rt = OpenClLlmRuntime::new(&gpus[0], m.max(k)).unwrap();
+            let mut igpu_rt = OpenClLlmRuntime::new(&gpus[1], m.max(k)).unwrap();
+            let tri = TriEngineLinearInt4::from_q4_partitioned(
+                &w_q4,
+                m,
+                k,
+                Some(&dgpu_rt),
+                Some(&igpu_rt),
+                0.50,
+                0.25,
+            )
+            .unwrap();
+            assert!(tri.m_dgpu > 0 && tri.m_igpu > 0 && tri.m_cpu > 0);
+            let mut y_tri = vec![0.0f32; m];
+            tri.forward(Some(&mut dgpu_rt), Some(&mut igpu_rt), &x_f32, &mut y_tri)
+                .unwrap();
+            assert!(cosine_similarity(&y_tri, &y_cpu_ref) > 0.9999);
+
+            // Full Tri-Engine LLM (`blk.0` CPU + `blk.1` iGPU UMA 3-Slab + Attention/LM-Head dGPU VRAM)!
+            let guard_tri = temp_gguf_path("tri_engine_llm");
+            synthesize_demo_moe_engram_gguf(&guard_tri.0, 128, 3, 4, 512).unwrap();
+            let tri_gguf = GgufFile::open(&guard_tri.0).unwrap();
+            let mut tri_llm = OpenClMoELlm::load_tri_engine(
+                core::slice::from_ref(&tri_gguf),
+                Some(&gpus[0]),
+                Some(&gpus[1]),
+                1,
+                1,
+            )
+            .unwrap();
+            let mut dgpu_llm = OpenClMoELlm::load(&tri_gguf, Some(&gpus[0]), 0).unwrap();
+            let mut std_llm = OpenClMoELlm::load(&tri_gguf, None, 3).unwrap();
+            let p_tri = tri_llm.generate_greedy(&tri_gguf, &prompt, 0).unwrap();
+            let p_dgpu = dgpu_llm.generate_greedy(&tri_gguf, &prompt, 0).unwrap();
+            let p_std = std_llm.generate_greedy(&tri_gguf, &prompt, 0).unwrap();
+            assert!(
+                cosine_similarity(&p_tri.last_logits, &p_std.last_logits) > 0.9995,
+                "Tri-Engine vs CPU AVX2 prefill parity {} <= 0.9995",
+                cosine_similarity(&p_tri.last_logits, &p_std.last_logits)
+            );
+            assert!(
+                cosine_similarity(&p_tri.last_logits, &p_dgpu.last_logits) > 0.9995,
+                "Tri-Engine vs single-dGPU prefill parity {} <= 0.9995",
+                cosine_similarity(&p_tri.last_logits, &p_dgpu.last_logits)
+            );
+            let gen_tri = tri_llm.generate_greedy(&tri_gguf, &prompt, 8).unwrap();
+            let spec_tri = tri_llm
+                .generate_greedy_speculative(&tri_gguf, &prompt, 8, 4)
+                .unwrap();
+            assert_eq!(spec_tri.generated_tokens, gen_tri.generated_tokens);
+            assert!(cosine_similarity(&spec_tri.last_logits, &gen_tri.last_logits) > 0.99999);
+        }
+    }
+
+    #[test]
+    fn test_12_adversarial_review_regressions_and_closed_form_quants() {
+        use crate::iq_grids::{
+            IQ1S_DELTA, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
+            KMASK_IQ2XS, KSIGNS_IQ2XS,
+        };
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // ====================================================================
+        // 1. Regression: AVX2 `dot_iq4_nl_q8_1_avx2` `vpmaddubsw` i16 overflow!
+        // ====================================================================
+        let mut iq4_pos = [0u8; 18];
+        iq4_pos[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1.0
+        iq4_pos[2..18].fill(0xFF); // all 32 nibbles = 15 -> KVALUES_IQ4NL[15] = +113
+
+        let q8_pos = quantize_f32_to_gguf_q8_1(&[1.0f32; 32]);
+        let dot_pos = vec_dot_gguf_q8_1(GgmlType::Iq4Nl, &iq4_pos, &q8_pos).unwrap();
+        assert!(
+            (dot_pos - 3616.0).abs() < 1e-2,
+            "IQ4_NL +113 saturation bug: expected 3616.0, got {dot_pos}"
+        );
+
+        let q8_neg = quantize_f32_to_gguf_q8_1(&[-1.0f32; 32]);
+        let dot_neg = vec_dot_gguf_q8_1(GgmlType::Iq4Nl, &iq4_pos, &q8_neg).unwrap();
+        assert!(
+            (dot_neg + 3616.0).abs() < 1e-2,
+            "IQ4_NL -1.0 saturation bug: expected -3616.0, got {dot_neg}"
+        );
+
+        // Extreme `i8::MIN = -128` x `KVALUES_IQ4NL[0] = -127` boundary (`32 * -127 * -128 = 520192`)
+        let mut iq4_min = [0u8; 18];
+        iq4_min[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        iq4_min[2..18].fill(0x00); // all nibbles = 0 -> -127
+        let q8_i8_min = [GgufQ8_1Block {
+            qs: [-128i8; 32],
+            d: 1.0,
+            sum: -32.0 * 128.0,
+        }];
+        let dot_i8_min = vec_dot_gguf_q8_1(GgmlType::Iq4Nl, &iq4_min, &q8_i8_min).unwrap();
+        assert!(
+            (dot_i8_min - 520_192.0).abs() < 1e-2,
+            "IQ4_NL i8::MIN boundary failed: expected 520192.0, got {dot_i8_min}"
+        );
+
+        // ====================================================================
+        // 2. Closed-Form Exact `libggml` Math on Q2_K, Q3_K, IQ1_S/M, IQ2_*, IQ3_*
+        // ====================================================================
+        let mut out256 = [0.0f32; 256];
+
+        // 2a. Q2_K (`84 B`, 256 elems): d = 2.0 (`0x4000`), min = 0.5 (`0x3800`),
+        //     scales[0] = 0x23 (`sc=3, m=2 -> dl0=6.0, ml0=1.0`), qs[0] = 0b11_10_01_00 = 0xE4
+        let mut q2k = [0u8; 84];
+        q2k[0] = 0x23;
+        q2k[1] = 0x15; // sc=5, m=1 -> dl1=10.0, ml1=0.5
+        q2k[16] = 0xE4; // shift 0->0, shift 2->1, shift 4->2, shift 6->3
+        q2k[16 + 16] = 0x03; // q[16] & 3 == 3
+        q2k[80..82].copy_from_slice(&0x4000u16.to_le_bytes());
+        q2k[82..84].copy_from_slice(&0x3800u16.to_le_bytes());
+        dequantize_gguf_bytes(GgmlType::Q2K, &q2k, &mut out256).unwrap();
+        assert_eq!(out256[0], 6.0 * 0.0 - 1.0); // -1.0
+        assert_eq!(out256[16], 10.0 * 3.0 - 0.5); // 29.5
+
+        // 2b. Q3_K (`110 B`, 256 elems): d_all = 0.5 (`0x3800`), scales[0] = 35 (`dl0 = 0.5*(35-32) = 1.5`)
+        //     `scales[0] = (a0 & 0x0F) | (((tmp >> 0) & 0x03) << 4)`: for 35 (`0x23`), low nibble=3, top2=2
+        let mut q3k = [0u8; 110];
+        q3k[0] = 0x00; // hm[0] bit 0 = 0 -> subtract 4
+        q3k[1] = 0x01; // hm[1] bit 0 = 1 -> subtract 0
+        q3k[32] = 0x03; // qs[0] & 3 = 3 -> qv = 3 - 4 = -1
+        q3k[33] = 0x02; // qs[1] & 3 = 2 -> qv = 2 - 0 = +2
+        q3k[96] = 0x03; // a0 byte 0 low nibble = 3
+        q3k[104] = 0x02; // tmp byte 0 bits 0..1 = 2 -> (2 << 4) | 3 = 35
+        q3k[108..110].copy_from_slice(&0x3800u16.to_le_bytes()); // d_all = 0.5
+        dequantize_gguf_bytes(GgmlType::Q3K, &q3k, &mut out256).unwrap();
+        assert_eq!(out256[0], -1.5);
+        assert_eq!(out256[1], 3.0);
+
+        // 2c. IQ1_S (`50 B`): d = 1.0 (`0x3C00`), ib=0: qh_ib = 0xA001 -> sign delta neg (`0x8000`),
+        //     scale bits `(qh_ib >> 12) & 7 = 2 -> dl = 1.0 * (2*2 + 1) = 5.0`, l=0 high bits = 1 (`g_idx = 0x105`)
+        let mut iq1s = [0u8; 50];
+        iq1s[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        iq1s[2] = 0x05;
+        iq1s[34..36].copy_from_slice(&0xA001u16.to_le_bytes());
+        dequantize_gguf_bytes(GgmlType::Iq1S, &iq1s, &mut out256).unwrap();
+        let g1s = IQ1S_GRID[0x105].to_le_bytes();
+        for j in 0..8 {
+            assert_eq!(out256[j], 5.0 * ((g1s[j] as i8 as f32) - IQ1S_DELTA));
+        }
+
+        // 2d. IQ1_M (`56 B`): embedded `scale_u16 = 0x3C00` (`d = 1.0`), `sc[0]` low 3 bits = 3 (`dl1 = 7.0`),
+        //     `qh[0] = 0x09` -> `idx[0] = qs[0] | ((0x09 << 8) & 0x700) = 0x102`, `delta[0] = -IQ1S_DELTA` (`0x08` set)
+        let mut iq1m = [0u8; 56];
+        iq1m[0] = 0x02;
+        iq1m[32] = 0x09;
+        let sc0: u16 = 3; // top nibble 0 (bits 0..3 of 0x3C00 = 0), low 3 bits = 3
+        let sc1: u16 = 0x0 << 12; // bits 4..7 of 0x3C00 = 0
+        let sc2: u16 = 0xC << 12; // bits 8..11 of 0x3C00 = 0xC
+        let sc3: u16 = 0x3 << 12; // bits 12..15 of 0x3C00 = 0x3
+        iq1m[48..50].copy_from_slice(&sc0.to_le_bytes());
+        iq1m[50..52].copy_from_slice(&sc1.to_le_bytes());
+        iq1m[52..54].copy_from_slice(&sc2.to_le_bytes());
+        iq1m[54..56].copy_from_slice(&sc3.to_le_bytes());
+        dequantize_gguf_bytes(GgmlType::Iq1M, &iq1m, &mut out256).unwrap();
+        let g1m = IQ1S_GRID[0x102].to_le_bytes();
+        for j in 0..8 {
+            assert_eq!(out256[j], 7.0 * ((g1m[j] as i8 as f32) - IQ1S_DELTA));
+        }
+
+        // 2e. IQ2_XXS (`66 B`): d = 2.0 (`0x4000`), aux8[0] = 3, aux1 = (3 << 28) | 1 -> db = 2*(0.5+3)*0.25 = 1.75
+        let mut iq2xxs = [0u8; 66];
+        iq2xxs[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+        iq2xxs[2] = 3;
+        iq2xxs[6..10].copy_from_slice(&((3u32 << 28) | 1u32).to_le_bytes());
+        dequantize_gguf_bytes(GgmlType::Iq2Xxs, &iq2xxs, &mut out256).unwrap();
+        let g2xxs = IQ2XXS_GRID[3].to_le_bytes();
+        let sg_1 = KSIGNS_IQ2XS[1];
+        for j in 0..8 {
+            let s = if (sg_1 & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+            assert_eq!(out256[j], 1.75 * (g2xxs[j] as f32) * s);
+        }
+
+        // 2f. IQ2_XS (`74 B`): d = 2.0 (`0x4000`), q16 = (5 << 9) | 260, scales[0] = 0x13 (`db0 = 2*(0.5+3)*0.25 = 1.75`)
+        let mut iq2xs = [0u8; 74];
+        iq2xs[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+        iq2xs[2..4].copy_from_slice(&((5u16 << 9) | 260u16).to_le_bytes());
+        iq2xs[66] = 0x13;
+        dequantize_gguf_bytes(GgmlType::Iq2Xs, &iq2xs, &mut out256).unwrap();
+        let g2xs = IQ2XS_GRID[260].to_le_bytes();
+        let sg_5 = KSIGNS_IQ2XS[5];
+        for j in 0..8 {
+            let s = if (sg_5 & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+            assert_eq!(out256[j], 1.75 * (g2xs[j] as f32) * s);
+        }
+
+        // 2g. IQ2_S (`82 B`): d = 2.0 (`0x4000`), qs[0] = 0x11, qh[0] = 0x02 (`(0x02 << 8) & 0x300 = 0x200 -> g_idx = 0x211`),
+        //     signs[0] = 0b1010_0101 (`0xA5`), scales[0] = 0x03 (`db0 = 1.75`)
+        let mut iq2s = [0u8; 82];
+        iq2s[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+        iq2s[2] = 0x11;
+        iq2s[34] = 0xA5;
+        iq2s[66] = 0x02;
+        iq2s[74] = 0x03;
+        dequantize_gguf_bytes(GgmlType::Iq2S, &iq2s, &mut out256).unwrap();
+        let g2s = IQ2S_GRID[0x211].to_le_bytes();
+        for j in 0..8 {
+            let s = if (0xA5 & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+            assert_eq!(out256[j], 1.75 * (g2s[j] as f32) * s);
+        }
+
+        // 2h. IQ3_XXS (`98 B`): d = 1.0 (`0x3C00`), qs[0]=4, qs[1]=9, aux32 = (3 << 28) | 2 (`db = 1*(0.5+3)*0.5 = 1.75`)
+        let mut iq3xxs = [0u8; 98];
+        iq3xxs[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        iq3xxs[2] = 4;
+        iq3xxs[3] = 9;
+        iq3xxs[66..70].copy_from_slice(&((3u32 << 28) | 2u32).to_le_bytes());
+        dequantize_gguf_bytes(GgmlType::Iq3Xxs, &iq3xxs, &mut out256).unwrap();
+        let g3x_a = IQ3XXS_GRID[4].to_le_bytes();
+        let g3x_b = IQ3XXS_GRID[9].to_le_bytes();
+        let sg_2 = KSIGNS_IQ2XS[2];
+        for j in 0..4 {
+            let s0 = if (sg_2 & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+            let s1 = if (sg_2 & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+            assert_eq!(out256[j], 1.75 * (g3x_a[j] as f32) * s0);
+            assert_eq!(out256[j + 4], 1.75 * (g3x_b[j] as f32) * s1);
+        }
+
+        // 2i. IQ3_S (`110 B`): d = 0.5 (`0x3800`), qs[0]=7, qs[1]=12, qh[0]=0x03 (`l=0`: bit0->256, bit1->256),
+        //     signs[0]=0x5A, scales[0]=0x02 (`db1 = 0.5 * (1 + 2*2) = 2.5`)
+        let mut iq3s = [0u8; 110];
+        iq3s[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+        iq3s[2] = 7;
+        iq3s[3] = 12;
+        iq3s[66] = 0x03;
+        iq3s[74] = 0x5A;
+        iq3s[106] = 0x02;
+        dequantize_gguf_bytes(GgmlType::Iq3S, &iq3s, &mut out256).unwrap();
+        let g3s_a = IQ3S_GRID[256 + 7].to_le_bytes();
+        let g3s_b = IQ3S_GRID[256 + 12].to_le_bytes();
+        for j in 0..4 {
+            let s0 = if (0x5A & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+            let s1 = if (0x5A & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+            assert_eq!(out256[j], 2.5 * (g3s_a[j] as f32) * s0);
+            assert_eq!(out256[j + 4], 2.5 * (g3s_b[j] as f32) * s1);
+        }
+
+        // ====================================================================
+        // 3. Regression: `OpenClMoELlm` 0-ULP Kulisch `i64` Mode across `GpuSlab3`
+        //    (dGPU + iGPU + Tri-Engine + CPU) & Mode-Toggle KV Capacity Sync!
+        // ====================================================================
+        let gpus = list_opencl_gpus();
+        let guard_k = temp_gguf_path("kulisch_moe_slab_parity");
+        synthesize_demo_moe_engram_gguf(&guard_k.0, 128, 3, 4, 256).unwrap();
+        let k_gguf = GgufFile::open(&guard_k.0).unwrap();
+        let prompt_k: Vec<u32> = vec![3, 11, 19, 27, 5, 13];
+
+        let mut cpu_k = OpenClMoELlm::load(&k_gguf, None, 3).unwrap();
+        cpu_k.set_deterministic_kulisch_mode(true);
+        let rep_cpu_k = cpu_k.generate_greedy(&k_gguf, &prompt_k, 4).unwrap();
+
+        for gpu in &gpus {
+            // `ncmoe = 0` forces ALL 3 MoE layers into `LayerMoEStorage::GpuSlab3`!
+            let mut gpu_k = OpenClMoELlm::load(&k_gguf, Some(gpu), 0).unwrap();
+            let rep_fast0 = gpu_k.generate_greedy(&k_gguf, &prompt_k, 0).unwrap();
+
+            gpu_k.set_deterministic_kulisch_mode(true);
+            let rep_gpu_k0 = gpu_k.generate_greedy(&k_gguf, &prompt_k, 0).unwrap();
+            assert!(
+                cosine_similarity(&rep_gpu_k0.last_logits, &rep_fast0.last_logits) > 0.995,
+                "Kulisch prefill diverged from fast GPU on `{}`: cosine vs fast GPU = {}",
+                gpu.device_name,
+                cosine_similarity(&rep_gpu_k0.last_logits, &rep_fast0.last_logits)
+            );
+
+            let rep_gpu_k = gpu_k.generate_greedy(&k_gguf, &prompt_k, 4).unwrap();
+            assert_eq!(
+                rep_gpu_k.generated_tokens, rep_cpu_k.generated_tokens,
+                "0-ULP token mismatch on `{}`",
+                gpu.device_name
+            );
+            for i in 0..rep_cpu_k.last_logits.len() {
+                assert_eq!(
+                    rep_gpu_k.last_logits[i].to_bits(),
+                    rep_cpu_k.last_logits[i].to_bits(),
+                    "0-ULP full-MoE Kulisch bit mismatch on `{}` at logit {i}: gpu={} vs cpu={}",
+                    gpu.device_name,
+                    rep_gpu_k.last_logits[i],
+                    rep_cpu_k.last_logits[i]
+                );
+            }
+
+            // Mode-toggle KV capacity sync regression: grow host KV > 256 in Kulisch mode,
+            // then switch back to GPU mode (`host_kv_ram_bytes() == 0`) and run > 256 tokens!
+            let long_p: Vec<u32> = (0..264).map(|i| ((i * 7 + 1) % 64) as u32).collect();
+            let _ = gpu_k.generate_greedy(&k_gguf, &long_p, 0).unwrap();
+            gpu_k.set_deterministic_kulisch_mode(false);
+            assert_eq!(gpu_k.host_kv_ram_bytes(), 0);
+            let rep_after_toggle = gpu_k.generate_greedy(&k_gguf, &long_p, 2).unwrap();
+            assert_eq!(rep_after_toggle.generated_tokens.len(), 2);
+            assert!(rep_after_toggle.last_logits.iter().all(|v| v.is_finite()));
+        }
+
+        if gpus.len() >= 2 {
+            // Tri-Engine (`blk.0` CPU + `blk.1` iGPU Slab3 + `blk.2` dGPU Slab3) 0-ULP Kulisch parity!
+            let mut tri_k = OpenClMoELlm::load_tri_engine(
+                core::slice::from_ref(&k_gguf),
+                Some(&gpus[0]),
+                Some(&gpus[1]),
+                1,
+                1,
+            )
+            .unwrap();
+            tri_k.set_deterministic_kulisch_mode(true);
+            let rep_tri_k = tri_k.generate_greedy(&k_gguf, &prompt_k, 4).unwrap();
+            assert_eq!(rep_tri_k.generated_tokens, rep_cpu_k.generated_tokens);
+            for i in 0..rep_cpu_k.last_logits.len() {
+                assert_eq!(
+                    rep_tri_k.last_logits[i].to_bits(),
+                    rep_cpu_k.last_logits[i].to_bits(),
+                    "0-ULP Tri-Engine Kulisch bit mismatch at logit {i}"
+                );
+            }
+        }
+
+        // ====================================================================
+        // 4. Regression: Kernel Bounds Validation & `top_k = 20 > 16` GPU MoE Router!
+        // ====================================================================
+        // 4a. Reject unaligned `d_model = 48`
+        {
+            let g_bad = temp_gguf_path("bad_dmodel_48");
+            let mut b = GgufBuilder::new();
+            b.add_str("general.architecture", "vmem_moe");
+            b.add_u32("vmem_moe.embedding_length", 48);
+            b.add_u32("vmem_moe.block_count", 1);
+            b.add_u32("vmem_moe.attention.head_count", 1);
+            b.add_u32("vmem_moe.attention.head_count_kv", 1);
+            b.add_u32("vmem_moe.attention.key_length", 48);
+            b.add_tensor(
+                "token_embd.weight",
+                vec![48, 16],
+                GgmlType::F32,
+                vec![0u8; 48 * 16 * 4],
+            );
+            b.write_to_file(&g_bad.0).unwrap();
+            let f_bad = GgufFile::open(&g_bad.0).unwrap();
+            assert!(OpenClMoELlm::load(&f_bad, None, 1).is_err());
+        }
+
+        if let Some(gpu0) = gpus.first() {
+            // 4b. Reject `n_experts = 1025 > 1024`, `n_experts_used = 33 > 32`, and `head_dim = 512 > 256` on GPU
+            for (tag, n_exp, topk, hdim) in [
+                ("bad_exp_1025", 1025u32, 4u32, 32u32),
+                ("bad_topk_33", 64u32, 33u32, 32u32),
+                ("bad_hdim_512", 4u32, 2u32, 512u32),
+            ] {
+                let g_lim = temp_gguf_path(tag);
+                let mut b = GgufBuilder::new();
+                b.add_str("general.architecture", "vmem_moe");
+                b.add_u32("vmem_moe.embedding_length", 64);
+                b.add_u32("vmem_moe.block_count", 1);
+                b.add_u32("vmem_moe.attention.head_count", 2);
+                b.add_u32("vmem_moe.attention.head_count_kv", 2);
+                b.add_u32("vmem_moe.attention.key_length", hdim);
+                b.add_u32("vmem_moe.expert_count", n_exp);
+                b.add_u32("vmem_moe.expert_used_count", topk);
+                b.add_u32("vmem_moe.expert_feed_forward_length", 64);
+                b.add_tensor(
+                    "token_embd.weight",
+                    vec![64, 16],
+                    GgmlType::F32,
+                    vec![0u8; 64 * 16 * 4],
+                );
+                b.write_to_file(&g_lim.0).unwrap();
+                let f_lim = GgufFile::open(&g_lim.0).unwrap();
+                assert!(
+                    OpenClMoELlm::load(&f_lim, Some(gpu0), 0).is_err(),
+                    "Expected GPU limit rejection for `{tag}`"
+                );
+            }
+
+            // 4c. Succeed on GPU with `n_experts = 24, n_experts_used = 20` (`> 16` old `sel_v[16]` overflow!)
+            let g_k20 = temp_gguf_path("gpu_topk_20");
+            let d20 = 64usize;
+            let v20 = 32usize;
+            let e20 = 24usize;
+            let k20 = 20usize;
+            let mk_v = |len: usize, seed: usize| -> Vec<f32> {
+                let mut st = 0x9E37_79B9_7F4A_7C15u64 ^ ((seed as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    out.push((((st & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.15);
+                }
+                out
+            };
+            let mut b20 = GgufBuilder::new();
+            b20.add_str("general.architecture", "vmem_moe");
+            b20.add_u32("vmem_moe.embedding_length", d20 as u32);
+            b20.add_u32("vmem_moe.block_count", 1);
+            b20.add_u32("vmem_moe.attention.head_count", 2);
+            b20.add_u32("vmem_moe.attention.head_count_kv", 2);
+            b20.add_u32("vmem_moe.attention.key_length", 32);
+            b20.add_u32("vmem_moe.expert_count", e20 as u32);
+            b20.add_u32("vmem_moe.expert_used_count", k20 as u32);
+            b20.add_u32("vmem_moe.expert_feed_forward_length", d20 as u32);
+            b20.add_tensor(
+                "token_embd.weight",
+                vec![d20 as u64, v20 as u64],
+                GgmlType::Q8_0,
+                encode_q8_0(&mk_v(v20 * d20, 1)),
+            );
+            b20.add_tensor(
+                "output_norm.weight",
+                vec![d20 as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d20]),
+            );
+            b20.add_tensor(
+                "output.weight",
+                vec![d20 as u64, v20 as u64],
+                GgmlType::Q8_0,
+                encode_q8_0(&mk_v(v20 * d20, 2)),
+            );
+            b20.add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![d20 as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d20]),
+            );
+            for (nm, sd) in [
+                ("blk.0.attn_q.weight", 3),
+                ("blk.0.attn_k.weight", 4),
+                ("blk.0.attn_v.weight", 5),
+                ("blk.0.attn_output.weight", 6),
+            ] {
+                b20.add_tensor(
+                    nm,
+                    vec![d20 as u64, d20 as u64],
+                    GgmlType::Q8_0,
+                    encode_q8_0(&mk_v(d20 * d20, sd)),
+                );
+            }
+            b20.add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![d20 as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d20]),
+            );
+            b20.add_tensor(
+                "blk.0.ffn_gate_inp.weight",
+                vec![d20 as u64, e20 as u64],
+                GgmlType::F32,
+                encode_f32(&mk_v(e20 * d20, 7)),
+            );
+            for (nm, sd) in [
+                ("blk.0.ffn_gate_exps.weight", 8),
+                ("blk.0.ffn_up_exps.weight", 9),
+                ("blk.0.ffn_down_exps.weight", 10),
+            ] {
+                b20.add_tensor(
+                    nm,
+                    vec![d20 as u64, d20 as u64, e20 as u64],
+                    GgmlType::Q8_0,
+                    encode_q8_0(&mk_v(e20 * d20 * d20, sd)),
+                );
+            }
+            b20.write_to_file(&g_k20.0).unwrap();
+            let f_k20 = GgufFile::open(&g_k20.0).unwrap();
+            let mut ref20 = CpuFp32ReferenceLlm::load(&f_k20).unwrap();
+            let ref20_logits = ref20
+                .forward_sequence_shards(core::slice::from_ref(&f_k20), &[1, 4, 9])
+                .unwrap();
+            let mut cpu20 = OpenClMoELlm::load(&f_k20, None, 1).unwrap();
+            let cpu20_rep = cpu20.generate_greedy(&f_k20, &[1, 4, 9], 0).unwrap();
+            for gpu in &gpus {
+                let mut llm20 = OpenClMoELlm::load(&f_k20, Some(gpu), 0).unwrap();
+                let rep20 = llm20.generate_greedy(&f_k20, &[1, 4, 9], 0).unwrap();
+                let cos_cpu = cosine_similarity(&rep20.last_logits, &cpu20_rep.last_logits);
+                let cos_ref = cosine_similarity(&rep20.last_logits, &ref20_logits);
+                assert!(
+                    cos_cpu > 0.9995,
+                    "top_k=20 GPU router vs CPU INT4 failed on `{}`: cos={cos_cpu}",
+                    gpu.device_name
+                );
+                assert!(
+                    cos_ref > 0.990,
+                    "top_k=20 GPU router vs FP32 reference failed on `{}`: cos={cos_ref}",
+                    gpu.device_name
+                );
+            }
+        }
+
+        // ====================================================================
+        // 5. Regression: `serve-qwen4` HTTP Chunked Proxy, `\uXXXX` + Surrogate JSON,
+        //    Split UTF-8 SSE Streaming, Unicode BPE Pre-Tokenization, & `blk.40` MTP!
+        // ====================================================================
+        // 5a. JSON `\uXXXX` + UTF-16 surrogate pair unescaping
+        let json_req = r#"{"messages":[{"role":"user","content":"Xin ch\u00e0o \ud83d\ude80"}]}"#;
+        assert_eq!(extract_openai_json_prompts(json_req), "Xin chào 🚀");
+        let sse_esc = "data: {\"choices\":[{\"delta\":{\"content\":\"Vi\\u1ec7t \\ud83d\\udd25\"}}]}\n";
+        assert_eq!(extract_sse_delta_content(sse_esc), "Việt 🔥");
+
+        // 5b. HTTP chunked framing parser (`Ok(None)` incomplete, `Ok(Some)` valid, `Err` malformed)
+        assert_eq!(decode_http_chunked_body(b"5\r\nhello"), Ok(None));
+        assert!(decode_http_chunked_body(b"ZZZZ\r\nhello\r\n").is_err());
+        let (_, dec_ch) = decode_http_chunked_body(b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_ch, b"hello world");
+
+        // 5c. Live loopback TCP proxy with `Transfer-Encoding: chunked` request + split 3-byte UTF-8 SSE response!
+        let backend_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap().to_string();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let sse_line = "data: {\"choices\":[{\"delta\":{\"content\":\"Tiếng Việt\"}}]}\n\ndata: [DONE]\n\n";
+        let sse_bytes = sse_line.as_bytes().to_vec();
+        // Split right inside the 3-byte UTF-8 sequence of `'ế'` (`0xE1, 0xBA, 0xBF`)!
+        let split_at = sse_bytes
+            .windows(3)
+            .position(|w| w == [0xE1, 0xBA, 0xBF])
+            .unwrap()
+            + 1;
+
+        let backend_handle = std::thread::spawn(move || -> Vec<u8> {
+            let (mut sock, _) = backend_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req_received = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_received.extend_from_slice(&buf[..n]);
+                if req_received.windows(5).any(|w| w == b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr).unwrap();
+            sock.write_all(&sse_bytes[..split_at]).unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            sock.write_all(&sse_bytes[split_at..]).unwrap();
+            sock.flush().unwrap();
+            req_received
+        });
+
+        let sh_arc = Arc::new(vec![GgufFile::open(&guard_k.0).unwrap()]);
+        let eng_idx = sh_arc[0]
+            .tensors
+            .iter()
+            .position(|t| t.name == "per_layer_token_embd.weight")
+            .unwrap();
+        let acc_arc = Arc::new(
+            EngramAccelerator::new(&sh_arc, &sh_arc[0].tensors[eng_idx], 8, 64).unwrap(),
+        );
+        let bpe_proxy = GgufBpeTokenizer::from_gguf(&sh_arc[0]).ok();
+        let sh_proxy = Arc::clone(&sh_arc);
+        let acc_proxy = Arc::clone(&acc_arc);
+        let backend_addr_cl = backend_addr.clone();
+        let proxy_handle = std::thread::spawn(move || {
+            let (client_sock, _) = proxy_listener.accept().unwrap();
+            client_sock
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            proxy_http_with_engram_prestage(
+                client_sock,
+                &backend_addr_cl,
+                &sh_proxy,
+                Some((0, acc_proxy)),
+                bpe_proxy.as_ref(),
+            )
+            .unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body_json = br#"{"messages":[{"role":"user","content":"Xin ch\u00e0o VMem"}]}"#;
+        let part1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            20
+        );
+        client.write_all(part1.as_bytes()).unwrap();
+        client.write_all(&body_json[..20]).unwrap();
+        client.write_all(b"\r\n").unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let rem_len = body_json.len() - 20;
+        let part2 = format!("{rem_len:x}\r\n");
+        client.write_all(part2.as_bytes()).unwrap();
+        client.write_all(&body_json[20..]).unwrap();
+        client.write_all(b"\r\n0\r\n\r\n").unwrap();
+        client.flush().unwrap();
+
+        let mut full_resp = Vec::new();
+        client.read_to_end(&mut full_resp).unwrap();
+        let backend_req = backend_handle.join().unwrap();
+        proxy_handle.join().unwrap();
+
+        let resp_str = String::from_utf8(full_resp).expect("Proxy corrupted UTF-8 response bytes!");
+        assert!(resp_str.contains("Tiếng Việt"));
+        assert!(backend_req.windows(5).any(|w| w == b"0\r\n\r\n"));
+
+        // 5d. `GgufBpeTokenizer` whitespace-before-Unicode-word pre-tokenization (`"  é"` -> `[" ", " é"]`)
+        //     UTF-8("é") = `[0xC3 ('\u{00C3}'), 0xA9 ('\u{00A9}')]`, `' '` = `'\u{0120}'` (`Ġ`)
+        let merges_u = vec![
+            "\u{0120} \u{00C3}".to_string(),
+            "\u{0120}\u{00C3} \u{00A9}".to_string(),
+            "\u{0120} \u{0120}".to_string(),
+        ];
+        let tok_u = GgufBpeTokenizer::from_parts(
+            "gpt2",
+            vec![
+                "\u{0120}".to_string(),
+                "\u{0120}\u{0120}".to_string(),
+                "\u{00C3}".to_string(),
+                "\u{00A9}".to_string(),
+                "\u{0120}\u{00C3}".to_string(),
+                "\u{0120}\u{00C3}\u{00A9}".to_string(),
+            ],
+            &merges_u,
+            Vec::new(),
+            &[1; 6],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        // `"  é"` must split before `" é"` -> `[0 ("Ġ"), 5 ("ĠÃ©")]` rather than `[1 ("ĠĠ"), 2, 3]`!
+        let ids_u = tok_u.encode("  é", false);
+        assert_eq!(ids_u, vec![0, 5]);
+        assert_eq!(tok_u.decode(&ids_u), "  é");
+
+        // 5e. `solve_three_tier_split_with_options` detects trailing `blk.40` MTP layer when `block_count = 40` without `.eh_proj.`
+        let mib_u64 = 1024 * 1024u64;
+        let mut fake_mtp40 = GgufFile::open(&guard_k.0).unwrap();
+        fake_mtp40
+            .metadata
+            .insert("general.architecture".to_string(), GgufValue::Str("qwen35moe".to_string()));
+        fake_mtp40
+            .metadata
+            .insert("qwen35moe.block_count".to_string(), GgufValue::U64(40));
+        fake_mtp40.tensors = vec![
+            GgufTensorInfo {
+                name: "blk.0.ffn_gate_exps.weight".to_string(),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Iq2Xxs,
+                rel_offset: 0,
+                abs_offset: 4096,
+                byte_len: 200 * mib_u64,
+            },
+            GgufTensorInfo {
+                name: "blk.40.attn_q.weight".to_string(),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Q8_0,
+                rel_offset: 0,
+                abs_offset: 4096,
+                byte_len: 50 * mib_u64,
+            },
+            GgufTensorInfo {
+                name: "blk.40.ffn_gate_exps.weight".to_string(),
+                dims: vec![1024, 1024],
+                ggml_type: GgmlType::Iq2Xxs,
+                rel_offset: 0,
+                abs_offset: 4096,
+                byte_len: 300 * mib_u64,
+            },
+        ];
+        fake_mtp40.file_size = 600 * mib_u64;
+        let plan_mtp = solve_three_tier_split_with_options(
+            core::slice::from_ref(&fake_mtp40),
+            300.0,
+            0.0,
+            2048.0,
+            true,
+        );
+        assert!(plan_mtp.mtp_head_included);
+        assert_eq!(plan_mtp.recommended_ncmoe, 0);
+        assert_eq!(
+            plan_mtp.mtp_cpu_moe_override.as_deref(),
+            Some("^blk\\.40\\..*_exps\\.=CPU")
+        );
+
+        // 5f. Multi-shard `generate_greedy_speculative_shards` when `per_layer_token_embd.weight` lives in Shard 2!
+        let gs1 = temp_gguf_path("spec_sh1");
+        let gs2 = temp_gguf_path("spec_sh2");
+        {
+            let d = 64usize;
+            let v = 32usize;
+            let ple_sub = 32usize;
+            let mk = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| (((i * 61 + seed * 17 + 5) % 113) as f32 - 56.0) * 0.02)
+                    .collect()
+            };
+            let mut s1 = GgufBuilder::new();
+            s1.add_str("general.architecture", "vmem_moe");
+            s1.add_u32("vmem_moe.embedding_length", d as u32);
+            s1.add_u32("vmem_moe.block_count", 1);
+            s1.add_u32("vmem_moe.attention.head_count", 2);
+            s1.add_u32("vmem_moe.attention.head_count_kv", 2);
+            s1.add_u32("vmem_moe.attention.key_length", 32);
+            s1.add_u32("vmem_moe.feed_forward_length", d as u32);
+            s1.add_u32("vmem_moe.embedding_length_per_layer", ple_sub as u32);
+            s1.add_tensor(
+                "token_embd.weight",
+                vec![d as u64, v as u64],
+                GgmlType::Q8_0,
+                encode_q8_0(&mk(v * d, 1)),
+            );
+            s1.add_tensor(
+                "output_norm.weight",
+                vec![d as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d]),
+            );
+            s1.add_tensor(
+                "blk.0.attn_norm.weight",
+                vec![d as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d]),
+            );
+            for (nm, sd) in [
+                ("blk.0.attn_q.weight", 2),
+                ("blk.0.attn_k.weight", 3),
+                ("blk.0.attn_v.weight", 4),
+                ("blk.0.attn_output.weight", 5),
+                ("blk.0.ffn_gate.weight", 6),
+                ("blk.0.ffn_up.weight", 7),
+                ("blk.0.ffn_down.weight", 8),
+                ("per_layer_model_proj.weight", 9),
+            ] {
+                let k_dim = if nm == "per_layer_model_proj.weight" {
+                    ple_sub
+                } else {
+                    d
+                };
+                s1.add_tensor(
+                    nm,
+                    vec![k_dim as u64, d as u64],
+                    GgmlType::Q8_0,
+                    encode_q8_0(&mk(d * k_dim, sd)),
+                );
+            }
+            s1.add_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![d as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; d]),
+            );
+            s1.write_to_file(&gs1.0).unwrap();
+
+            let mut s2 = GgufBuilder::new();
+            // Put `per_layer_token_embd.weight` (`IQ4_NL`) ONLY in Shard 2!
+            let mut ple_raw = Vec::with_capacity(128 * 18);
+            for r in 0..128 {
+                let row = mk(32, 100 + r);
+                ple_raw.extend_from_slice(&encode_iq4_nl(&row));
+            }
+            s2.add_tensor(
+                "per_layer_token_embd.weight",
+                vec![32, 128],
+                GgmlType::Iq4Nl,
+                ple_raw,
+            );
+            s2.write_to_file(&gs2.0).unwrap();
+        }
+        let sh_pair = vec![
+            GgufFile::open(&gs1.0).unwrap(),
+            GgufFile::open(&gs2.0).unwrap(),
+        ];
+        let mut sh_llm = OpenClMoELlm::load_shards(&sh_pair, gpus.first(), 0).unwrap();
+        let p_rep: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3, 4];
+        let g_base = sh_llm.generate_greedy_shards(&sh_pair, &p_rep, 6).unwrap();
+        let g_spec = sh_llm
+            .generate_greedy_speculative_shards(&sh_pair, &p_rep, 6, 3)
+            .unwrap();
+        assert_eq!(g_spec.generated_tokens, g_base.generated_tokens);
+        assert!(cosine_similarity(&g_spec.last_logits, &g_base.last_logits) > 0.99999);
     }
 }

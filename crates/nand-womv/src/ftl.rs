@@ -2,11 +2,13 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! QLC NAND + FDP Multi-Stream FTL Emulator with Greedy Garbage Collection and WOM-v.
+//! QLC NAND + FDP Multi-Stream FTL Emulator with Greedy Garbage Collection,
+//! OOB Sub-Word Coset-Leader `WOM-v` (`9.0–11.38+` erase-free overwrites) for hot/warm streams,
+//! and rate-matched `16-level` Native QLC (`4.0` bits/cell) for cold append-only streams.
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::wom_v::WomVPage;
+use crate::wom_v::{WomCodingMode, WomVPage};
 
 /// Configuration for the QLC NAND + FDP + WOM-v simulator.
 #[derive(Debug, Clone)]
@@ -56,11 +58,11 @@ struct PhysicalBlock {
 }
 
 impl PhysicalBlock {
-    fn new(page_size: usize, pages_per_block: usize) -> Self {
+    fn new(page_size: usize, pages_per_block: usize, default_mode: WomCodingMode) -> Self {
         let pages = (0..pages_per_block)
             .map(|_| PhysicalPage {
                 state: PageState::Free,
-                wom: WomVPage::new(page_size),
+                wom: WomVPage::with_mode(page_size, default_mode),
             })
             .collect();
         Self {
@@ -85,9 +87,10 @@ impl PhysicalBlock {
 }
 
 /// QLC NAND Flash Translation Layer (FTL) simulator supporting FDP stream isolation,
-/// Greedy Garbage Collection, and in-place WOM-v rewrites.
+/// Greedy Garbage Collection, in-place OOB Coset `WOM-v` rewrites, and native 16-level cold QLC.
 pub struct QlcNandSimulator {
     cfg: NandConfig,
+    mutable_wom_mode: WomCodingMode,
     blocks: Vec<PhysicalBlock>,
     free_blocks: VecDeque<usize>,
     /// Active open block index per effective stream ID.
@@ -103,18 +106,38 @@ pub struct QlcNandSimulator {
 
 impl QlcNandSimulator {
     /// Creates a new QLC NAND simulator with all blocks freshly erased.
+    ///
+    /// When `cfg.enable_wom_v` is `true`, mutable streams (`0..=1`) default to
+    /// [`WomCodingMode::SubWordCoset4c1mOob`] (`9.0–11.38+` erase-free overwrites) and
+    /// cold append-only FDP streams (`2..=3`) use rate-matched [`WomCodingMode::Native16LevelCold`].
     pub fn new(cfg: NandConfig) -> Self {
+        let mutable_mode = if cfg.enable_wom_v {
+            WomCodingMode::SubWordCoset4c1mOob
+        } else {
+            WomCodingMode::Native16LevelCold
+        };
+        Self::with_wom_mode(cfg, mutable_mode)
+    }
+
+    /// Creates a QLC NAND simulator with an explicit [`WomCodingMode`] for mutable streams when `enable_wom_v` is enabled.
+    pub fn with_wom_mode(cfg: NandConfig, mutable_wom_mode: WomCodingMode) -> Self {
         assert!(cfg.page_size > 0, "page_size must be > 0");
         assert!(cfg.pages_per_block > 0, "pages_per_block must be > 0");
         assert!(cfg.total_blocks >= 2, "total_blocks must be >= 2");
 
+        let init_mode = if cfg.enable_wom_v {
+            mutable_wom_mode
+        } else {
+            WomCodingMode::Native16LevelCold
+        };
         let blocks = (0..cfg.total_blocks)
-            .map(|_| PhysicalBlock::new(cfg.page_size, cfg.pages_per_block))
+            .map(|_| PhysicalBlock::new(cfg.page_size, cfg.pages_per_block, init_mode))
             .collect();
         let free_blocks = (0..cfg.total_blocks).collect();
 
         Self {
             cfg,
+            mutable_wom_mode,
             blocks,
             free_blocks,
             open_blocks: HashMap::new(),
@@ -127,11 +150,24 @@ impl QlcNandSimulator {
         }
     }
 
+    #[inline]
     fn effective_stream(&self, stream_id: u8) -> u8 {
         if self.cfg.enable_fdp_streams {
             stream_id
         } else {
             0
+        }
+    }
+
+    #[inline]
+    fn mode_for_effective_stream(&self, eff_stream: u8) -> WomCodingMode {
+        if !self.cfg.enable_wom_v {
+            WomCodingMode::Native16LevelCold
+        } else if self.cfg.enable_fdp_streams && eff_stream >= 2 {
+            // Cold append-only streams (`CoolData = 2`, `ColdArchive = 3`) use 100% 4.0 b/cell native 16-level QLC!
+            WomCodingMode::Native16LevelCold
+        } else {
+            self.mutable_wom_mode
         }
     }
 
@@ -170,7 +206,11 @@ impl QlcNandSimulator {
 
         // Allocate a new physical page on the stream's open block (running GC if needed).
         let eff_stream = self.effective_stream(stream_id);
+        let page_mode = self.mode_for_effective_stream(eff_stream);
         let (new_blk, new_pg) = self.allocate_page(eff_stream);
+        self.blocks[new_blk].pages[new_pg]
+            .wom
+            .set_mode_on_erased(page_mode);
         let ok = self.blocks[new_blk].pages[new_pg].wom.write_in_place(&buf);
         debug_assert!(ok, "freshly erased page must accept initial write");
         self.blocks[new_blk].pages[new_pg].state = PageState::Valid {
@@ -243,7 +283,6 @@ impl QlcNandSimulator {
                 }
             }
 
-            // Keep >= 1 free block reserved for GC destination after popping 1 for this stream.
             if self.free_blocks.len() >= 2 {
                 let new_blk = self.free_blocks.pop_front().unwrap();
                 self.blocks[new_blk].is_free = false;
@@ -256,7 +295,6 @@ impl QlcNandSimulator {
             let prev_erases = self.block_erases;
             self.run_greedy_gc();
             if self.block_erases == prev_erases {
-                // No more invalid pages to reclaim; use the last free block if any.
                 let new_blk = self
                     .free_blocks
                     .pop_front()
@@ -270,7 +308,6 @@ impl QlcNandSimulator {
         }
     }
 
-    /// Allocates a page during GC without triggering recursive GC.
     fn allocate_page_for_gc(&mut self, eff_stream: u8, victim_blk: usize) -> (usize, usize) {
         if let Some(&blk) = self.open_blocks.get(&eff_stream) {
             if blk != victim_blk && self.blocks[blk].next_free_page < self.cfg.pages_per_block {
@@ -292,7 +329,6 @@ impl QlcNandSimulator {
     }
 
     fn run_greedy_gc(&mut self) {
-        // Prefer closed blocks with invalid pages and minimum valid_count.
         let mut best_victim: Option<(usize, usize)> = None;
         for (idx, blk) in self.blocks.iter().enumerate() {
             if blk.is_free || self.is_open_block(idx) || blk.invalid_count == 0 {
@@ -303,7 +339,6 @@ impl QlcNandSimulator {
             }
         }
 
-        // Fallback: if no closed block has invalid pages, inspect open blocks with invalid pages.
         if best_victim.is_none() {
             for (idx, blk) in self.blocks.iter().enumerate() {
                 if blk.is_free || blk.invalid_count == 0 {
@@ -319,10 +354,8 @@ impl QlcNandSimulator {
             return;
         };
 
-        // Detach victim if it happened to be an open block.
         self.open_blocks.retain(|_, &mut b| b != victim_idx);
 
-        // Migrate all remaining valid pages out of the victim block.
         for pg_idx in 0..self.cfg.pages_per_block {
             let page_state = self.blocks[victim_idx].pages[pg_idx].state;
             if let PageState::Valid {
@@ -333,7 +366,11 @@ impl QlcNandSimulator {
             {
                 let data = self.blocks[victim_idx].pages[pg_idx].wom.read();
                 let eff_stream = self.effective_stream(stream_id);
+                let page_mode = self.mode_for_effective_stream(eff_stream);
                 let (dst_blk, dst_pg) = self.allocate_page_for_gc(eff_stream, victim_idx);
+                self.blocks[dst_blk].pages[dst_pg]
+                    .wom
+                    .set_mode_on_erased(page_mode);
                 let ok = self.blocks[dst_blk].pages[dst_pg].wom.write_in_place(&data);
                 debug_assert!(ok, "freshly allocated GC destination page must succeed");
                 self.blocks[dst_blk].pages[dst_pg].state = PageState::Valid {

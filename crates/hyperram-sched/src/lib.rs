@@ -23,14 +23,21 @@
 
 pub mod amac_tuner;
 pub mod energy_sched;
+pub mod v5_kernels;
 
 pub use amac_tuner::{
     AmacAnalyticModel, AmacAutoTuneReport, AmacAutoTuner, AmacGridPoint, AmacGroupMeasurement,
     TuneObjective, AMAC_GROUP_WIDTHS, AMAC_THREAD_COUNTS,
 };
 pub use energy_sched::{
-    CodecCorpus, CodecQueryKind, CodecVariant, EnergyAwareScheduler, EnergyEpochDecision,
-    EnergyPolicy, EnergyProfilePoint, SchedConfigPoint, ThreadCount,
+    mark_hetero_pareto_frontier, mark_pareto_frontier, profile_corpus_grid_live,
+    profile_hetero_corpus_grid_live, CodecCorpus, CodecQueryKind, CodecVariant, ComputeBackend,
+    EnergyAwareScheduler, EnergyEpochDecision, EnergyPolicy, EnergyProfilePoint, HeteroConfigPoint,
+    HeteroEnergyScheduler, HeteroEpochDecision, HeteroProfilePoint, SchedConfigPoint, ThreadCount,
+};
+pub use v5_kernels::{
+    detect_hetero_accelerators, CompactVarPforSegment, HeteroTopologyInfo, WxJitFusedSegment,
+    WX_FORBIDDEN_RWX, WX_PAGE_EXECUTE_READ, WX_PAGE_READWRITE,
 };
 
 #[cfg(test)]
