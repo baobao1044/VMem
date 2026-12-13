@@ -378,6 +378,16 @@ pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String
         .arg(&rust_obj)
         .output();
 
+    // Linux 6.13+ / 7.0 Kbuild changes CWD to `M=` and drops implicit `.o_shipped` unpacking
+    // for external modules: instantiate `vmem_zram_rust.o` + `.vmem_zram_rust.o.cmd` directly too!
+    let direct_obj = build_dir.join("vmem_zram_rust.o");
+    std::fs::copy(&rust_obj, &direct_obj)
+        .map_err(|e| format!("Failed to stage `vmem_zram_rust.o`: {e}"))?;
+    let _ = std::fs::write(
+        build_dir.join(".vmem_zram_rust.o.cmd"),
+        "savedcmd_vmem_zram_rust.o := true\n",
+    );
+
     let mk = Command::new("make")
         .arg("-C")
         .arg(&kdir)
