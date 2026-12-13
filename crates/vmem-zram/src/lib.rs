@@ -1605,6 +1605,7 @@ pub mod wdm_ring0 {
 #[cfg(feature = "linux-ko")]
 pub mod linux_ring0 {
     use super::*;
+    use core::ffi::c_void;
 
     #[panic_handler]
     fn linux_kernel_panic(_info: &core::panic::PanicInfo) -> ! {
@@ -1616,23 +1617,120 @@ pub mod linux_ring0 {
     #[no_mangle]
     pub extern "C" fn rust_eh_personality() {}
 
-    extern "C" {
-        fn vmem_linux_pool_alloc(size: usize) -> *mut u8;
-        fn vmem_linux_pool_free(ptr: *mut u8, size: usize);
+    // Local `dso_local` freestanding GPR memory intrinsics (`0` SSE/AVX, `0` `@GOTPCREL` relocations;
+    // localized via `objcopy --localize-symbol` before Kbuild `ld -r` so they never collide with `vmlinux`).
+    #[no_mangle]
+    pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let v0 = (s.add(i) as *const u64).read_unaligned();
+            let v1 = (s.add(i + 8) as *const u64).read_unaligned();
+            let v2 = (s.add(i + 16) as *const u64).read_unaligned();
+            let v3 = (s.add(i + 24) as *const u64).read_unaligned();
+            (d.add(i) as *mut u64).write_unaligned(v0);
+            (d.add(i + 8) as *mut u64).write_unaligned(v1);
+            (d.add(i + 16) as *mut u64).write_unaligned(v2);
+            (d.add(i + 24) as *mut u64).write_unaligned(v3);
+            i += 32;
+        }
+        while i + 8 <= n {
+            let v = (s.add(i) as *const u64).read_unaligned();
+            (d.add(i) as *mut u64).write_unaligned(v);
+            i += 8;
+        }
+        while i < n {
+            *d.add(i) = *s.add(i);
+            i += 1;
+        }
+        dst
     }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        if (d as usize) <= (s as usize) || (d as usize) >= (s as usize).wrapping_add(n) {
+            return memcpy(dst, src, n);
+        }
+        let mut i = n;
+        while i >= 8 {
+            i -= 8;
+            let v = (s.add(i) as *const u64).read_unaligned();
+            (d.add(i) as *mut u64).write_unaligned(v);
+        }
+        while i > 0 {
+            i -= 1;
+            *d.add(i) = *s.add(i);
+        }
+        dst
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn memset(dst: *mut c_void, val: i32, n: usize) -> *mut c_void {
+        let d = dst as *mut u8;
+        let b = (val & 0xFF) as u8;
+        let pat64 = (b as u64) * 0x0101_0101_0101_0101u64;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            (d.add(i) as *mut u64).write_unaligned(pat64);
+            (d.add(i + 8) as *mut u64).write_unaligned(pat64);
+            (d.add(i + 16) as *mut u64).write_unaligned(pat64);
+            (d.add(i + 24) as *mut u64).write_unaligned(pat64);
+            i += 32;
+        }
+        while i + 8 <= n {
+            (d.add(i) as *mut u64).write_unaligned(pat64);
+            i += 8;
+        }
+        while i < n {
+            *d.add(i) = b;
+            i += 1;
+        }
+        dst
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+        let pa = a as *const u8;
+        let pb = b as *const u8;
+        let mut i = 0usize;
+        while i < n {
+            let va = *pa.add(i);
+            let vb = *pb.add(i);
+            if va != vb {
+                return (va as i32) - (vb as i32);
+            }
+            i += 1;
+        }
+        0
+    }
+
+    type LinuxAllocFn = unsafe extern "C" fn(usize) -> *mut u8;
+    type LinuxFreeFn = unsafe extern "C" fn(*mut u8, usize);
+
+    static mut G_ALLOC_FN: Option<LinuxAllocFn> = None;
+    static mut G_FREE_FN: Option<LinuxFreeFn> = None;
 
     pub struct LinuxKernelPool;
 
     impl KernelPoolAlloc for LinuxKernelPool {
         #[inline]
         unsafe fn alloc_bytes(size: usize) -> *mut u8 {
-            vmem_linux_pool_alloc(size)
+            if let Some(f) = *core::ptr::addr_of!(G_ALLOC_FN) {
+                f(size)
+            } else {
+                core::ptr::null_mut()
+            }
         }
 
         #[inline]
         unsafe fn free_bytes(ptr: *mut u8, size: usize) {
             if !ptr.is_null() {
-                vmem_linux_pool_free(ptr, size);
+                if let Some(f) = *core::ptr::addr_of!(G_FREE_FN) {
+                    f(ptr, size);
+                }
             }
         }
     }
@@ -1640,7 +1738,14 @@ pub mod linux_ring0 {
     static mut G_LINUX_ZRAM: Option<ZRamBlockDevice<LinuxKernelPool>> = None;
 
     #[no_mangle]
-    pub unsafe extern "C" fn vmem_zram_rust_init(num_pages: usize, max_pool_bytes: u64) -> i32 {
+    pub unsafe extern "C" fn vmem_zram_rust_init(
+        num_pages: usize,
+        max_pool_bytes: u64,
+        alloc_fn: LinuxAllocFn,
+        free_fn: LinuxFreeFn,
+    ) -> i32 {
+        *core::ptr::addr_of_mut!(G_ALLOC_FN) = Some(alloc_fn);
+        *core::ptr::addr_of_mut!(G_FREE_FN) = Some(free_fn);
         let cap = if max_pool_bytes == 0 {
             ZRAM_MAX_PHYSICAL_POOL_BYTES
         } else {

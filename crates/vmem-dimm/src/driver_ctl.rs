@@ -372,9 +372,18 @@ pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String
         ));
     }
 
-    // Strip `.eh_frame` so `ld -r` / `objtool` sees pure freestanding Ring-0 sections.
+    // Strip `.eh_frame` and localize freestanding memory helpers so `vmem_zram_rust.o` has ZERO
+    // external undefined symbols (`0` `@GOTPCREL` / `R_X86_64_REX_GOTPCRELX` relocations!) and
+    // zero symbol collisions with `vmlinux`.
     let _ = Command::new("objcopy")
-        .arg("--remove-section=.eh_frame")
+        .args([
+            "--remove-section=.eh_frame",
+            "--localize-symbol=memcpy",
+            "--localize-symbol=memmove",
+            "--localize-symbol=memset",
+            "--localize-symbol=memcmp",
+            "--localize-symbol=rust_eh_personality",
+        ])
         .arg(&rust_obj)
         .output();
 
@@ -1007,10 +1016,20 @@ pub fn install_linux_zram_module(
         .output()
         .map_err(|e| format!("Failed to invoke `insmod`: {e}"))?;
     if !ins.status.success() {
+        let dmesg_tail = Command::new("dmesg")
+            .output()
+            .ok()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let lines: Vec<&str> = s.lines().rev().take(15).collect();
+                lines.into_iter().rev().collect::<Vec<&str>>().join("\n")
+            })
+            .unwrap_or_default();
         return Err(format!(
-            "`insmod {}` failed: {}",
+            "`insmod {}` failed: {}\ndmesg tail:\n{}",
             ko_path.display(),
-            String::from_utf8_lossy(&ins.stderr).trim()
+            String::from_utf8_lossy(&ins.stderr).trim(),
+            dmesg_tail
         ));
     }
 

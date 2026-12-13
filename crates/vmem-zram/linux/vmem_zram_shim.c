@@ -40,12 +40,10 @@ struct vmem_zram_driver_stats {
     u64 total_write_requests;
 };
 
-/* Prototypes required under Linux 6.8+ `-Wmissing-prototypes` */
-void *vmem_linux_pool_alloc(size_t size);
-void vmem_linux_pool_free(void *ptr, size_t size);
-
 /* Direct `#![no_std]` Rust FFI symbols from `crates/vmem-zram/src/lib.rs` (`linux_ring0`) */
-extern int  vmem_zram_rust_init(size_t num_pages, u64 max_pool_bytes);
+extern int  vmem_zram_rust_init(size_t num_pages, u64 max_pool_bytes,
+                                void *(*alloc_fn)(size_t),
+                                void (*free_fn)(void *, size_t));
 extern void vmem_zram_rust_exit(void);
 extern int  vmem_zram_rust_write_page(size_t p_idx, size_t in_page, const u8 *src, size_t len);
 extern int  vmem_zram_rust_read_page(size_t p_idx, size_t in_page, u8 *dst, size_t len);
@@ -59,7 +57,7 @@ static size_t g_num_pages;
 static bool g_in_module_init;
 static spinlock_t g_stripe_locks[VMEM_ZRAM_STRIPES];
 
-void *vmem_linux_pool_alloc(size_t size)
+static void *vmem_linux_pool_alloc(size_t size)
 {
     if (unlikely(size == 0))
         return NULL;
@@ -68,7 +66,7 @@ void *vmem_linux_pool_alloc(size_t size)
     return kmalloc(size, GFP_NOWAIT | __GFP_NOWARN | __GFP_NOMEMALLOC);
 }
 
-void vmem_linux_pool_free(void *ptr, size_t size)
+static void vmem_linux_pool_free(void *ptr, size_t size)
 {
     (void)size;
     if (likely(ptr != NULL))
@@ -248,7 +246,8 @@ static int __init vmem_zram_module_init(void)
         spin_lock_init(&g_stripe_locks[i]);
 
     g_in_module_init = true;
-    err = vmem_zram_rust_init(g_num_pages, pool_cap_bytes);
+    err = vmem_zram_rust_init(g_num_pages, pool_cap_bytes,
+                              vmem_linux_pool_alloc, vmem_linux_pool_free);
     g_in_module_init = false;
     if (err != 0)
         return err;

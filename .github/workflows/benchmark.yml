@@ -191,7 +191,7 @@ jobs:
       - name: Install Linux Kernel Headers & Native zram.ko Module for Ring-0 Duel
         run: |
           sudo apt-get update -yq
-          sudo apt-get install -yq "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" || true
+          sudo apt-get install -yq dwarves "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" || true
 
       - name: Build release benchmark binaries
         run: cargo build --release -p hyperram-v3 -p flashstream-engine -p vmem-gguf -p vmem-dimm
