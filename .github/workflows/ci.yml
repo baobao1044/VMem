@@ -36,6 +36,11 @@ jobs:
       - name: Workspace release test suite (--test-threads=1)
         run: cargo test --workspace --release -- --test-threads=1
 
+      - name: Build vmem-dimm shared library & verify Zero-Admin Python SDK
+        run: |
+          cargo build --release -p vmem-dimm
+          python sdk/python/vmem_accel.py --self-test
+
   ubuntu-x86_64:
     name: Ubuntu Linux x86_64 Zero-Warning Check & Release Tests
     runs-on: ubuntu-latest
@@ -59,3 +64,8 @@ jobs:
 
       - name: Workspace release test suite (--test-threads=1)
         run: cargo test --workspace --release -- --test-threads=1
+
+      - name: Build libvmem_dimm.so & verify Zero-Admin Python SDK
+        run: |
+          cargo build --release -p vmem-dimm
+          python3 sdk/python/vmem_accel.py --self-test

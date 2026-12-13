@@ -40,7 +40,8 @@ pub use dimm::{
 pub use ffi_alloc::{
     vmem_dimm_alloc, vmem_dimm_count_between_u32, vmem_dimm_count_ge_u32, vmem_dimm_create,
     vmem_dimm_destroy, vmem_dimm_elastic_tick, vmem_dimm_fork, vmem_dimm_free, vmem_dimm_memcpy,
-    vmem_dimm_memset, vmem_dimm_sum_u32, HyperDimmGlobalAlloc, VMemDimmCStats,
+    vmem_dimm_memset, vmem_dimm_squeeze, vmem_dimm_sum_u32, vmem_dimm_write_u32,
+    HyperDimmGlobalAlloc, VMemDimmCStats,
 };
 pub use governor::{AppPolicyRow, MemoryGovernor};
 pub use gui::{run_control_center, run_native_gui};

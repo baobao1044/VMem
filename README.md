@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/baobao1044/VMem/releases/tag/v5.0.0">
-    <img src="https://img.shields.io/badge/Release-v5.1.0-6366f1?style=flat" alt="Release v5.1.0" />
+  <a href="https://github.com/baobao1044/VMem/releases/tag/v5.2.0">
+    <img src="https://img.shields.io/badge/Release-v5.2.0%20Zero--Admin%20%2B%20SDK-6366f1?style=flat" alt="Release v5.2.0" />
   </a>
   <a href="https://github.com/baobao1044/VMem/actions/workflows/ci.yml">
     <img src="https://github.com/baobao1044/VMem/actions/workflows/ci.yml/badge.svg" alt="VMem CI" />
@@ -22,7 +22,7 @@
     <img src="https://img.shields.io/badge/Paper-EN%20%2B%20VI%20(7%20Theorems)-38bdf8?style=flat" alt="Research Paper" />
   </a>
   <img src="https://img.shields.io/badge/Rust-26%20Pure%20std%2Fno__std%20Crates%20%7C%200%20Deps-f97316?style=flat" alt="Pure Rust 26 Crates 0 Dependencies" />
-  <img src="https://img.shields.io/badge/Ring--0-Win11%20WDM%20zram%2016.6%20GB%2Fs%20%7C%201.13M%20IOPS-8b5cf6?style=flat" alt="Win11 Ring-0 WDM zram" />
+  <img src="https://img.shields.io/badge/Ring--0%20%2B%20Slot--2-19.4%20GB%2Fs%20%26%204.62M%20IOPS%20zram%20%7C%201664%20GB%2Fs%20HyperDIMM-8b5cf6?style=flat" alt="Dual-OS Ring-0 zram and Zero-Admin HyperDIMM" />
   <img src="https://img.shields.io/badge/OS-Windows%20%2B%20Ubuntu%20Linux%20x86__64-0ea5e9?style=flat" alt="Windows + Ubuntu Linux x86_64" />
   <img src="https://img.shields.io/badge/GPUs-NVIDIA%20Tesla%20T4%20%2B%20AMD%20%2B%20Intel%20OpenCL-10b981?style=flat" alt="NVIDIA Tesla T4 + AMD + Intel OpenCL" />
 </p>
@@ -33,8 +33,8 @@
 ### *Hệ Phân Cấp Bộ Nhớ SIMD Không Giải Nén, VRAM Song GPU & Lưu Trữ Flash Không Hao Mòn*
 
 **Author & Copyright Holder / Tác giả & Chủ sở hữu Bản quyền:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
-**Version / Phiên bản:** **`v5.1.0`** — **26 Pure-`std` & `#![no_std]` Ring-0 Rust Crates** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Windows 11 `#![no_std]` 64-Stripe Ring-0 WDM Swap Driver `vmem_zram.sys` [`16.63 GB/s` · `1,134,779 IOPS`], Demand-Paged Slot-2 `HyperDIMM` [`1,090.71 GB/s`], Win64 & Linux `W^X` AVX2/EVEX/SSE2 JIT, Zero-CUDA Multi-Vendor OpenCL + CUDA PTX, Native `1.58-Bit` `T-MAC` / `MLA` / `Radix-CoW` KV / `CATS` SwiGLU, `IoRing`/`io_uring` Direct-DMA, Hardware Intel RAPL)  
-**Flagship Scientific Papers & Releases:** [**`PAPER.md` (English Paper v5.1)**](PAPER.md) | [**`PAPER_VI.md` (Tiếng Việt v5.1)**](PAPER_VI.md) | [**Ring-0 `vmem_zram.sys` & `HyperDIMM` Report**](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | [**Independent Validation (`DuckDB` · `FAISS` · `PyTorch` · `Blosc2`)**](validation/RESULTS_REPORT.md) | [**`CHANGELOG.md` (`v5.1.0`)**](CHANGELOG.md)
+**Version / Phiên bản:** **`v5.2.0`** — **26 Pure-`std` & `#![no_std]` Ring-0 Rust Crates + Zero-Admin Production Accelerator & C/Python/Rust SDK** (`edition = "2021"`, **`0` external `crates.io` dependencies**, 1-Click Zero-Admin Slot-2 `HyperDIMM` Desktop/Tray App & C/Python/Rust SDK [`1,090.71–1,664.45 GB/s` SIMD · `4,400.95 GB/s` CoW · `0%` UAC / Secure Boot & Anticheat Safe], Dual-OS `#![no_std]` 64-Stripe Ring-0 Swap Drivers: Windows 11 `vmem_zram.sys` [`16.63 GB/s` · `1.13M IOPS`] & Linux Kernel `7.0` `vmem_zram.ko` [`19.36 GB/s` · `4.62M IOPS`, beating native `zram.ko` across 5/5 metrics], Win64 & Linux `W^X` AVX2/EVEX/SSE2 JIT, Zero-CUDA Multi-Vendor OpenCL + CUDA PTX, Native `1.58-Bit` `T-MAC` / `MLA` / `Radix-CoW` KV / `CATS` SwiGLU, `IoRing`/`io_uring` Direct-DMA, Hardware Intel RAPL)  
+**Production Quickstart, Scientific Papers & Releases:** [**`QUICKSTART.md` (1-Click Zero-Admin App & C/Python/Rust SDK)**](QUICKSTART.md) | [**`PAPER.md` (English Paper v5.2)**](PAPER.md) | [**`PAPER_VI.md` (Tiếng Việt v5.2)**](PAPER_VI.md) | [**Dual-OS `vmem_zram` & `HyperDIMM` Report**](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | [**Independent Validation (`DuckDB` · `FAISS` · `PyTorch` · `Blosc2`)**](validation/RESULTS_REPORT.md) | [**`CHANGELOG.md` (`v5.2.0`)**](CHANGELOG.md)
 
 ---
 
@@ -111,7 +111,7 @@
 | **3. *"How can `56.38B` (`29.84 GiB`) & `122.6B` (`34.12 GiB`) run on `15 GiB` T4 (`0B` Swap), and how does VMem beat `INT4` / `MHA`?"*** | Exact **worst-case tail prefix-sum** `-ncmoe` solver + `-np 1` KV + **Anti-Belady `2 MiB` THP `CPU_REPACK`** + `QD=16` `1.24M–1.56M tok/s` Row-Slab `EngramAccelerator`. `VMem v5` adds **Native `1.58-Bit TQ1_0` (`2.68x` smaller, up to `361.7 GB/s` `2-Bit` AVX2)**, **`Radix-CoW` 3-Tier KV (`42.6x–155.2x` RAG)**, **Matrix-Absorbed `MLA` (`204.8x–341.3x` smaller, `2.52x` GPU)**, **`Gated-DeltaNet` (`132.4x`)**, **`CATS` SwiGLU (`1.75x–3.10x`)**, & opt-in **`0-ULP` `Kulisch i64` determinism**. | [`sub2bit.rs`](crates/vmem-gguf/src/sub2bit.rs) · [`radix_cow_kv.rs`](crates/vmem-gguf/src/radix_cow_kv.rs) · [`mla_deltanet.rs`](crates/vmem-gguf/src/mla_deltanet.rs) · [`cats_swiglu.rs`](crates/vmem-gguf/src/cats_swiglu.rs) | On **`256`-expert Top-`8` Sparse-MoE**, `B=5..9` draft batching triggers `15%–25%` expert fanout (`40.03 -> 36.88 tok/s`). On 5-CU Radeon 520, `2-Bit Crumb` fluctuates `0.94x–1.13x` vs `INT4` (`1.58-Bit TQ1_0` stays `1.04x–1.19x` at `2.68x` smaller VRAM). |
 | **4. *"Do multi-spill evictions, `.fls` re-saves, or `FP16` subnormals silently corrupt bytes?"*** | Every spilled/restored page (`0 B` shadow RAM in `Radix-CoW` & `HyperRamSpillStore`) and `.fls` superblock verifies **FIPS 180-4 `SHA-256`**, updates live manifests across multi-wave merge compactions, preserves payload on reopen-resave, and passes **exhaustive round-trip tests across all `63,488` finite IEEE-754 `FP16` values** (including all `2,046` subnormals). | [`spill.rs`](crates/hyperram-engine/src/spill.rs) · [`superblock.rs`](crates/midas-store/src/superblock.rs) · [`quant.rs`](crates/hyperram-vram/src/quant.rs) | On Tesla T4, v5 `2D GQA Split-KV` cuts KV decode to **`0.0446 ms`** (`6.32x` faster than T4 `FP32` KV & `5.17x` vs `PyTorch SDPA FP16` at `7.11x` context); on small L2-resident `2048x4096`, `1.58-Bit TQ1_0` runs `0.0359 ms` vs `INT4` `0.0324 ms` at `2.68x` smaller VRAM. |
 | **5. *"Is `WAF = 1.000` only simulated, and does custom `W^X` JIT risk `RWX` / ABI corruption?"*** | Verified on **real `Samsung 870 EVO SATA` (`63.0x` faster `sync_all`: `7.26s -> 0.12s`)** & **`JMicron USB` (`28.8x` 3k-file pack)**, backed in v5 by live **Win11 `CreateIoRing` + `FILE_FLAG_NO_BUFFERING`** & **Linux `io_uring` + `O_DIRECT`** Direct-DMA (`<= 16 MiB` ring) + `AVX2` IEEE-754 `Byte-Shuffle + 4-way rANS`. JIT enforces `RW -> RX` (`0x20` / `r-xp`) + **0-bit XOR canaries across all 18 Win64 callee-saved GPR+XMM registers**. | [`hyperram-jit`](crates/hyperram-jit/src/lib.rs) · [`superblock.rs`](crates/midas-store/src/superblock.rs) · [`delta-lz`](crates/delta-lz/src/lib.rs) | Under Windows 11 `VBS=2` / HVCI, Hyper-V blocks unprivileged Ring-0 IMC PMCs; VMem reports only sanctioned user-mode counters (`0.19%`-calibrated `pdh.dll` EMI RAPL, `RDTSCP`, `IOCTL_DISK_PERFORMANCE`). |
-| **6. *"Can a pure-Rust `#![no_std]` Ring-0 WDM swap driver (`vmem_zram.sys`) & Slot-2 `HyperDIMM` expand live Windows `Committed` RAM with `0` BSOD?"*** | **`12,720`-byte** PE32+ links directly to WDK `ntoskrnl.lib` with **`0` `.rlib` (`0` linker-proven panic paths, `100%` `Not Paged`, `64`-stripe `KSPIN_LOCK`, `2.5 GiB` pool cap)**. Verified across **`7.9M` live Ring-0 IRPs (`0` BSOD)**: expands Windows `Committed` by **`+7.0 GiB`** (`NtCreatePagingFile`), hits **`16.63 GB/s` write (`TAG_ZERO`) · `8.87 / 9.88 GB/s` (`TAG_LZ4K`, `25.4x`) · `1,134,779` RND4K read IOPS (`153.4x` SATA SSD)**, survives **`16.46 GiB` `stress-ng --vm` overcommit (`1,966,080` dirty pages `100%` bit-exact)** alongside `HyperDIMM` **`12 GiB -> 457.5 MiB` (`1,090.71 GB/s` SUM)**. | [`vmem-zram`](crates/vmem-zram/src/lib.rs) · [`driver_ctl.rs`](crates/vmem-dimm/src/driver_ctl.rs) · [`VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | Self-signed Ring-0 `.sys` loading requires Windows `TestSigning` (or WHQL EV cert under UEFI Secure Boot / anti-cheat boot drivers like `vgk.sys`); Tier 1+2 (`MemCompression` + `NtSetSystemInformation(130)` CoW Combining) works `100%` under Secure Boot. |
+| **6. *"Can VMem run in everyday production with `0%` Admin / `0` drivers (Secure Boot + Anticheat ON), AND also beat OS kernel swap in Ring-0 across Windows 11 & Linux `7.0`?"*** | **Yes — Dual-Track Architecture (`v5.2.0`):** **(A) Zero-Admin Ring-3 Production App & C/Python/Rust SDK ([`QUICKSTART.md`](QUICKSTART.md)):** `vmem-dimm.exe` + `vmem_dimm.dll` / `libvmem_dimm.so` run `100%` unprivileged (drag-and-drop `.exe`/files, PE64 IAT / `LD_PRELOAD` hook: **`8,135x` CPython RSS amplification**, **`1,090.7–1,664.5 GB/s` SIMD `SUM`**, **`4,401 GB/s` `O(1)` CoW**). **(B) Optional `#![no_std]` 64-Stripe Ring-0 Drivers:** Win11 `vmem_zram.sys` (`12.7 KB`, `0` panic paths, **`+7.0 GiB` `Committed`**, **`16.63 GB/s` · `1.13M IOPS`**, `7.9M` IRPs `0` BSOD); Linux `7.0` `vmem_zram.ko` **beats native `zram.ko (lzo-rle)` 5/5** (**`19.36 GB/s` · `4.62M IOPS`**, **`1.77x` BDI pointer compression vs `zram.ko` `1.00x`**, **`1.73x` lower Mixed Swap RAM**, **`+284.5 MiB` `MemAvailable`**). | [`vmem-zram`](crates/vmem-zram/src/lib.rs) · [`gui.rs`](crates/vmem-dimm/src/gui.rs) · [`vmem_accel.py`](sdk/python/vmem_accel.py) · [`VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | Self-signed Ring-0 `.sys`/`.ko` drivers require Windows `TestSigning` or Linux `root`; the default **Zero-Admin Slot-2 Production App & SDK** requires **`0%` Admin/root, `0` kernel drivers, and keeps UEFI Secure Boot & Riot Vanguard/EAC untouched**. |
 
 **Zero-Trust Verification Without Even Cloning (Kiểm Chứng Không Cần Tin Tác Giả):**
 1. **Zero Supply-Chain Bloat:** Open [`Cargo.toml`](Cargo.toml) — **26 crates, `0` external `[dependencies]`** (`100%` auditable Rust `std` & `#![no_std]`).
@@ -392,20 +392,25 @@ pip install duckdb pyarrow faiss-cpu zstandard lz4 blosc2 numpy
 python3 validation/run_independent_validation.py --md-out validation_report.md
 ```
 
-### H. 3-Layer Ring-0 Kernel RAM Expansion, `vmem_zram.sys` Driver & Slot-2 `HyperDIMM` (`vmem-dimm`)
+### H. Zero-Admin Production Accelerator, C/Python/Rust SDK & Dual-OS Ring-0 `vmem_zram` (`vmem-dimm`)
+
+See [**`QUICKSTART.md`**](QUICKSTART.md) for 1-click `.zip`/`.tar.gz` usage, drag-and-drop `.exe`/folder acceleration, and C99/C++17 (`include/vmem_dimm.h`) + Python (`sdk/python/vmem_accel.py`) integration:
 
 ```powershell
-# Launch autonomous 3-layer System-Wide RAM Expansion & Windows System Tray daemon:
+# 1. Launch 1-Click Zero-Admin Desktop & System-Tray Accelerator (0% UAC, Secure Boot & Anticheat safe):
 cargo run --release -j 2 -p vmem-dimm
 
-# Check Ring-0 MemCompression, Cross-Process CoW Page Combining & vmem_zram.sys status (build / install under Admin + TestSigning):
-cargo run --release -j 2 -p vmem-dimm -- driver status
-cargo run --release -j 2 -p vmem-dimm -- driver build
+# 2. Verify Zero-Dependency Python 3 ctypes SDK (sum_u64 / count_ge / O(1) CoW fork):
+cargo build --release -j 2 -p vmem-dimm
+python sdk/python/vmem_accel.py --self-test
 
-# Multi-GiB Head-to-Head Arena (4..32 GiB), 10 GiB (894M-row) Cruncher & Transparent PE64 IAT Process Allocator Hook:
+# 3. Multi-GiB Arena (4..32 GiB), 10 GiB Cruncher & Transparent PE64 IAT / LD_PRELOAD App Hook:
 cargo run --release -j 2 -p vmem-dimm -- arena --gib 12
 cargo run --release -j 2 -p vmem-dimm -- crunch --stream-gib 10
-cargo run --release -j 2 -p vmem-dimm -- run --gib 12 -- python.exe -c "b = bytearray(8 * 1024**3); print(len(b))"
+cargo run --release -j 2 -p vmem-dimm -- run --gib 12 -- python -c "b = bytearray(512 * 1024**2); print(len(b))"
+
+# 4. Optional Ring-0 Compressed Swap Drivers (Win11 vmem_zram.sys & Linux 7.0 vmem_zram.ko vs zram.ko duel):
+cargo run --release -j 2 -p vmem-dimm -- driver status
 ```
 
 ---
@@ -420,7 +425,7 @@ If you refer to, build upon, or benchmark against **VMem (`HyperRAM`, `HyperVRAM
   title        = {{VMem --- Virtual Memory: Unified Decompression-Free SIMD RAM, Dual-GPU VRAM, Ring-0 Compressed Swap, and Zero-Wear Flash Storage Hierarchy}},
   year         = {2026},
   month        = {12},
-  version      = {5.1.0},
+  version      = {5.2.0},
   publisher    = {GitHub},
   url          = {https://github.com/baobao1044/VMem},
   note         = {GitHub: @baobao1044. Dual-licensed under PolyForm-Noncommercial-1.0.0 and VMem Commercial License}

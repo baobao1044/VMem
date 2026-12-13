@@ -243,6 +243,43 @@ pub unsafe extern "C" fn vmem_dimm_count_between_u32(
     dimm_count_between_u32(ptr_u32, len, lo, hi)
 }
 
+/// Streams `len` 32-bit unsigned integers from `src_u32` directly into compressed Slot-2 `VarPFOR`
+/// granules at `dst_u32` (`1` on success, `0` on failure) without faulting uncompressed pages.
+///
+/// # Safety
+/// `handle` must be valid, `dst_u32` must lie inside `handle` for `len` `u32` elements, and
+/// `src_u32` must be readable for `len` `u32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_write_u32(
+    handle: *const HyperDimm,
+    dst_u32: *mut u32,
+    src_u32: *const u32,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || dst_u32.is_null() || (len > 0 && src_u32.is_null()) {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    let slice = core::slice::from_raw_parts(src_u32, len);
+    i32::from((*handle).write_u32_fast(dst_u32, slice).is_ok())
+}
+
+/// Flushes dirty hot granules into Tier-2 compressed RAM and optionally decommits all unpinned
+/// hot pages (`decommit_all != 0`), dropping Hot Window physical RSS to `0 B`.
+///
+/// # Safety
+/// `handle` must be a valid [`HyperDimm`] pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_squeeze(handle: *const HyperDimm, decommit_all: i32) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    (*handle).flush_and_squeeze(decommit_all != 0);
+    1
+}
+
 /// Runs one dynamic elasticity tick against live OS physical RAM pressure and writes `out_stats`.
 ///
 /// # Safety

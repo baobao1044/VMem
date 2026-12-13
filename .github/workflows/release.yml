@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v5.0.0)"
+        description: "Release tag (e.g. v5.2.0)"
         required: true
-        default: "v5.0.0"
+        default: "v5.2.0"
 
 permissions:
   contents: write
@@ -48,21 +48,29 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build pure-std VMem release binaries (0 external crates)
+      - name: Build pure-std VMem release binaries & shared libraries (0 external crates)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release -p vmem-gguf -p hyperram-v3 -p flashstream-engine -p hyperram-engine
+        run: cargo build --release -p vmem-dimm -p vmem-gguf -p hyperram-v3 -p flashstream-engine -p hyperram-engine
 
-      - name: Package release archive (${{ matrix.target }})
+      - name: Package & verify release archive (${{ matrix.target }})
         shell: bash
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           STAGE="vmem-${TAG}-${{ matrix.target }}"
-          mkdir -p "$STAGE"
-          for bin in vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
+          mkdir -p "$STAGE/include" "$STAGE/sdk/python"
+          for bin in vmem-dimm vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
             cp "target/release/${bin}${{ matrix.ext }}" "$STAGE/"
           done
-          cp README.md LICENSE LICENSE-COMMERCIAL.md NOTICE CITATION.cff CHANGELOG.md "$STAGE/"
+          if [ "${{ matrix.target }}" = "x86_64-windows" ]; then
+            cp "target/release/vmem_dimm.dll" "$STAGE/"
+          else
+            cp "target/release/libvmem_dimm.so" "$STAGE/"
+          fi
+          cp include/vmem_dimm.h "$STAGE/include/"
+          cp sdk/python/vmem_accel.py "$STAGE/sdk/python/"
+          cp QUICKSTART.md README.md LICENSE LICENSE-COMMERCIAL.md NOTICE CITATION.cff CHANGELOG.md "$STAGE/"
+          python3 "$STAGE/sdk/python/vmem_accel.py" --self-test || python "$STAGE/sdk/python/vmem_accel.py" --self-test
           mkdir -p dist
           if [ "${{ matrix.target }}" = "x86_64-windows" ]; then
             powershell -Command "Compress-Archive -Path '${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"

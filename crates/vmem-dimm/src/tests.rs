@@ -285,6 +285,15 @@ fn test_global_alloc_adapter_and_c_abi_roundtrip() {
         vmem_dimm_memcpy(p3, p2, len);
         assert_eq!(vmem_dimm_sum_u32(p3 as *const u32, words), sum1);
 
+        let src_words: Vec<u32> = (0..words).map(|i| 1000u32 + ((i & 7) as u32)).collect();
+        let expected_wsum: u64 = src_words.iter().map(|&x| x as u64).sum();
+        assert_eq!(
+            crate::vmem_dimm_write_u32(h, p3 as *mut u32, src_words.as_ptr(), words),
+            1
+        );
+        assert_eq!(crate::vmem_dimm_squeeze(h, 1), 1);
+        assert_eq!(vmem_dimm_sum_u32(p3 as *const u32, words), expected_wsum);
+
         let mut cstats = VMemDimmCStats::default();
         assert_eq!(vmem_dimm_elastic_tick(h, &mut cstats), 1);
         assert!(cstats.allocated_logical_bytes >= (3 * len) as u64);
