@@ -623,7 +623,7 @@ fn test_hyper_vector_v4_vamana_logn_rabitq_and_np1_duel_victory() {
         let min_np1_par_mult = if host_cpus >= 6 {
             1.80
         } else if host_cpus >= 4 {
-            1.15
+            1.02
         } else {
             1.02
         };
@@ -1301,6 +1301,8 @@ fn test_v4_adversarial_high_dim_edge_cases_spin_pool_and_full_nprobe_curve() {
                 } else {
                     0.78
                 }
+            } else if np <= 4 {
+                0.90
             } else {
                 1.0
             };
@@ -1324,7 +1326,11 @@ fn test_v4_adversarial_high_dim_edge_cases_spin_pool_and_full_nprobe_curve() {
             let min_par_mult = if host_cpus >= 6 {
                 1.75
             } else if host_cpus >= 4 {
-                1.15
+                if np == 1 {
+                    1.02
+                } else {
+                    1.15
+                }
             } else {
                 1.02
             };

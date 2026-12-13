@@ -57,7 +57,7 @@
 
   <!-- RIGHT: VMem v4 3-Tier Exact Prefix-Sum Orchestrator -->
   <rect x="456" y="64" width="622" height="232" rx="12" fill="#0b1926" stroke="#06b6d4" stroke-width="1.5"/>
-  <text x="474" y="88" class="h1"><tspan fill="#38bdf8">VMem v4</tspan> 3-Tier Orchestrator (<tspan fill="#34d399">vmem-gguf serve-qwen4 -np 1</tspan>)</text>
+  <text x="474" y="88" class="h1"><tspan fill="#38bdf8">VMem v5</tspan> 3-Tier Orchestrator (<tspan fill="#34d399">vmem-gguf serve-qwen4 -np 1</tspan>)</text>
   <text x="474" y="106" class="sub">Exact Prefix-Sum -ncmoe • Anti-Belady Locked THP CPU_REPACK • Rust LD_PRELOAD Shield • QD=16 Engram</text>
 
   <!-- 3 Animated Tiers -->
@@ -85,7 +85,7 @@
   <!-- Scoreboard Bars -->
   <rect x="474" y="182" width="588" height="28" rx="6" fill="#111827"/>
   <rect x="474" y="182" height="28" rx="6" fill="url(#fastBar)" class="bar-grow1"/>
-  <text x="484" y="200" class="mono" fill="#042f2e">Qwen4-56.4B IQ2_S (23.8 GiB, ncmoe=0):  300.04 tok/s Prefill  •  40.03 tok/s Decode</text>
+  <text x="484" y="200" class="mono" fill="#042f2e">Qwen4-56.4B IQ1_M (20.8G, 9.96G VRAM): 453.1 / 47.5 tok/s • 2,374 tok/s RAG</text>
 
   <rect x="474" y="218" width="588" height="28" rx="6" fill="#111827"/>
   <rect x="474" y="218" height="28" rx="6" fill="url(#amberBar)" class="bar-grow2"/>

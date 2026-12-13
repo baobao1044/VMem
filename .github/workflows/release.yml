@@ -1,0 +1,108 @@
+name: VMem Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v5.0.0)"
+        required: true
+        default: "v5.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-windows
+            ext: ".exe"
+          - os: ubuntu-latest
+            target: x86_64-linux
+            ext: ""
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pure-std VMem release binaries (0 external crates)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release -p vmem-gguf -p hyperram-v3 -p flashstream-engine -p hyperram-engine
+
+      - name: Package release archive (${{ matrix.target }})
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          STAGE="vmem-${TAG}-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          for bin in vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
+            cp "target/release/${bin}${{ matrix.ext }}" "$STAGE/"
+          done
+          cp README.md LICENSE LICENSE-COMMERCIAL.md NOTICE CITATION.cff CHANGELOG.md "$STAGE/"
+          mkdir -p dist
+          if [ "${{ matrix.target }}" = "x86_64-windows" ]; then
+            powershell -Command "Compress-Archive -Path '${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"
+          else
+            tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+          fi
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish-assets:
+    name: Upload Release Archives & SHA256SUMS.txt
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          cd release-assets
+          sha256sum vmem-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${TAG}" vmem-* SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber

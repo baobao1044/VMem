@@ -56,7 +56,7 @@
 
   <!-- Header -->
   <text x="36" y="46" class="title">VMem v5.0 <tspan fill="#38bdf8">— Virtual Memory</tspan></text>
-  <text x="36" y="68" class="sub">Zero-Decompression SIMD/EVEX RAM • 3-Vendor GPU 1.58b/MLA/Radix-CoW AI • Direct-DMA Zero-Wear FlashStream  |  24 Pure std Crates • 0 Deps</text>
+  <text x="36" y="68" class="sub">Zero-Decompression SIMD/EVEX RAM • 3-Vendor GPU 1.58b/MLA/Radix-CoW AI • Direct-DMA FlashStream  |  Independent Validated: DuckDB • FAISS • PyTorch • Blosc2</text>
 
   <!-- Author pill -->
   <rect x="858" y="24" width="206" height="30" rx="15" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
@@ -113,11 +113,11 @@
     <rect y="14" width="210" height="14" fill="url(#amberGrad)"/>
     <text x="105" y="19" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="11.5" fill="#451a03">L2 • 3-GPU HYPERVRAM &amp; SOTA AI</text>
     <text x="16" y="54" class="tier-title">1.58b T-MAC • MLA • Radix-CoW</text>
-    <text x="16" y="84" class="tier-metric" fill="#fbbf24">690.8 GB/s</text>
-    <text x="16" y="104" class="tier-desc">• Native 1.58b/2b GPU+CPU (362 GB/s)</text>
-    <text x="16" y="121" class="tier-desc">• Radix-CoW KV (155x) • MLA (205x)</text>
-    <text x="16" y="138" class="tier-desc">• CATS SwiGLU (3.1x) • DeltaNet (132x)</text>
-    <text x="16" y="155" class="tier-desc">• Qwen4-56B (300/40) &amp; 122.6B on T4</text>
+    <text x="16" y="84" class="tier-metric" fill="#fbbf24">1,036.4 GB/s</text>
+    <text x="16" y="104" class="tier-desc">• 1.58b T-MAC T4: 934.2 GB/s (19×)</text>
+    <text x="16" y="121" class="tier-desc">• Radix-CoW (52×–155×) • MLA (205×)</text>
+    <text x="16" y="138" class="tier-desc">• Beats PyTorch FP16 2.1×–5.2× (T4)</text>
+    <text x="16" y="155" class="tier-desc">• Qwen4-56B: 453/47.5 tok/s (9.96G)</text>
   </g>
 
   <!-- TIER 4: FlashStream Zero-Wear Direct-DMA SSD -->

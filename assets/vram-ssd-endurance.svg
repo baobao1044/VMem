@@ -61,6 +61,6 @@
     <text x="224" y="16" class="mono" fill="#34d399">C: 0.12s (63×) | 3k files: 0.23s (28.8×)</text>
   </g>
 
-  <text x="578" y="216" class="mono" fill="#34d399">WAF = 1.000 • 0 QLC Block Erases • 5.38× Less NAND Writes</text>
-  <text x="578" y="233" class="sub">VectorCDC AVX2 (4.35 GB/s) + Odess Delta + LeaFTL Learned Index</text>
+  <text x="578" y="216" class="mono" fill="#34d399">WAF = 1.000 • 0 QLC Erases • Beats zstd-L9 &amp; Blosc2 on AI Tensors</text>
+  <text x="578" y="233" class="sub">VectorCDC (4.35 GB/s) + ByteShuffle rANS4 (2.38×–3.92×) + LeaFTL</text>
 </svg>
