@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+# Kbuild recipe linking `#![no_std]` Pure-Rust 64-Stripe `vmem_zram_rust.o_shipped`
+# with Linux x86_64 block/swap driver shim `vmem_zram_shim.c` -> `vmem_zram.ko`.
+
+obj-m += vmem_zram.o
+vmem_zram-y := vmem_zram_shim.o vmem_zram_rust.o
+OBJECT_FILES_NON_STANDARD_vmem_zram_rust.o := y

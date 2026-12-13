@@ -506,4 +506,13 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(health.kernel_integrity, "Unmodified");
     assert_eq!(health.secure_boot, "Compatible");
     assert_eq!(health.compression_mode, "Lossless");
+
+    // 6. `/proc/vmem_zram` parser & cross-platform `userfaultfd` probe invariant
+    let sample_proc = "disk_logical_bytes=8589934592\nactive_non_zero_pages=262144\nzero_elided_pages=65536\ncompressed_pool_bytes=67108864\ntotal_read_requests=500000\ntotal_write_requests=600000\n";
+    let parsed_z = crate::driver_ctl::parse_proc_vmem_zram_str(sample_proc)
+        .expect("parse_proc_vmem_zram_str must parse /proc/vmem_zram key=value format");
+    assert_eq!(parsed_z.disk_logical_bytes, 8_589_934_592);
+    assert_eq!(parsed_z.compressed_pool_bytes, 67_108_864);
+    let uffd_probe = crate::os_pager::run_linux_userfaultfd_benchmark(32);
+    assert_eq!(uffd_probe.total_pages, 32);
 }

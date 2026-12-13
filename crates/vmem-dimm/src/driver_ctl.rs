@@ -14,6 +14,7 @@ use crate::kernel_tier::KernelTierController;
 
 pub const ZRAM_SERVICE_NAME: &str = "VMemZRam";
 
+#[cfg(windows)]
 fn find_first_matching_file(glob_ps_expr: &str) -> Option<PathBuf> {
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", glob_ps_expr])
@@ -95,8 +96,54 @@ pub fn check_zram_sys_signature_status(sys_path: &Path) -> String {
         .unwrap_or_else(|| "Unknown".to_string())
 }
 
-/// Builds `target/release/vmem_zram.sys` from `crates/vmem-zram/src/lib.rs` using `rustc` + MSVC
-/// `link.exe` + WDK `ntoskrnl.lib`, and automatically Authenticode-signs it when running elevated.
+/// Parses `/proc/vmem_zram` key=value telemetry emitted by `vmem_zram.ko` on Linux.
+pub fn parse_proc_vmem_zram_str(content: &str) -> Option<VMemZRamDriverStats> {
+    let mut st = VMemZRamDriverStats::default();
+    let mut matched = 0usize;
+    for line in content.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let Ok(num) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k.trim() {
+            "disk_logical_bytes" => {
+                st.disk_logical_bytes = num;
+                matched += 1;
+            }
+            "active_non_zero_pages" => {
+                st.active_non_zero_pages = num;
+                matched += 1;
+            }
+            "zero_elided_pages" => {
+                st.zero_elided_pages = num;
+                matched += 1;
+            }
+            "compressed_pool_bytes" => {
+                st.compressed_pool_bytes = num;
+                matched += 1;
+            }
+            "total_read_requests" => {
+                st.total_read_requests = num;
+                matched += 1;
+            }
+            "total_write_requests" => {
+                st.total_write_requests = num;
+                matched += 1;
+            }
+            _ => {}
+        }
+    }
+    if matched >= 4 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+/// Builds `target/release/vmem_zram.sys` (Windows WDM) or `target/release/vmem_zram.ko` (Linux Kbuild).
+#[cfg(windows)]
 pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String> {
     let src_lib = workspace_root.join("crates\\vmem-zram\\src\\lib.rs");
     if !src_lib.is_file() {
@@ -200,6 +247,150 @@ pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String
     }
 
     Ok(out_sys)
+}
+
+#[cfg(not(windows))]
+pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String> {
+    let src_lib = workspace_root.join("crates/vmem-zram/src/lib.rs");
+    let src_shim = workspace_root.join("crates/vmem-zram/linux/vmem_zram_shim.c");
+    let src_kbuild = workspace_root.join("crates/vmem-zram/linux/Kbuild");
+    for p in [&src_lib, &src_shim, &src_kbuild] {
+        if !p.is_file() {
+            return Err(format!("Missing Linux Ring-0 driver source `{}`", p.display()));
+        }
+    }
+
+    let uname_out = Command::new("uname")
+        .arg("-r")
+        .output()
+        .map_err(|e| format!("Failed to invoke `uname -r`: {e}"))?;
+    let krel = String::from_utf8_lossy(&uname_out.stdout).trim().to_string();
+    if krel.is_empty() {
+        return Err("`uname -r` returned an empty kernel release string".to_string());
+    }
+    let kdir = PathBuf::from(format!("/lib/modules/{krel}/build"));
+    if !kdir.is_dir() {
+        return Err(format!(
+            "Linux kernel headers directory `{}` not found (install `linux-headers-{krel}`)",
+            kdir.display()
+        ));
+    }
+
+    let out_dir = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf())
+        .join("target/release");
+    let build_dir = out_dir.join("linux_ko_build");
+    let _ = std::fs::remove_dir_all(&build_dir);
+    std::fs::create_dir_all(&build_dir)
+        .map_err(|e| format!("Failed to create `{}`: {e}", build_dir.display()))?;
+
+    std::fs::copy(&src_shim, build_dir.join("vmem_zram_shim.c"))
+        .map_err(|e| format!("Failed to stage `vmem_zram_shim.c`: {e}"))?;
+    std::fs::copy(&src_kbuild, build_dir.join("Kbuild"))
+        .map_err(|e| format!("Failed to stage `Kbuild`: {e}"))?;
+    std::fs::write(build_dir.join("Makefile"), "include $(src)/Kbuild\n")
+        .map_err(|e| format!("Failed to write staging `Makefile`: {e}"))?;
+
+    let rust_obj = build_dir.join("vmem_zram_rust.o_shipped");
+    let rustc_bin = std::env::var("RUSTC")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            if Command::new("rustc").arg("--version").output().is_ok() {
+                Some(PathBuf::from("rustc"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            std::env::var("SUDO_USER")
+                .ok()
+                .map(|u| PathBuf::from(format!("/home/{u}/.cargo/bin/rustc")))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            let p = PathBuf::from("/home/runner/.cargo/bin/rustc");
+            if p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("rustc"));
+
+    let rc = Command::new(&rustc_bin)
+        .arg(&src_lib)
+        .args([
+            "--crate-name",
+            "vmem_zram",
+            "--edition",
+            "2021",
+            "--crate-type",
+            "staticlib",
+            "--cfg",
+            "feature=\"linux-ko\"",
+            "-D",
+            "warnings",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "code-model=kernel",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "force-frame-pointers=yes",
+            "-C",
+            "strip=debuginfo",
+            "-C",
+            "target-feature=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2",
+        ])
+        .arg(format!("--emit=obj={}", rust_obj.display()))
+        .output()
+        .map_err(|e| format!("Failed to invoke `rustc`: {e}"))?;
+
+    if !rc.status.success() {
+        return Err(format!(
+            "rustc `#![no_std]` Linux Ring-0 object build failed:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        ));
+    }
+
+    // Strip `.eh_frame` so `ld -r` / `objtool` sees pure freestanding Ring-0 sections.
+    let _ = Command::new("objcopy")
+        .arg("--remove-section=.eh_frame")
+        .arg(&rust_obj)
+        .output();
+
+    let mk = Command::new("make")
+        .arg("-C")
+        .arg(&kdir)
+        .arg(format!("M={}", build_dir.display()))
+        .arg("modules")
+        .output()
+        .map_err(|e| format!("Failed to invoke `make` for Kbuild: {e}"))?;
+
+    if !mk.status.success() {
+        return Err(format!(
+            "Kbuild `vmem_zram.ko` failed:\n{}\n{}",
+            String::from_utf8_lossy(&mk.stdout),
+            String::from_utf8_lossy(&mk.stderr)
+        ));
+    }
+
+    let built_ko = build_dir.join("vmem_zram.ko");
+    if !built_ko.is_file() {
+        return Err(format!("Expected `{}` was not produced", built_ko.display()));
+    }
+    let out_ko = out_dir.join("vmem_zram.ko");
+    std::fs::copy(&built_ko, &out_ko)
+        .map_err(|e| format!("Failed to copy `vmem_zram.ko`: {e}"))?;
+    Ok(out_ko)
 }
 
 #[cfg(windows)]
@@ -488,7 +679,8 @@ pub fn query_live_zram_driver_stats() -> Option<VMemZRamDriverStats> {
     }
     #[cfg(not(windows))]
     {
-        None
+        let txt = std::fs::read_to_string("/proc/vmem_zram").ok()?;
+        parse_proc_vmem_zram_str(&txt)
     }
 }
 
@@ -523,7 +715,7 @@ pub fn query_zram_service_running() -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        Path::new("/proc/vmem_zram").exists() || Path::new("/dev/vmem_zram0").exists()
     }
 }
 
@@ -533,8 +725,17 @@ pub fn print_driver_status() {
     let snap = &kt.snapshot;
     let svc_running = query_zram_service_running();
     let vgk_running = query_riot_vanguard_running();
+    let drv_label = if cfg!(windows) {
+        "vmem_zram.sys"
+    } else {
+        "vmem_zram.ko"
+    };
     let sig_status = if snap.zram_driver_sys_built {
-        check_zram_sys_signature_status(Path::new(&snap.zram_driver_path))
+        if cfg!(windows) {
+            check_zram_sys_signature_status(Path::new(&snap.zram_driver_path))
+        } else {
+            "ELF64-Kbuild".to_string()
+        }
     } else {
         "NotBuilt".to_string()
     };
@@ -543,9 +744,9 @@ pub fn print_driver_status() {
     println!("  VMEM SYSTEM-WIDE KERNEL MEMORY & ZRAM DRIVER STATUS");
     println!("========================================================================================");
     println!(
-        "  [1] Quyền Quản trị (Admin)        : {}",
+        "  [1] Quyền Quản trị (Admin/Root)   : {}",
         if snap.is_elevated_admin {
-            "CÓ (Elevated Token)"
+            "CÓ (Elevated / Root UID 0)"
         } else {
             "KHÔNG (Chạy thường)"
         }
@@ -553,7 +754,11 @@ pub fn print_driver_status() {
     println!(
         "  [2] Kho Nén RAM Nhân Ring-0       : {} (Đang giữ {:.1} MiB nén trong RAM)",
         if snap.kernel_compression_active {
-            "ĐANG HOẠT ĐỘNG (MemCompression)"
+            if cfg!(windows) {
+                "ĐANG HOẠT ĐỘNG (MemCompression)"
+            } else {
+                "ĐANG HOẠT ĐỘNG (Linux zswap / vmem_zram)"
+            }
         } else {
             "ĐANG TẮT"
         },
@@ -565,16 +770,16 @@ pub fn print_driver_status() {
         (snap.cumulative_cow_pages_combined * 4096) as f64 / 1_048_576.0
     );
     println!(
-        "  [4] Swap Hệ Thống (Pagefiles)     : {:.2} GiB đang dùng / {:.2} GiB cấp phát",
+        "  [4] Swap Hệ Thống (Swap/Pagefile) : {:.2} GiB đang dùng / {:.2} GiB cấp phát",
         snap.pagefile_in_use_bytes as f64 / 1_073_741_824.0,
         snap.pagefile_allocated_bytes as f64 / 1_073_741_824.0
     );
     println!("----------------------------------------------------------------------------------------");
     println!(
-        "  [5] Driver Nhân `vmem_zram.sys`   : {}",
+        "  [5] Driver Nhân `{drv_label}`   : {}",
         if snap.zram_driver_sys_built {
             format!(
-                "ĐÃ BIÊN DỊCH (`{}` | Chữ ký SHA-256: {})",
+                "ĐÃ BIÊN DỊCH (`{}` | Định dạng: {})",
                 snap.zram_driver_path, sig_status
             )
         } else {
@@ -588,7 +793,13 @@ pub fn print_driver_status() {
     println!(
         "  [7] Trạng thái Dịch vụ `VMemZRam` : {}",
         if svc_running {
-            "ĐANG CHẠY TRONG RING-0 (\\Device\\VMemZRam0 — 8.0 GiB Swap Nén)"
+            if cfg!(windows) {
+                "ĐANG CHẠY TRONG RING-0 (\\Device\\VMemZRam0 — 8.0 GiB Swap Nén)"
+            } else {
+                "ĐANG CHẠY TRONG RING-0 (/dev/vmem_zram0 — 64-Stripe Rust LKM Active)"
+            }
+        } else if cfg!(not(windows)) {
+            "Sẵn sàng nạp bằng `sudo vmem-dimm driver install`"
         } else if snap.secure_boot_enabled {
             "Đang chờ tắt UEFI Secure Boot trong BIOS"
         } else if !snap.test_signing_enabled && vgk_running {
@@ -607,8 +818,13 @@ pub fn print_driver_status() {
         } else {
             1.0
         };
+        let dev_tag = if cfg!(windows) {
+            "\\\\.\\VMemZRam0"
+        } else {
+            "/dev/vmem_zram0"
+        };
         println!(
-            "  [8] Telemetry `\\\\.\\VMemZRam0`     : {:.1} MiB logic -> {:.1} MiB pool ({:.2}x) | ZeroPages={} | R/W={}/{}",
+            "  [8] Telemetry `{dev_tag}`     : {:.1} MiB logic -> {:.1} MiB pool ({:.2}x) | ZeroPages={} | R/W={}/{}",
             logical_active_mb,
             phys_pool_mb,
             ratio,
@@ -620,6 +836,7 @@ pub fn print_driver_status() {
     println!("========================================================================================");
 }
 
+#[cfg(windows)]
 pub fn install_or_start_zram_driver() -> Result<(), String> {
     let kt = KernelTierController::new();
     let snap = &kt.snapshot;
@@ -724,6 +941,7 @@ pub fn install_or_start_zram_driver() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn uninstall_zram_driver() -> Result<(), String> {
     let _ = Command::new("sc.exe")
         .args(["stop", ZRAM_SERVICE_NAME])
@@ -737,6 +955,134 @@ pub fn uninstall_zram_driver() -> Result<(), String> {
     } else {
         println!(
             "[VMemZRam] Dịch vụ `VMemZRam` không tồn tại hoặc đã được gỡ trước đó."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn install_linux_zram_module(
+    disksize_mb: usize,
+    max_pool_mb: usize,
+    activate_swap: bool,
+) -> Result<(), String> {
+    let mut kt = KernelTierController::new();
+    kt.refresh(false);
+    if !kt.snapshot.is_elevated_admin {
+        return Err("Need root (`sudo`) to `insmod vmem_zram.ko` into Linux Ring-0.".to_string());
+    }
+    let Some(ko_path) = KernelTierController::locate_zram_driver_sys() else {
+        return Err("`vmem_zram.ko` not found. Run `vmem-dimm driver build` first.".to_string());
+    };
+
+    if query_zram_service_running() {
+        let _ = uninstall_zram_driver();
+    }
+
+    let ins = Command::new("insmod")
+        .arg(&ko_path)
+        .arg(format!("disksize_mb={}", disksize_mb.max(16)))
+        .arg(format!("max_pool_mb={}", max_pool_mb.max(16)))
+        .output()
+        .map_err(|e| format!("Failed to invoke `insmod`: {e}"))?;
+    if !ins.status.success() {
+        return Err(format!(
+            "`insmod {}` failed: {}",
+            ko_path.display(),
+            String::from_utf8_lossy(&ins.stderr).trim()
+        ));
+    }
+
+    // Wait up to 2s for devtmpfs `/dev/vmem_zram0` or create node from `/proc/devices`
+    for _ in 0..20 {
+        if Path::new("/dev/vmem_zram0").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !Path::new("/dev/vmem_zram0").exists() {
+        if let Ok(devs) = std::fs::read_to_string("/proc/devices") {
+            for line in devs.lines() {
+                let mut it = line.split_whitespace();
+                if let (Some(maj), Some(name)) = (it.next(), it.next()) {
+                    if name == "vmem_zram" {
+                        let _ = Command::new("mknod")
+                            .args(["/dev/vmem_zram0", "b", maj, "0"])
+                            .output();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Optimize Linux VM swap-in cluster to 0 (single 4 KiB page) for zero read-ahead waste on RAM swap
+    let _ = std::fs::write("/proc/sys/vm/page-cluster", b"0\n");
+
+    println!(
+        "[VMemZRam] Loaded `{}` into Linux Ring-0 (`/dev/vmem_zram0`, {} MiB logical, {} MiB pool cap)!",
+        ko_path.display(),
+        disksize_mb,
+        max_pool_mb
+    );
+
+    if activate_swap {
+        let mk = Command::new("mkswap")
+            .arg("/dev/vmem_zram0")
+            .output()
+            .map_err(|e| format!("Failed to invoke `mkswap`: {e}"))?;
+        if !mk.status.success() {
+            return Err(format!(
+                "`mkswap /dev/vmem_zram0` failed: {}",
+                String::from_utf8_lossy(&mk.stderr).trim()
+            ));
+        }
+        let sw = Command::new("swapon")
+            .args(["-p", "100", "-d", "/dev/vmem_zram0"])
+            .output()
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(o)
+                } else {
+                    Command::new("swapon")
+                        .args(["-p", "100", "/dev/vmem_zram0"])
+                        .output()
+                }
+            })
+            .map_err(|e| format!("Failed to invoke `swapon`: {e}"))?;
+        if !sw.status.success() {
+            return Err(format!(
+                "`swapon -p 100 /dev/vmem_zram0` failed: {}",
+                String::from_utf8_lossy(&sw.stderr).trim()
+            ));
+        }
+        println!(
+            "[VMemZRam] Activated `/dev/vmem_zram0` as Priority-100 Ring-0 Compressed Swap (+{:.2} GiB)!",
+            disksize_mb as f64 / 1024.0
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn install_or_start_zram_driver() -> Result<(), String> {
+    install_linux_zram_module(8192, 4096, true)
+}
+
+#[cfg(not(windows))]
+pub fn uninstall_zram_driver() -> Result<(), String> {
+    let _ = Command::new("swapoff").arg("/dev/vmem_zram0").output();
+    let out = Command::new("rmmod")
+        .arg("vmem_zram")
+        .output()
+        .map_err(|e| format!("Failed to invoke `rmmod`: {e}"))?;
+    if out.status.success() {
+        println!("[VMemZRam] Unloaded `vmem_zram.ko` (`/dev/vmem_zram0`) cleanly.");
+    } else {
+        println!(
+            "[VMemZRam] `vmem_zram` not loaded or busy: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     Ok(())

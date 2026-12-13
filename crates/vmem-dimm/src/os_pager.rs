@@ -490,26 +490,43 @@ mod imp {
 
     pub fn os_reserve_region(bytes: usize) -> Result<*mut u8, String> {
         let map_failed = (-1isize) as *mut c_void;
-        // SAFETY: `PROT_NONE` anonymous private mapping reserves VA space with 0 physical RSS.
-        let ptr = unsafe {
+        let map_bytes = (bytes + 4095) & !4095;
+        let over = map_bytes
+            .checked_add(super::GRANULE_BYTES)
+            .ok_or_else(|| "mmap size overflow".to_string())?;
+        // SAFETY: Over-reserves by 64 KiB and unmaps unaligned head/tail so `base_ptr` is strictly
+        // 65,536-byte aligned (`posix_memalign` / `aligned_alloc` compatible up to 64 KiB!).
+        let raw = unsafe {
             mmap(
                 null_mut(),
-                bytes,
+                over,
                 PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
                 0,
             )
         };
-        if ptr == map_failed || ptr.is_null() {
-            Err(format!("mmap(PROT_NONE, {bytes} B) failed"))
-        } else {
-            Ok(ptr as *mut u8)
+        if raw == map_failed || raw.is_null() {
+            return Err(format!("mmap(PROT_NONE, {bytes} B) failed"));
         }
+        let raw_u = raw as usize;
+        let aligned_u = (raw_u + (super::GRANULE_BYTES - 1)) & !(super::GRANULE_BYTES - 1);
+        let head = aligned_u - raw_u;
+        let tail = super::GRANULE_BYTES - head;
+        unsafe {
+            if head > 0 {
+                let _ = munmap(raw, head);
+            }
+            if tail > 0 {
+                let _ = munmap((aligned_u + map_bytes) as *mut c_void, tail);
+            }
+        }
+        Ok(aligned_u as *mut u8)
     }
 
     pub unsafe fn os_release_region(base: *mut u8, bytes: usize) {
-        let _ = munmap(base as *mut c_void, bytes);
+        let map_bytes = (bytes + 4095) & !4095;
+        let _ = munmap(base as *mut c_void, map_bytes);
     }
 
     pub unsafe fn os_commit_rw(granule_addr: *mut u8, bytes: usize) -> Result<(), String> {
@@ -549,3 +566,296 @@ pub use imp::{
     install_global_fault_handler, os_commit_rw, os_decommit, os_protect_ro, os_protect_rw,
     os_release_region, os_reserve_region,
 };
+
+/// Result of benchmarking Linux kernel `userfaultfd` (`UFFDIO_COPY` / `UFFDIO_ZEROPAGE`) zero-signal-frame demand paging.
+#[derive(Debug, Clone, Default)]
+pub struct LinuxUffdBenchReport {
+    pub supported: bool,
+    pub total_pages: usize,
+    pub zero_pages_resolved: usize,
+    pub copy_pages_resolved: usize,
+    pub avg_fault_ns: f64,
+    pub logical_throughput_mbs: f64,
+    pub note: String,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_uffd {
+    use super::LinuxUffdBenchReport;
+    use core::ffi::c_void;
+    use core::ptr::null_mut;
+    use std::time::Instant;
+
+    const SYS_USERFAULTFD: i64 = 323;
+    const O_CLOEXEC: i32 = 0x0008_0000;
+    const UFFD_USER_MODE_ONLY: i32 = 1;
+
+    const PROT_READ: i32 = 0x1;
+    const PROT_WRITE: i32 = 0x2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+
+    const UFFD_API: u64 = 0xAA;
+    const UFFDIO_API: u64 = 0xC018_AA3F;
+    const UFFDIO_REGISTER: u64 = 0xC020_AA00;
+    const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
+    const UFFDIO_COPY: u64 = 0xC028_AA03;
+    const UFFDIO_ZEROPAGE: u64 = 0xC020_AA04;
+    const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+    const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UffdioRange {
+        start: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioRegister {
+        range: UffdioRange,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioCopy {
+        dst: u64,
+        src: u64,
+        len: u64,
+        mode: u64,
+        copy: i64,
+    }
+
+    #[repr(C)]
+    struct UffdioZeroPage {
+        range: UffdioRange,
+        mode: u64,
+        zeropage: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UffdMsg {
+        event: u8,
+        reserved1: u8,
+        reserved2: u16,
+        reserved3: u32,
+        arg_flags: u64,
+        arg_address: u64,
+        arg_ptid: u64,
+    }
+
+    extern "C" {
+        fn syscall(num: i64, ...) -> isize;
+        fn ioctl(fd: i32, req: u64, ...) -> i32;
+        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    pub fn bench_uffd(num_pages: usize) -> LinuxUffdBenchReport {
+        let pages = num_pages.clamp(16, 65_536);
+        let total_bytes = pages * 4096;
+        unsafe {
+            let mut uffd = syscall(SYS_USERFAULTFD, O_CLOEXEC | UFFD_USER_MODE_ONLY) as i32;
+            if uffd < 0 {
+                uffd = syscall(SYS_USERFAULTFD, O_CLOEXEC) as i32;
+            }
+            if uffd < 0 {
+                return LinuxUffdBenchReport {
+                    supported: false,
+                    total_pages: pages,
+                    note: "userfaultfd restricted by sysctl vm.unprivileged_userfaultfd=0 (using fast SIGSEGV engine)".to_string(),
+                    ..LinuxUffdBenchReport::default()
+                };
+            }
+
+            let mut api = UffdioApi {
+                api: UFFD_API,
+                features: 0,
+                ioctls: 0,
+            };
+            if ioctl(uffd, UFFDIO_API, &mut api as *mut UffdioApi) != 0 {
+                let _ = close(uffd);
+                return LinuxUffdBenchReport {
+                    supported: false,
+                    total_pages: pages,
+                    note: "UFFDIO_API handshake failed".to_string(),
+                    ..LinuxUffdBenchReport::default()
+                };
+            }
+
+            let map_failed = (-1isize) as *mut c_void;
+            let region = mmap(
+                null_mut(),
+                total_bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if region.is_null() || region == map_failed {
+                let _ = close(uffd);
+                return LinuxUffdBenchReport {
+                    supported: false,
+                    total_pages: pages,
+                    note: "mmap failed for uffd arena".to_string(),
+                    ..LinuxUffdBenchReport::default()
+                };
+            }
+            let base_addr = region as u64;
+            let mut reg = UffdioRegister {
+                range: UffdioRange {
+                    start: base_addr,
+                    len: total_bytes as u64,
+                },
+                mode: UFFDIO_REGISTER_MODE_MISSING,
+                ioctls: 0,
+            };
+            if ioctl(uffd, UFFDIO_REGISTER, &mut reg as *mut UffdioRegister) != 0 {
+                let _ = munmap(region, total_bytes);
+                let _ = close(uffd);
+                return LinuxUffdBenchReport {
+                    supported: false,
+                    total_pages: pages,
+                    note: "UFFDIO_REGISTER failed".to_string(),
+                    ..LinuxUffdBenchReport::default()
+                };
+            }
+
+            let pager_handle = std::thread::spawn(move || -> (usize, usize) {
+                let mut zero_cnt = 0usize;
+                let mut copy_cnt = 0usize;
+                let mut src_page = [0u8; 4096];
+                while zero_cnt + copy_cnt < pages {
+                    let mut msg = UffdMsg {
+                        event: 0,
+                        reserved1: 0,
+                        reserved2: 0,
+                        reserved3: 0,
+                        arg_flags: 0,
+                        arg_address: 0,
+                        arg_ptid: 0,
+                    };
+                    let n = read(
+                        uffd,
+                        (&mut msg as *mut UffdMsg) as *mut c_void,
+                        core::mem::size_of::<UffdMsg>(),
+                    );
+                    if n != core::mem::size_of::<UffdMsg>() as isize {
+                        break;
+                    }
+                    if msg.event != UFFD_EVENT_PAGEFAULT {
+                        continue;
+                    }
+                    let page_addr = msg.arg_address & !4095u64;
+                    let p_idx = ((page_addr - base_addr) / 4096) as usize;
+                    if (p_idx & 1) == 0 {
+                        let mut zp = UffdioZeroPage {
+                            range: UffdioRange {
+                                start: page_addr,
+                                len: 4096,
+                            },
+                            mode: 0,
+                            zeropage: 0,
+                        };
+                        if ioctl(uffd, UFFDIO_ZEROPAGE, &mut zp as *mut UffdioZeroPage) != 0 {
+                            break;
+                        }
+                        zero_cnt += 1;
+                    } else {
+                        let pat = (0x564D_0000u32 | (p_idx as u32)).to_le_bytes();
+                        for chunk in src_page.chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&pat);
+                        }
+                        let mut cp = UffdioCopy {
+                            dst: page_addr,
+                            src: src_page.as_ptr() as u64,
+                            len: 4096,
+                            mode: 0,
+                            copy: 0,
+                        };
+                        if ioctl(uffd, UFFDIO_COPY, &mut cp as *mut UffdioCopy) != 0 {
+                            break;
+                        }
+                        copy_cnt += 1;
+                    }
+                }
+                (zero_cnt, copy_cnt)
+            });
+
+            let t0 = Instant::now();
+            let base_u32 = region as *const u32;
+            let mut ok = true;
+            for p_idx in 0..pages {
+                let val = core::ptr::read_volatile(base_u32.add(p_idx * 1024));
+                let expected = if (p_idx & 1) == 0 {
+                    0u32
+                } else {
+                    0x564D_0000u32 | (p_idx as u32)
+                };
+                if val != expected {
+                    ok = false;
+                    break;
+                }
+            }
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+
+            let mut unreg = UffdioRange {
+                start: base_addr,
+                len: total_bytes as u64,
+            };
+            let _ = ioctl(uffd, UFFDIO_UNREGISTER, &mut unreg as *mut UffdioRange);
+            let _ = close(uffd);
+            let (z_cnt, c_cnt) = pager_handle.join().unwrap_or((0, 0));
+            let _ = munmap(region, total_bytes);
+
+            LinuxUffdBenchReport {
+                supported: ok && (z_cnt + c_cnt == pages),
+                total_pages: pages,
+                zero_pages_resolved: z_cnt,
+                copy_pages_resolved: c_cnt,
+                avg_fault_ns: (elapsed * 1e9) / (pages as f64),
+                logical_throughput_mbs: (total_bytes as f64 / 1_048_576.0) / elapsed,
+                note: if ok {
+                    "Kernel userfaultfd (UFFDIO_ZEROPAGE + UFFDIO_COPY) bit-exact PASS".to_string()
+                } else {
+                    "userfaultfd payload mismatch".to_string()
+                },
+            }
+        }
+    }
+}
+
+/// Benchmarks Linux kernel `userfaultfd` (`UFFDIO_ZEROPAGE` + `UFFDIO_COPY`) across `num_pages` 4 KiB pages.
+pub fn run_linux_userfaultfd_benchmark(num_pages: usize) -> LinuxUffdBenchReport {
+    #[cfg(target_os = "linux")]
+    {
+        linux_uffd::bench_uffd(num_pages)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LinuxUffdBenchReport {
+            supported: false,
+            total_pages: num_pages,
+            note: "userfaultfd is a Linux-only kernel demand-paging interface".to_string(),
+            ..LinuxUffdBenchReport::default()
+        }
+    }
+}

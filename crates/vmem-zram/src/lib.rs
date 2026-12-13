@@ -20,7 +20,7 @@
 //!   with WDK `ntoskrnl.lib` `/DRIVER:WDM /SUBSYSTEM:NATIVE /ENTRY:DriverEntry`) AND as a testable
 //!   workspace crate (`cargo test -p vmem-zram`).
 
-#![cfg_attr(feature = "kernel-sys", no_std)]
+#![cfg_attr(any(feature = "kernel-sys", feature = "linux-ko"), no_std)]
 
 pub const ZRAM_PAGE_BYTES: usize = 4096;
 pub const ZRAM_DEFAULT_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8.0 GiB logical virtual block device
@@ -558,6 +558,7 @@ pub struct ZRamBlockDevice<A: KernelPoolAlloc> {
     scratches_ptr: *mut ZRamCodecScratch, // Array of `ZRAM_STRIPES` (`64`) independent scratch buffers!
     stripe_stats_ptr: *mut ZRamStripeStats,
     num_pages: usize,
+    max_stripe_pool_bytes: u64,
     pub stats: VMemZRamDriverStats,
     _marker: core::marker::PhantomData<A>,
 }
@@ -565,9 +566,15 @@ pub struct ZRamBlockDevice<A: KernelPoolAlloc> {
 impl<A: KernelPoolAlloc> ZRamBlockDevice<A> {
     /// Initializes a 64-way lock-stripe-ready compressed RAM disk of `num_pages` (`4 KiB` each).
     pub unsafe fn create(num_pages: usize) -> Option<Self> {
+        Self::create_with_pool_cap(num_pages, ZRAM_MAX_PHYSICAL_POOL_BYTES)
+    }
+
+    /// Initializes a 64-way lock-stripe-ready compressed RAM disk with explicit physical RAM ceiling `max_pool_bytes`.
+    pub unsafe fn create_with_pool_cap(num_pages: usize, max_pool_bytes: u64) -> Option<Self> {
         if num_pages == 0 {
             return None;
         }
+        let stripe_cap = (max_pool_bytes / (ZRAM_STRIPES as u64)).max(ZRAM_PAGE_BYTES as u64);
         let table_bytes = num_pages.checked_mul(core::mem::size_of::<ZRamSlotEntry>())?;
         let raw_table = A::alloc_bytes(table_bytes) as *mut ZRamSlotEntry;
         if raw_table.is_null() {
@@ -595,6 +602,7 @@ impl<A: KernelPoolAlloc> ZRamBlockDevice<A> {
             scratches_ptr: raw_sc,
             stripe_stats_ptr: raw_st,
             num_pages,
+            max_stripe_pool_bytes: stripe_cap,
             stats: VMemZRamDriverStats {
                 disk_logical_bytes: (num_pages as u64) * (ZRAM_PAGE_BYTES as u64),
                 active_non_zero_pages: 0,
@@ -706,7 +714,7 @@ impl<A: KernelPoolAlloc> ZRamBlockDevice<A> {
             .compressed_pool_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_len as u64);
-        if new_len > 0 && projected_pool > ZRAM_MAX_STRIPE_POOL_BYTES {
+        if new_len > 0 && projected_pool > self.max_stripe_pool_bytes {
             return false;
         }
 
@@ -772,6 +780,25 @@ impl<A: KernelPoolAlloc> ZRamBlockDevice<A> {
             }
             core::ptr::copy_nonoverlapping(sc.page_rmw.as_ptr().add(in_page), dst_ptr, chunk);
             true
+        }
+    }
+
+    /// `O(1)` TRIM / `REQ_OP_DISCARD` / `REQ_OP_WRITE_ZEROES` handler for stripe `p_idx & 63`,
+    /// immediately returning the freed swap slot's compressed physical bytes to the kernel slab pool.
+    #[inline]
+    pub unsafe fn discard_page_in_stripe(&mut self, p_idx: usize) {
+        if p_idx >= self.num_pages || self.slots_ptr.is_null() {
+            return;
+        }
+        let stripe = p_idx & (ZRAM_STRIPES - 1);
+        let st = &mut *self.stripe_stats_ptr.add(stripe);
+        let old = *self.slots_ptr.add(p_idx);
+        if !old.ptr.is_null() && old.len > 0 {
+            st.compressed_pool_bytes = st.compressed_pool_bytes.saturating_sub(old.len as u64);
+            st.active_non_zero_pages = st.active_non_zero_pages.saturating_sub(1);
+            A::free_bytes(old.ptr, old.len as usize);
+            *self.slots_ptr.add(p_idx) = ZRamSlotEntry::ZERO;
+            st.zero_elided_pages = st.zero_elided_pages.wrapping_add(1);
         }
     }
 
@@ -1571,6 +1598,138 @@ pub mod wdm_ring0 {
     }
 }
 
+// =============================================================================
+// Linux x86_64 Ring-0 Kernel Module FFI (`--cfg 'feature="linux-ko"'` -> `vmem_zram.ko`)
+// =============================================================================
+
+#[cfg(feature = "linux-ko")]
+pub mod linux_ring0 {
+    use super::*;
+
+    #[panic_handler]
+    fn linux_kernel_panic(_info: &core::panic::PanicInfo) -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn rust_eh_personality() {}
+
+    extern "C" {
+        fn vmem_linux_pool_alloc(size: usize) -> *mut u8;
+        fn vmem_linux_pool_free(ptr: *mut u8, size: usize);
+    }
+
+    pub struct LinuxKernelPool;
+
+    impl KernelPoolAlloc for LinuxKernelPool {
+        #[inline]
+        unsafe fn alloc_bytes(size: usize) -> *mut u8 {
+            vmem_linux_pool_alloc(size)
+        }
+
+        #[inline]
+        unsafe fn free_bytes(ptr: *mut u8, size: usize) {
+            if !ptr.is_null() {
+                vmem_linux_pool_free(ptr, size);
+            }
+        }
+    }
+
+    static mut G_LINUX_ZRAM: Option<ZRamBlockDevice<LinuxKernelPool>> = None;
+
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_init(num_pages: usize, max_pool_bytes: u64) -> i32 {
+        let cap = if max_pool_bytes == 0 {
+            ZRAM_MAX_PHYSICAL_POOL_BYTES
+        } else {
+            max_pool_bytes
+        };
+        match ZRamBlockDevice::<LinuxKernelPool>::create_with_pool_cap(num_pages, cap) {
+            Some(dev) => {
+                *core::ptr::addr_of_mut!(G_LINUX_ZRAM) = Some(dev);
+                0
+            }
+            None => -12, // -ENOMEM
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_exit() {
+        if let Some(ref mut dev) = *core::ptr::addr_of_mut!(G_LINUX_ZRAM) {
+            dev.destroy();
+        }
+        *core::ptr::addr_of_mut!(G_LINUX_ZRAM) = None;
+    }
+
+    /// Caller in `vmem_zram_shim.c` holds `spin_lock_bh(&g_stripe_locks[p_idx & 63])`.
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_write_page(
+        p_idx: usize,
+        in_page: usize,
+        src: *const u8,
+        len: usize,
+    ) -> i32 {
+        if let Some(ref mut dev) = *core::ptr::addr_of_mut!(G_LINUX_ZRAM) {
+            if dev.write_page_in_stripe(p_idx, in_page, src, len) {
+                0
+            } else {
+                -5 // -EIO
+            }
+        } else {
+            -5
+        }
+    }
+
+    /// Caller in `vmem_zram_shim.c` holds `spin_lock_bh(&g_stripe_locks[p_idx & 63])`.
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_read_page(
+        p_idx: usize,
+        in_page: usize,
+        dst: *mut u8,
+        len: usize,
+    ) -> i32 {
+        if let Some(ref mut dev) = *core::ptr::addr_of_mut!(G_LINUX_ZRAM) {
+            if dev.read_page_in_stripe(p_idx, in_page, dst, len) {
+                0
+            } else {
+                -5
+            }
+        } else {
+            -5
+        }
+    }
+
+    /// Caller in `vmem_zram_shim.c` holds `spin_lock_bh(&g_stripe_locks[p_idx & 63])`.
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_discard_page(p_idx: usize) {
+        if let Some(ref mut dev) = *core::ptr::addr_of_mut!(G_LINUX_ZRAM) {
+            dev.discard_page_in_stripe(p_idx);
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn vmem_zram_rust_query_stats(out: *mut VMemZRamDriverStats) {
+        if out.is_null() {
+            return;
+        }
+        if let Some(ref mut dev) = *core::ptr::addr_of_mut!(G_LINUX_ZRAM) {
+            let st = dev.aggregate_stats();
+            out.write_unaligned(st);
+        } else {
+            out.write_unaligned(VMemZRamDriverStats {
+                disk_logical_bytes: 0,
+                active_non_zero_pages: 0,
+                zero_elided_pages: 0,
+                compressed_pool_bytes: 0,
+                total_read_requests: 0,
+                total_write_requests: 0,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1650,6 +1809,15 @@ mod tests {
             let mut sub = [0u8; 15];
             assert!(dev.read_at(8192 + 100, &mut sub));
             assert_eq!(&sub, b"VMEM_SWAP_PATCH");
+
+            // Discard / TRIM swap slot frees compressed pool bytes immediately and reads back zeros!
+            let before_discard = dev.aggregate_stats().compressed_pool_bytes;
+            assert!(before_discard > 4096);
+            dev.discard_page_in_stripe(4); // discard the 4096 B RAW random page at offset 16384
+            let after_discard = dev.aggregate_stats().compressed_pool_bytes;
+            assert_eq!(after_discard + 4096, before_discard);
+            assert!(dev.read_at(16384, &mut read_back));
+            assert_eq!(read_back, zpage);
 
             dev.destroy();
         }

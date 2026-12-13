@@ -10,7 +10,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "VMem zram-for-Windows: #![no_std] Pure-Rust Ring-0 WDM Compressed RAM Virtual Swap Block Device Driver (vmem_zram.sys)"
+description = "VMem Ring-0 Compressed RAM Virtual Swap Block Device Driver: Windows x64 WDM (vmem_zram.sys) & Linux x86_64 blkdev (vmem_zram.ko)"
 
 [lib]
 name = "vmem_zram"
@@ -20,6 +20,7 @@ path = "src/lib.rs"
 
 [features]
 kernel-sys = []
+linux-ko = []
 
 [lints]
 workspace = true

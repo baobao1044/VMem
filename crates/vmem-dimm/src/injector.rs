@@ -1704,6 +1704,636 @@ mod win_injector {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_preload {
+    use super::{
+        InjectionRunReport, InjectorTelemetrySnapshot, INJECTOR_MAGIC,
+    };
+    use crate::dimm::{dimm_memcpy, HyperDimm};
+    use crate::os_pager::{is_in_dimm_internal_scope, GRANULE_BYTES};
+    use core::ffi::c_void;
+    use core::ptr::null_mut;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const EINVAL: i32 = 22;
+    const ENOMEM: i32 = 12;
+    const O_RDWR: i32 = 2;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 1;
+    const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
+
+    extern "C" {
+        fn __libc_malloc(size: usize) -> *mut c_void;
+        fn __libc_calloc(nmemb: usize, size: usize) -> *mut c_void;
+        fn __libc_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+        fn __libc_free(ptr: *mut c_void);
+        fn __libc_memalign(align: usize, size: usize) -> *mut c_void;
+        fn getenv(name: *const u8) -> *const u8;
+        fn getpid() -> i32;
+        fn open(path: *const u8, flags: i32) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+        fn close(fd: i32) -> i32;
+        fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+        fn atexit(cb: extern "C" fn()) -> i32;
+        fn pthread_key_create(
+            key: *mut u32,
+            destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> i32;
+        fn pthread_getspecific(key: u32) -> *mut c_void;
+        fn pthread_setspecific(key: u32, val: *const c_void) -> i32;
+    }
+
+    // 0 = unprobed, 1 = disabled (normal CLI / cargo test), 2 = active (`VMEM_LD_PRELOAD_ACTIVE=1`)
+    static HOOK_MODE: AtomicU8 = AtomicU8::new(0);
+    static TLS_INIT_STATE: AtomicU8 = AtomicU8::new(0); // 0 = none, 1 = creating, 2 = ready
+    static mut TLS_KEY: u32 = 0;
+
+    static CTX_LOCK: AtomicBool = AtomicBool::new(false);
+    static CTX_READY: AtomicBool = AtomicBool::new(false);
+    static G_ARENA_BASE: AtomicUsize = AtomicUsize::new(0);
+    static G_ARENA_END: AtomicUsize = AtomicUsize::new(0);
+    static G_MIN_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
+
+    static G_ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static G_FREE_CALLS: AtomicU64 = AtomicU64::new(0);
+    static G_PEAK_LOGICAL: AtomicU64 = AtomicU64::new(0);
+
+    struct PreloadCtx {
+        dimm: HyperDimm,
+        shm_ptr: *mut InjectorTelemetrySnapshot,
+        slot2_bytes: u64,
+        hot_bytes: u64,
+        exe_bytes: [u8; 64],
+    }
+
+    static mut G_CTX: Option<PreloadCtx> = None;
+
+    #[inline]
+    unsafe fn parse_env_usize(c_name: &[u8], default_val: usize) -> usize {
+        let p = getenv(c_name.as_ptr());
+        if p.is_null() {
+            return default_val;
+        }
+        let mut val = 0usize;
+        let mut any = false;
+        let mut i = 0usize;
+        while *p.add(i) != 0 {
+            let b = *p.add(i);
+            if b.is_ascii_digit() {
+                val = val.saturating_mul(10).saturating_add((b - b'0') as usize);
+                any = true;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if any && val > 0 {
+            val
+        } else {
+            default_val
+        }
+    }
+
+    #[inline]
+    unsafe fn is_hook_enabled() -> bool {
+        match HOOK_MODE.load(Ordering::Acquire) {
+            1 => false,
+            2 => true,
+            _ => {
+                let p = getenv(b"VMEM_LD_PRELOAD_ACTIVE\0".as_ptr());
+                let on = !p.is_null() && *p == b'1';
+                HOOK_MODE.store(if on { 2 } else { 1 }, Ordering::Release);
+                on
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn ensure_tls_key() -> Option<u32> {
+        if TLS_INIT_STATE.load(Ordering::Acquire) == 2 {
+            return Some(*core::ptr::addr_of!(TLS_KEY));
+        }
+        if TLS_INIT_STATE
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut k: u32 = 0;
+            if pthread_key_create(&mut k, None) == 0 {
+                *core::ptr::addr_of_mut!(TLS_KEY) = k;
+                TLS_INIT_STATE.store(2, Ordering::Release);
+                return Some(k);
+            }
+            TLS_INIT_STATE.store(0, Ordering::Release);
+            return None;
+        }
+        while TLS_INIT_STATE.load(Ordering::Acquire) == 1 {
+            core::hint::spin_loop();
+        }
+        if TLS_INIT_STATE.load(Ordering::Acquire) == 2 {
+            Some(*core::ptr::addr_of!(TLS_KEY))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn flush_shm_telemetry(ctx: &PreloadCtx) {
+        if ctx.shm_ptr.is_null() {
+            return;
+        }
+        let st = ctx.dimm.stats();
+        let cur_log = st.allocated_logical_bytes as u64;
+        let mut prev_peak = G_PEAK_LOGICAL.load(Ordering::Relaxed);
+        while cur_log > prev_peak {
+            match G_PEAK_LOGICAL.compare_exchange_weak(
+                prev_peak,
+                cur_log,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    prev_peak = cur_log;
+                    break;
+                }
+                Err(actual) => prev_peak = actual,
+            }
+        }
+        let faults = st
+            .hot_read_faults
+            .saturating_add(st.hot_write_faults)
+            .saturating_add(st.write_upgrade_faults);
+        let snap = InjectorTelemetrySnapshot {
+            magic: INJECTOR_MAGIC,
+            target_pid: getpid() as u32,
+            status: 1,
+            modules_patched: 1,
+            iat_slots_hooked: 7, // malloc, calloc, realloc, free, posix_memalign, aligned_alloc, malloc_usable_size
+            hooked_alloc_calls: G_ALLOC_CALLS.load(Ordering::Relaxed),
+            hooked_free_calls: G_FREE_CALLS.load(Ordering::Relaxed),
+            current_logical_bytes: cur_log,
+            peak_logical_bytes: prev_peak,
+            physical_ram_bytes: st.total_physical_bytes as u64,
+            page_faults_served: faults,
+            slot2_capacity_bytes: ctx.slot2_bytes,
+            hot_window_bytes: ctx.hot_bytes,
+            exe_name_utf8: ctx.exe_bytes,
+        };
+        core::ptr::write_volatile(ctx.shm_ptr, snap);
+    }
+
+    extern "C" fn preload_exit_flush() {
+        unsafe {
+            let Some(key) = ensure_tls_key() else { return };
+            if !pthread_getspecific(key).is_null() {
+                return;
+            }
+            let _ = pthread_setspecific(key, 1usize as *const c_void);
+            if CTX_READY.load(Ordering::Acquire) {
+                if let Some(ref ctx) = *core::ptr::addr_of!(G_CTX) {
+                    flush_shm_telemetry(ctx);
+                }
+            }
+            let _ = pthread_setspecific(key, null_mut());
+        }
+    }
+
+    unsafe fn ensure_ctx_initialized() -> Option<&'static PreloadCtx> {
+        if CTX_READY.load(Ordering::Acquire) {
+            return (*core::ptr::addr_of!(G_CTX)).as_ref();
+        }
+        while CTX_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        if !CTX_READY.load(Ordering::Acquire) {
+            let gib = parse_env_usize(b"VMEM_SLOT2_GIB\0", 24).clamp(1, 128);
+            let hot_mib = parse_env_usize(b"VMEM_HOT_MIB\0", 32).clamp(4, 2048);
+            let min_kb = parse_env_usize(b"VMEM_MIN_KB\0", 256).clamp(64, 65_536);
+
+            let slot2_bytes = gib * 1024 * 1024 * 1024;
+            let hot_bytes = hot_mib * 1024 * 1024;
+            G_MIN_BYTES.store(min_kb * 1024, Ordering::Release);
+
+            let mut shm_ptr: *mut InjectorTelemetrySnapshot = null_mut();
+            let shm_c = getenv(b"VMEM_SHM_PATH\0".as_ptr());
+            if !shm_c.is_null() && *shm_c != 0 {
+                let fd = open(shm_c, O_RDWR);
+                if fd >= 0 {
+                    let map_failed = (-1isize) as *mut c_void;
+                    let view = mmap(
+                        null_mut(),
+                        core::mem::size_of::<InjectorTelemetrySnapshot>(),
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        fd,
+                        0,
+                    );
+                    let _ = close(fd);
+                    if !view.is_null() && view != map_failed {
+                        shm_ptr = view as *mut InjectorTelemetrySnapshot;
+                    }
+                }
+            }
+
+            let mut exe_bytes = [0u8; 64];
+            if let Ok(comm) = std::fs::read("/proc/self/comm") {
+                let trimmed: Vec<u8> = comm
+                    .into_iter()
+                    .take_while(|&b| b != b'\n' && b != 0)
+                    .take(63)
+                    .collect();
+                exe_bytes[..trimmed.len()].copy_from_slice(&trimmed);
+            }
+
+            if let Ok(dimm) = HyperDimm::with_capacity(slot2_bytes, hot_bytes) {
+                let base = dimm.base_addr();
+                let end = base + dimm.logical_capacity_bytes();
+                let ctx = PreloadCtx {
+                    dimm,
+                    shm_ptr,
+                    slot2_bytes: slot2_bytes as u64,
+                    hot_bytes: hot_bytes as u64,
+                    exe_bytes,
+                };
+                flush_shm_telemetry(&ctx);
+                *core::ptr::addr_of_mut!(G_CTX) = Some(ctx);
+                G_ARENA_BASE.store(base, Ordering::Release);
+                G_ARENA_END.store(end, Ordering::Release);
+                CTX_READY.store(true, Ordering::Release);
+                let _ = atexit(preload_exit_flush);
+            } else {
+                HOOK_MODE.store(1, Ordering::Release);
+            }
+        }
+        CTX_LOCK.store(false, Ordering::Release);
+        (*core::ptr::addr_of!(G_CTX)).as_ref()
+    }
+
+    #[inline]
+    unsafe fn try_slot2_alloc(size: usize) -> Option<*mut c_void> {
+        if size < GRANULE_BYTES || !is_hook_enabled() || is_in_dimm_internal_scope() {
+            return None;
+        }
+        let key = ensure_tls_key()?;
+        if !pthread_getspecific(key).is_null() {
+            return None;
+        }
+        let _ = pthread_setspecific(key, 1usize as *const c_void);
+        let out = if let Some(ctx) = ensure_ctx_initialized() {
+            if size >= G_MIN_BYTES.load(Ordering::Relaxed) {
+                if let Some(p) = ctx.dimm.alloc(size) {
+                    G_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                    flush_shm_telemetry(ctx);
+                    Some(p as *mut c_void)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = pthread_setspecific(key, null_mut());
+        out
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
+        if size < GRANULE_BYTES {
+            return __libc_malloc(size);
+        }
+        if let Some(p) = try_slot2_alloc(size) {
+            return p;
+        }
+        __libc_malloc(size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
+        let Some(total) = nmemb.checked_mul(size) else {
+            return null_mut();
+        };
+        if total < GRANULE_BYTES {
+            return __libc_calloc(nmemb, size);
+        }
+        if let Some(p) = try_slot2_alloc(total) {
+            // `HyperDimm::alloc` always returns fresh zeroed `CompressedGranule::Zero` pages in O(1)!
+            return p;
+        }
+        __libc_calloc(nmemb, size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn free(ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        let addr = ptr as usize;
+        let base = G_ARENA_BASE.load(Ordering::Acquire);
+        let end = G_ARENA_END.load(Ordering::Acquire);
+        if base == 0 || addr < base || addr >= end {
+            __libc_free(ptr);
+            return;
+        }
+        let Some(key) = ensure_tls_key() else {
+            return;
+        };
+        let prev_tls = pthread_getspecific(key);
+        let _ = pthread_setspecific(key, 1usize as *const c_void);
+        if let Some(ref ctx) = *core::ptr::addr_of!(G_CTX) {
+            if ctx.dimm.free(ptr as *mut u8) {
+                G_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+                flush_shm_telemetry(ctx);
+            }
+        }
+        let _ = pthread_setspecific(key, prev_tls);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
+        if ptr.is_null() {
+            return malloc(new_size);
+        }
+        if new_size == 0 {
+            free(ptr);
+            return null_mut();
+        }
+        let addr = ptr as usize;
+        let base = G_ARENA_BASE.load(Ordering::Acquire);
+        let end = G_ARENA_END.load(Ordering::Acquire);
+        if base != 0 && addr >= base && addr < end {
+            let Some(ref ctx) = *core::ptr::addr_of!(G_CTX) else {
+                return null_mut();
+            };
+            let old_len = ctx.dimm.allocation_size(ptr as *const u8).unwrap_or(0);
+            let new_ptr = malloc(new_size);
+            if new_ptr.is_null() {
+                return null_mut();
+            }
+            let copy_len = old_len.min(new_size);
+            if copy_len > 0 {
+                // O(1) CoW `Arc<CompressedGranule>` transfer when both source & destination reside in Slot-2!
+                dimm_memcpy(new_ptr as *mut u8, ptr as *const u8, copy_len);
+            }
+            free(ptr);
+            return new_ptr;
+        }
+
+        // Source pointer came from glibc; promote into Slot-2 if growing past threshold!
+        if new_size >= GRANULE_BYTES && is_hook_enabled() {
+            let old_usable = malloc_usable_size(ptr);
+            if old_usable > 0 {
+                if let Some(new_ptr) = try_slot2_alloc(new_size) {
+                    let copy_len = old_usable.min(new_size);
+                    core::ptr::copy_nonoverlapping(ptr as *const u8, new_ptr as *mut u8, copy_len);
+                    __libc_free(ptr);
+                    return new_ptr;
+                }
+            }
+        }
+        __libc_realloc(ptr, new_size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn posix_memalign(
+        memptr: *mut *mut c_void,
+        alignment: usize,
+        size: usize,
+    ) -> i32 {
+        if memptr.is_null() || alignment < 8 || !alignment.is_power_of_two() {
+            return EINVAL;
+        }
+        if size == 0 {
+            *memptr = null_mut();
+            return 0;
+        }
+        if size >= GRANULE_BYTES && alignment <= GRANULE_BYTES {
+            if let Some(p) = try_slot2_alloc(size) {
+                *memptr = p;
+                return 0;
+            }
+        }
+        let p = __libc_memalign(alignment, size);
+        if p.is_null() {
+            ENOMEM
+        } else {
+            *memptr = p;
+            0
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
+        if !alignment.is_power_of_two() {
+            return null_mut();
+        }
+        if size >= GRANULE_BYTES && alignment <= GRANULE_BYTES {
+            if let Some(p) = try_slot2_alloc(size) {
+                return p;
+            }
+        }
+        __libc_memalign(alignment.max(8), size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
+        if ptr.is_null() {
+            return 0;
+        }
+        let addr = ptr as usize;
+        let base = G_ARENA_BASE.load(Ordering::Acquire);
+        let end = G_ARENA_END.load(Ordering::Acquire);
+        if base != 0 && addr >= base && addr < end {
+            if let Some(ref ctx) = *core::ptr::addr_of!(G_CTX) {
+                return ctx.dimm.allocation_size(ptr as *const u8).unwrap_or(0);
+            }
+            return 0;
+        }
+        static REAL_USABLE: AtomicUsize = AtomicUsize::new(0);
+        let mut fn_addr = REAL_USABLE.load(Ordering::Acquire);
+        if fn_addr == 0 {
+            let sym = dlsym(RTLD_NEXT, b"malloc_usable_size\0".as_ptr());
+            if !sym.is_null() {
+                fn_addr = sym as usize;
+                REAL_USABLE.store(fn_addr, Ordering::Release);
+            }
+        }
+        if fn_addr != 0 {
+            let f: unsafe extern "C" fn(*mut c_void) -> usize = core::mem::transmute(fn_addr);
+            f(ptr)
+        } else {
+            0
+        }
+    }
+
+    fn locate_libvmem_dimm_so() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        for cand in [
+            dir.join("libvmem_dimm.so"),
+            dir.parent()
+                .map(|p| p.join("libvmem_dimm.so"))
+                .unwrap_or_default(),
+            PathBuf::from("target/release/libvmem_dimm.so"),
+            PathBuf::from("target/debug/libvmem_dimm.so"),
+        ] {
+            if cand.is_file() {
+                return cand.canonicalize().ok().or(Some(cand));
+            }
+        }
+        // Fallback for `cargo test` where cdylib may sit in `target/{debug,release}/deps/libvmem_dimm*.so`
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with("libvmem_dimm") && name.ends_with(".so") {
+                    let p = ent.path();
+                    return p.canonicalize().ok().or(Some(p));
+                }
+            }
+        }
+        None
+    }
+
+    fn shm_file_path(shm_name: &str) -> PathBuf {
+        let sanitized: String = shm_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let base_dir = if Path::new("/dev/shm").is_dir() {
+            Path::new("/dev/shm")
+        } else {
+            Path::new("/tmp")
+        };
+        base_dir.join(format!("vmem_inj_{sanitized}.shm"))
+    }
+
+    pub fn read_injector_telemetry(shm_name: &str) -> Option<InjectorTelemetrySnapshot> {
+        let p = shm_file_path(shm_name);
+        let bytes = std::fs::read(p).ok()?;
+        if bytes.len() < core::mem::size_of::<InjectorTelemetrySnapshot>() {
+            return None;
+        }
+        let snap = unsafe {
+            (bytes.as_ptr() as *const InjectorTelemetrySnapshot).read_unaligned()
+        };
+        if snap.magic == INJECTOR_MAGIC {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    pub fn spawn_and_preload_command(
+        program: &str,
+        args: &[String],
+        slot2_gib: usize,
+        hot_mib: usize,
+        min_alloc_kb: usize,
+        shm_name_override: Option<&str>,
+    ) -> Result<InjectionRunReport, String> {
+        let gib = slot2_gib.clamp(1, 128);
+        let hot = hot_mib.clamp(4, 2048);
+        let min_kb = min_alloc_kb.clamp(64, 65_536);
+
+        let self_exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+        let prog_canon = Path::new(program).canonicalize().ok();
+        let is_self_bin = match (&self_exe, &prog_canon) {
+            (Some(a), Some(b)) => a == b,
+            _ => Path::new(program)
+                .file_name()
+                .map(|n| n == "vmem-dimm")
+                .unwrap_or(false),
+        };
+
+        let so_path = if is_self_bin {
+            None
+        } else {
+            Some(locate_libvmem_dimm_so().ok_or_else(|| {
+                "Could not locate `libvmem_dimm.so` (run `cargo build --release -p vmem-dimm` first)"
+                    .to_string()
+            })?)
+        };
+
+        let shm_key = shm_name_override
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("linux_{}", std::process::id()));
+        let shm_path = shm_file_path(&shm_key);
+        let init_snap = InjectorTelemetrySnapshot::default();
+        let init_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&init_snap as *const InjectorTelemetrySnapshot) as *const u8,
+                core::mem::size_of::<InjectorTelemetrySnapshot>(),
+            )
+        };
+        std::fs::write(&shm_path, init_bytes)
+            .map_err(|e| format!("Failed to create telemetry shm `{}`: {e}", shm_path.display()))?;
+
+        let command_display = if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{} {}", program, args.join(" "))
+        };
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env("VMEM_LD_PRELOAD_ACTIVE", "1")
+            .env("VMEM_HOOK_ACTIVE", "1")
+            .env("VMEM_SLOT2_GIB", gib.to_string())
+            .env("VMEM_HOT_MIB", hot.to_string())
+            .env("VMEM_MIN_KB", min_kb.to_string())
+            .env("VMEM_SHM_PATH", &shm_path);
+
+        if let Some(so) = &so_path {
+            let preload_val = match std::env::var("LD_PRELOAD") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    format!("{}:{existing}", so.display())
+                }
+                _ => so.display().to_string(),
+            };
+            cmd.env("LD_PRELOAD", preload_val);
+        }
+
+        let t0 = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn `{program}`: {e}"))?;
+        let child_pid = child.id();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting for `{program}`: {e}"))?;
+        let elapsed_secs = t0.elapsed().as_secs_f64();
+        let exit_code = status.code().unwrap_or(1) as u32;
+
+        let mut telemetry = read_injector_telemetry(&shm_key).unwrap_or_default();
+        telemetry.target_pid = child_pid;
+        telemetry.status = if exit_code == 0 { 2 } else { 3 };
+        if shm_name_override.is_none() {
+            let _ = std::fs::remove_file(&shm_path);
+        }
+
+        Ok(InjectionRunReport {
+            command_display,
+            child_pid,
+            exit_code,
+            elapsed_secs,
+            telemetry,
+        })
+    }
+}
+
 /// Exported C/Win32 thread entry point inside `vmem_dimm.dll` invoked by [`run_injected_command`].
 ///
 /// # Safety
@@ -1732,14 +2362,18 @@ pub fn read_live_injector_telemetry_named(shm_name: &str) -> Option<InjectorTele
     {
         win_injector::read_injector_telemetry(shm_name)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_preload::read_injector_telemetry(shm_name)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = shm_name;
         None
     }
 }
 
-/// Launches `<program> [args...]` with `vmem_dimm.dll` Slot-2 RAM transparent allocator hooking!
+/// Launches `<program> [args...]` with `vmem_dimm.dll` (Windows PE64 IAT) or `libvmem_dimm.so` (Linux `LD_PRELOAD`) Slot-2 RAM hooking!
 pub fn run_injected_command(
     program: &str,
     args: &[String],
@@ -1759,9 +2393,20 @@ pub fn run_injected_command(
             shm_name_override,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_preload::spawn_and_preload_command(
+            program,
+            args,
+            slot2_gib,
+            hot_mib,
+            min_alloc_kb,
+            shm_name_override,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (program, args, slot2_gib, hot_mib, min_alloc_kb, shm_name_override);
-        Err("PE IAT DLL process injection is only supported on Windows x86_64".to_string())
+        Err("Transparent allocator injection is only supported on Windows and Linux x86_64".to_string())
     }
 }

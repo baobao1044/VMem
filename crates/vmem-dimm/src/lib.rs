@@ -19,6 +19,7 @@ pub mod gui;
 pub mod injector;
 pub mod ipc;
 pub mod kernel_tier;
+pub mod linux_duel;
 pub mod os_pager;
 pub mod profiles;
 pub mod service;
@@ -49,8 +50,14 @@ pub use injector::{
     RawOsAllocStressResult, INJECTOR_MAGIC, INJECTOR_SHM_NAME,
 };
 pub use ipc::{read_live_perf_v2, PerfV2Publisher, IPC_SHM_NAME};
-pub use kernel_tier::{KernelMemoryExpansionSnapshot, KernelTierController};
-pub use os_pager::{GRANULE_BYTES, GRANULE_SHIFT};
+pub use kernel_tier::{
+    boost_linux_mem_available, boost_linux_vma_range, KernelMemoryExpansionSnapshot,
+    KernelTierController, LinuxMemBoostReport,
+};
+pub use linux_duel::{run_linux_full_stack_duel, BlockDuelRow};
+pub use os_pager::{
+    run_linux_userfaultfd_benchmark, LinuxUffdBenchReport, GRANULE_BYTES, GRANULE_SHIFT,
+};
 pub use profiles::{classify_default_app_policy, resolve_profile, AppMemoryPolicy, RuntimeProfile};
 pub use service::{is_autostart_enabled, set_autostart_enabled};
 pub use telemetry::{PerfV2SharedCounters, RuntimeHealthReport, TelemetryTracker, PERF_V2_MAGIC};

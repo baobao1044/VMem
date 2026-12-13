@@ -35,6 +35,22 @@ pub struct KernelMemoryExpansionSnapshot {
     pub zram_driver_path: String,
 }
 
+/// Summary report produced by VMem's Linux Ring-0 `MemAvailable` Booster (`process_madvise(MADV_PAGEOUT)` + `KSM` + `vmem_zram.ko`).
+#[derive(Debug, Clone, Default)]
+pub struct LinuxMemBoostReport {
+    pub mem_available_before_bytes: u64,
+    pub mem_available_after_bytes: u64,
+    pub mem_available_delta_bytes: i64,
+    pub swap_used_before_bytes: u64,
+    pub swap_used_after_bytes: u64,
+    pub vmem_zram_pool_before_bytes: u64,
+    pub vmem_zram_pool_after_bytes: u64,
+    pub ksm_pages_sharing: u64,
+    pub processes_touched: usize,
+    pub vma_ranges_advised: usize,
+    pub logical_bytes_paged_out: u64,
+}
+
 #[cfg(windows)]
 mod win_kernel_nt {
     use core::ffi::c_void;
@@ -409,7 +425,335 @@ mod win_kernel_nt {
     }
 }
 
-/// Autonomous Ring-0 Kernel Memory Expansion Controller (`MemoryCompression` + `PageCombining` + `vmem_zram.sys` monitor).
+#[cfg(not(windows))]
+mod linux_kernel_mm {
+    use super::LinuxMemBoostReport;
+    use core::ffi::c_void;
+
+    const SYS_PIDFD_OPEN: i64 = 434;
+    const SYS_PROCESS_MADVISE: i64 = 440;
+    const MADV_COLD: i32 = 20;
+    const MADV_PAGEOUT: i32 = 21;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+
+    extern "C" {
+        fn geteuid() -> u32;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        fn syscall(num: i64, ...) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    pub fn is_root() -> bool {
+        unsafe { geteuid() == 0 }
+    }
+
+    pub fn read_proc_mem_and_swap() -> (u64, u64, u64) {
+        let mut mem_avail_kb = 0u64;
+        let mut swap_total_kb = 0u64;
+        let mut swap_free_kb = 0u64;
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            for line in txt.lines() {
+                if let Some((k, rest)) = line.split_once(':') {
+                    let val_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    match k.trim() {
+                        "MemAvailable" => mem_avail_kb = val_kb,
+                        "SwapTotal" => swap_total_kb = val_kb,
+                        "SwapFree" => swap_free_kb = val_kb,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (
+            mem_avail_kb * 1024,
+            swap_total_kb * 1024,
+            swap_total_kb.saturating_sub(swap_free_kb) * 1024,
+        )
+    }
+
+    pub fn read_ksm_pages_sharing() -> u64 {
+        std::fs::read_to_string("/sys/kernel/mm/ksm/pages_sharing")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn enable_ksm_and_zram_vm_tuning() {
+        if !is_root() {
+            return;
+        }
+        let _ = std::fs::write("/sys/kernel/mm/ksm/pages_to_scan", b"2000\n");
+        let _ = std::fs::write("/sys/kernel/mm/ksm/sleep_millisecs", b"20\n");
+        let _ = std::fs::write("/sys/kernel/mm/ksm/run", b"1\n");
+        let _ = std::fs::write("/proc/sys/vm/page-cluster", b"0\n");
+    }
+
+    pub fn read_compressed_kernel_store_bytes() -> (bool, u64) {
+        let mut total_pool = 0u64;
+        let mut active = false;
+
+        if let Ok(vz) = std::fs::read_to_string("/proc/vmem_zram") {
+            if let Some(st) = crate::driver_ctl::parse_proc_vmem_zram_str(&vz) {
+                active = true;
+                total_pool = total_pool.saturating_add(st.compressed_pool_bytes);
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir("/sys/block") {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                if name.to_string_lossy().starts_with("zram") {
+                    if let Ok(mm) = std::fs::read_to_string(ent.path().join("mm_stat")) {
+                        if let Some(compr) = mm
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            active = true;
+                            total_pool = total_pool.saturating_add(compr);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(zs) = std::fs::read_to_string("/sys/module/zswap/parameters/enabled") {
+            let c = zs.trim();
+            if c == "Y" || c == "1" {
+                active = true;
+            }
+        }
+
+        (active, total_pool)
+    }
+
+    fn collect_reclaimable_anon_vmas(pid: u32) -> Vec<(usize, usize)> {
+        let path = format!("/proc/{pid}/maps");
+        let Ok(txt) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in txt.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(range) = cols.next() else { continue };
+            let Some(perms) = cols.next() else { continue };
+            let _offset = cols.next();
+            let _dev = cols.next();
+            let Some(inode) = cols.next() else { continue };
+            let pathname = cols.next().unwrap_or("");
+
+            if perms != "rw-p" || inode != "0" {
+                continue;
+            }
+            if pathname.starts_with("[stack")
+                || pathname == "[vdso]"
+                || pathname == "[vvar]"
+                || pathname == "[vsyscall]"
+            {
+                continue;
+            }
+            let Some((s_hex, e_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(s_hex, 16),
+                usize::from_str_radix(e_hex, 16),
+            ) else {
+                continue;
+            };
+            if end > start && (end - start) >= 65_536 {
+                out.push((start, end - start));
+            }
+        }
+        out
+    }
+
+    pub fn advise_pid_cold_pages(pid: u32, pageout: bool) -> (usize, u64) {
+        let vmas = collect_reclaimable_anon_vmas(pid);
+        if vmas.is_empty() {
+            return (0, 0);
+        }
+        let advice = if pageout { MADV_PAGEOUT } else { MADV_COLD };
+        let self_pid = std::process::id();
+
+        if pid == self_pid {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for (addr, len) in vmas {
+                let rc = unsafe { madvise(addr as *mut c_void, len, advice) };
+                if rc == 0 {
+                    count += 1;
+                    bytes = bytes.saturating_add(len as u64);
+                }
+            }
+            return (count, bytes);
+        }
+
+        let pidfd = unsafe { syscall(SYS_PIDFD_OPEN, pid as i32, 0u32) } as i32;
+        if pidfd < 0 {
+            return (0, 0);
+        }
+        let mut total_ranges = 0usize;
+        let mut total_bytes = 0u64;
+        for chunk in vmas.chunks(256) {
+            let iovs: Vec<IoVec> = chunk
+                .iter()
+                .map(|&(addr, len)| IoVec {
+                    iov_base: addr as *mut c_void,
+                    iov_len: len,
+                })
+                .collect();
+            let ret = unsafe {
+                syscall(
+                    SYS_PROCESS_MADVISE,
+                    pidfd,
+                    iovs.as_ptr(),
+                    iovs.len(),
+                    advice,
+                    0u32,
+                )
+            };
+            if ret > 0 {
+                total_ranges += chunk.len();
+                total_bytes = total_bytes.saturating_add(ret as u64);
+            }
+        }
+        unsafe {
+            let _ = close(pidfd);
+        }
+        (total_ranges, total_bytes)
+    }
+
+    pub fn boost_mem_available_for_pids(pids: &[u32], pageout: bool) -> LinuxMemBoostReport {
+        let (avail_before, _, swap_before) = read_proc_mem_and_swap();
+        let (_, pool_before) = read_compressed_kernel_store_bytes();
+
+        let mut procs = 0usize;
+        let mut ranges = 0usize;
+        let mut bytes = 0u64;
+        for &pid in pids {
+            let (r, b) = advise_pid_cold_pages(pid, pageout);
+            if r > 0 {
+                procs += 1;
+                ranges += r;
+                bytes = bytes.saturating_add(b);
+            }
+        }
+
+        let (avail_after, _, swap_after) = read_proc_mem_and_swap();
+        let (_, pool_after) = read_compressed_kernel_store_bytes();
+        let ksm_sharing = read_ksm_pages_sharing();
+
+        LinuxMemBoostReport {
+            mem_available_before_bytes: avail_before,
+            mem_available_after_bytes: avail_after,
+            mem_available_delta_bytes: (avail_after as i64) - (avail_before as i64),
+            swap_used_before_bytes: swap_before,
+            swap_used_after_bytes: swap_after,
+            vmem_zram_pool_before_bytes: pool_before,
+            vmem_zram_pool_after_bytes: pool_after,
+            ksm_pages_sharing: ksm_sharing,
+            processes_touched: procs,
+            vma_ranges_advised: ranges,
+            logical_bytes_paged_out: bytes,
+        }
+    }
+
+    pub fn boost_specific_vma_range(addr: *mut c_void, len: usize) -> LinuxMemBoostReport {
+        let (avail_before, _, swap_before) = read_proc_mem_and_swap();
+        let (_, pool_before) = read_compressed_kernel_store_bytes();
+
+        let self_pid = std::process::id();
+        let iov = IoVec {
+            iov_base: addr,
+            iov_len: len,
+        };
+        let mut paged_bytes = 0u64;
+        let pidfd = unsafe { syscall(SYS_PIDFD_OPEN, self_pid as i32, 0u32) } as i32;
+        if pidfd >= 0 {
+            let ret = unsafe {
+                syscall(
+                    SYS_PROCESS_MADVISE,
+                    pidfd,
+                    &iov as *const IoVec,
+                    1usize,
+                    MADV_PAGEOUT,
+                    0u32,
+                )
+            };
+            unsafe {
+                let _ = close(pidfd);
+            }
+            if ret > 0 {
+                paged_bytes = ret as u64;
+            }
+        }
+        if paged_bytes == 0 {
+            let rc = unsafe { madvise(addr, len, MADV_PAGEOUT) };
+            if rc == 0 {
+                paged_bytes = len as u64;
+            }
+        }
+
+        let (avail_after, _, swap_after) = read_proc_mem_and_swap();
+        let (_, pool_after) = read_compressed_kernel_store_bytes();
+        let ksm_sharing = read_ksm_pages_sharing();
+
+        LinuxMemBoostReport {
+            mem_available_before_bytes: avail_before,
+            mem_available_after_bytes: avail_after,
+            mem_available_delta_bytes: (avail_after as i64) - (avail_before as i64),
+            swap_used_before_bytes: swap_before,
+            swap_used_after_bytes: swap_after,
+            vmem_zram_pool_before_bytes: pool_before,
+            vmem_zram_pool_after_bytes: pool_after,
+            ksm_pages_sharing: ksm_sharing,
+            processes_touched: 1,
+            vma_ranges_advised: usize::from(paged_bytes > 0),
+            logical_bytes_paged_out: paged_bytes,
+        }
+    }
+}
+
+/// Proactively compresses cold anonymous private VMAs of `pids` into Linux Ring-0 `vmem_zram.ko` / `zram`,
+/// directly boosting `/proc/meminfo` `MemAvailable` with `0%` process pause!
+pub fn boost_linux_mem_available(pids: &[u32], pageout: bool) -> LinuxMemBoostReport {
+    #[cfg(not(windows))]
+    {
+        linux_kernel_mm::boost_mem_available_for_pids(pids, pageout)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (pids, pageout);
+        LinuxMemBoostReport::default()
+    }
+}
+
+/// Proactively pages out `[addr .. addr + len)` via Linux `pidfd_open` + `process_madvise(MADV_PAGEOUT)`
+/// into Ring-0 `vmem_zram.ko` swap and measures `/proc/meminfo` `MemAvailable` recovery.
+pub fn boost_linux_vma_range(addr: *mut u8, len: usize) -> LinuxMemBoostReport {
+    #[cfg(not(windows))]
+    {
+        linux_kernel_mm::boost_specific_vma_range(addr as *mut core::ffi::c_void, len)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, len);
+        LinuxMemBoostReport::default()
+    }
+}
+
+/// Autonomous Ring-0 Kernel Memory Expansion Controller (`MemoryCompression`/`zswap`, `PageCombining`/`KSM`, `vmem_zram.sys`/`vmem_zram.ko`).
 pub struct KernelTierController {
     pub snapshot: KernelMemoryExpansionSnapshot,
     #[cfg(windows)]
@@ -445,22 +789,33 @@ impl KernelTierController {
     }
 
     pub fn locate_zram_driver_sys() -> Option<std::path::PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?;
-        let direct = dir.join("vmem_zram.sys");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Some(parent) = dir.parent() {
-            let up = parent.join("vmem_zram.sys");
-            if up.is_file() {
-                return Some(up);
+        let fname = if cfg!(windows) {
+            "vmem_zram.sys"
+        } else {
+            "vmem_zram.ko"
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let direct = dir.join(fname);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                if let Some(parent) = dir.parent() {
+                    let up = parent.join(fname);
+                    if up.is_file() {
+                        return Some(up);
+                    }
+                }
             }
+        }
+        let rel = std::path::PathBuf::from("target/release").join(fname);
+        if rel.is_file() {
+            return Some(rel);
         }
         None
     }
 
-    /// Ensures Windows Ring-0 `MemoryCompression` and `PageCombining` are enabled when running elevated.
+    /// Ensures Ring-0 `MemoryCompression` + `PageCombining` (Windows) or `KSM` + `vm.page-cluster=0` (Linux) are enabled.
     pub fn ensure_kernel_mmagent_enabled(&mut self) {
         if self.mmagent_ensured {
             return;
@@ -481,6 +836,10 @@ impl KernelTierController {
                     ])
                     .output();
             }
+        }
+        #[cfg(not(windows))]
+        {
+            linux_kernel_mm::enable_ksm_and_zram_vm_tuning();
         }
     }
 
@@ -527,7 +886,37 @@ impl KernelTierController {
         }
         #[cfg(not(windows))]
         {
-            let _ = force_combine;
+            self.snapshot.is_elevated_admin = linux_kernel_mm::is_root();
+            self.snapshot.secure_boot_enabled = false;
+            self.snapshot.test_signing_enabled = true;
+
+            let (mc_active, mc_bytes) = linux_kernel_mm::read_compressed_kernel_store_bytes();
+            self.snapshot.kernel_compression_active = mc_active;
+            self.snapshot.kernel_compressed_store_bytes = mc_bytes;
+
+            let (_, sw_total, sw_used) = linux_kernel_mm::read_proc_mem_and_swap();
+            self.snapshot.pagefile_allocated_bytes = sw_total;
+            self.snapshot.pagefile_in_use_bytes = sw_used;
+            self.snapshot.pagefile_peak_bytes =
+                self.snapshot.pagefile_peak_bytes.max(sw_used);
+
+            let ksm_pages = linux_kernel_mm::read_ksm_pages_sharing();
+            self.snapshot.last_cow_pages_combined = ksm_pages;
+            self.snapshot.cumulative_cow_pages_combined = ksm_pages;
+
+            if let Some(ko_path) = Self::locate_zram_driver_sys() {
+                self.snapshot.zram_driver_sys_built = true;
+                self.snapshot.zram_driver_path = ko_path.to_string_lossy().to_string();
+            } else {
+                self.snapshot.zram_driver_sys_built = false;
+            }
+            self.snapshot.zram_driver_service_running =
+                crate::driver_ctl::query_zram_service_running();
+
+            if force_combine && self.snapshot.is_elevated_admin {
+                linux_kernel_mm::enable_ksm_and_zram_vm_tuning();
+                self.last_combine_at = Instant::now();
+            }
         }
     }
 }

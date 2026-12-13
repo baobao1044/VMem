@@ -8,8 +8,8 @@ use std::process;
 
 use vmem_dimm::{
     print_arena_report, read_live_perf_v2, run_control_center, run_daemon, run_injected_command,
-    run_multi_gib_arena, run_raw_os_alloc_workload, run_slot_duel_benchmark, run_status_overview,
-    CruncherDataset,
+    run_linux_full_stack_duel, run_multi_gib_arena, run_raw_os_alloc_workload,
+    run_slot_duel_benchmark, run_status_overview, CruncherDataset,
 };
 
 fn print_usage() {
@@ -17,7 +17,8 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  vmem-dimm                                                    (Starts VMem System RAM Expansion & System Tray Service)");
     eprintln!("  vmem-dimm gui [--tray | --background] [--smoke-ms <MS>]      (Runs silently in Windows System Tray)");
-    eprintln!("  vmem-dimm driver <status | build | install | uninstall>      (Manages Ring-0 WDM vmem_zram.sys kernel swap driver)");
+    eprintln!("  vmem-dimm driver <status | build | install | uninstall>      (Manages Ring-0 vmem_zram.sys / vmem_zram.ko swap driver)");
+    eprintln!("  vmem-dimm linux-duel [--mib <256|512|1024>]                  (Full-Stack Linux Ring-0 vmem_zram.ko vs zram.ko + LD_PRELOAD)");
     eprintln!("  vmem-dimm arena [--gib <4|8|16|32>]                          (Multi-GB Head-to-Head: Windows RAM vs VMem Slot-2)");
     eprintln!("  vmem-dimm run [--gib <N>] [--hot-mib <M>] [--min-kb <K>] -- <app.exe> [args...]");
     eprintln!("                                                               (Injects vmem_dimm.dll Slot-2 RAM into real app)");
@@ -112,6 +113,27 @@ fn main() {
                     print_usage();
                     process::exit(1);
                 }
+            }
+        }
+        "linux-duel" => {
+            let mut mib = 256usize;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mib" if i + 1 < args.len() => {
+                        mib = args[i + 1].parse().unwrap_or(256);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown linux-duel flag: {other}");
+                        print_usage();
+                        process::exit(1);
+                    }
+                }
+            }
+            if let Err(e) = run_linux_full_stack_duel(mib) {
+                eprintln!("Linux full-stack duel failed: {e}");
+                process::exit(1);
             }
         }
         "arena" => {
