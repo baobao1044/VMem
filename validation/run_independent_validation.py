@@ -557,7 +557,7 @@ def validate_arena4_pytorch_cuda(vmem_bin_dir: Path):
 
     # Run VMem live GPU benchmarks on the exact same machine
     hv_out, _ = run_cmd([str(vmem_bin_dir / ("hyperram-v3.exe" if os.name == "nt" else "hyperram-v3")), "bench-hypervram"])
-    ai_out, _ = run_cmd([str(vmem_bin_dir / ("vmem-gguf.exe" if os.name == "nt" else "vmem-gguf")), "bench-sota-ai", "--quick"])
+    ai_out, _ = run_cmd([str(vmem_bin_dir / ("vmem-gguf.exe" if os.name == "nt" else "vmem-gguf")), "bench-sota-ai"])
 
     def grab(pattern, text):
         m = re.search(pattern, text)
@@ -568,9 +568,11 @@ def validate_arena4_pytorch_cuda(vmem_bin_dir: Path):
         "gemv_int4_logical_gbps": grab(r"HyperVRAM Fused INT4 In-Register GEMV\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+\s*\|\s*([0-9.]+)", hv_out),
         "mha2k_int4_kernel_ms": grab(r"Workload B1: KV MHA.*?HyperVRAM Fused INT4 KV Flash-Decoding\s*\|\s*([0-9.]+)", hv_out.replace("\n", " ")),
         "gqa4k_int4_kernel_ms": grab(r"Workload B2: 2D GQA.*?HyperVRAM Fused INT4 KV Flash-Decoding\s*\|\s*([0-9.]+)", hv_out.replace("\n", " ")),
-        "mla_int4_seq8192_ms": grab(r"Matrix-Absorbed MLA Co-Tiled \(Latent INT4\)\s*\|\s*8192\s*\|\s*[0-9.]+ MiB\s*\|\s*[0-9.]+x\s*\|\s*([0-9.]+)", ai_out),
-        "deltanet_seq8192_ms": grab(r"Gated-DeltaNet O\(1\)-VRAM VGPR State Decode\s*\|\s*8192\s*\|\s*[0-9.]+ MiB\s*\|\s*[0-9.]+x\s*\|\s*([0-9.]+)", ai_out),
+        "mla_int4_seq8192_ms": grab(r"Matrix-Absorbed MLA Co-Tiled \(Latent INT4\)\s*\|\s*8192\s*\|\s*[0-9.]+\s*MiB\s*\|\s*[0-9.]+x\s*\|\s*([0-9.]+)", ai_out),
+        "deltanet_seq8192_ms": grab(r"Gated-DeltaNet O\(1\)-VRAM VGPR State Decode\s*\|\s*8192\s*\|\s*[0-9.]+\s*MiB\s*\|\s*[0-9.]+x\s*\|\s*([0-9.]+)", ai_out),
         "cats_73_ms": grab(r"CATS Sparse SwiGLU \(INT4 \+ 73% Gate Skip\)\s*\|\s*[0-9]+/[0-9]+\s*\|\s*[0-9.]+%\s*\|\s*([0-9.]+)", ai_out),
+        "tq1_158_ms": grab(r"Native 1\.58-Bit TQ1_0 In-SRAM T-MAC \(0-MUL\)\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+x\s*\|\s*[0-9.]+x smaller\s*\|\s*([0-9.]+)", ai_out),
+        "tq1_158_gbps": grab(r"Native 1\.58-Bit TQ1_0 In-SRAM T-MAC \(0-MUL\)\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+\s*\|\s*[0-9.]+x\s*\|\s*[0-9.]+x smaller\s*\|\s*[0-9.]+\s*\|\s*([0-9.]+)", ai_out),
     }
     pt_results["vmem_opencl"] = vmem_gpu
     print("  PyTorch CUDA vs VMem OpenCL:", json.dumps(pt_results, indent=2), flush=True)
@@ -644,17 +646,21 @@ def build_markdown(report: dict) -> str:
 
     if a4:
         vg = a4["vmem_opencl"]
+        def fmt_ms(v):
+            return f"{v:.4f}" if v is not None else "N/A"
+        def fmt_sp(num, den):
+            return f"{num / den:.2f}x" if (num is not None and den is not None and den > 0) else "N/A"
         lines += [
             "",
             f"## Arena 4 — Upstream `PyTorch {a4['torch_version']} CUDA` vs `VMem Zero-CUDA OpenCL` (`{a4['device']}`)",
             "",
             "| Workload | PyTorch FP32 (ms) | PyTorch FP16 (ms) | **`VMem OpenCL` (ms)** | **Speedup vs PT FP32 / FP16** |",
             "|---|---:|---:|---:|---:|",
-            f"| `GEMV 2048x4096` | {a4['gemv_2048x4096_FP32_ms']:.4f} | {a4['gemv_2048x4096_FP16_ms']:.4f} | **{vg['gemv_int4_kernel_ms']:.4f}** (`INT4`, `7.09x` smaller) | **{a4['gemv_2048x4096_FP32_ms']/vg['gemv_int4_kernel_ms']:.2f}x / {a4['gemv_2048x4096_FP16_ms']/vg['gemv_int4_kernel_ms']:.2f}x** |",
-            f"| `MHA 16H seq=2048` | {a4['mha_16h_seq2048_FP32_ms']:.4f} | {a4['mha_16h_seq2048_FP16_ms']:.4f} | **{vg['mha2k_int4_kernel_ms']:.4f}** (`INT4`, `7.11x` KV) | **{a4['mha_16h_seq2048_FP32_ms']/vg['mha2k_int4_kernel_ms']:.2f}x / {a4['mha_16h_seq2048_FP16_ms']/vg['mha2k_int4_kernel_ms']:.2f}x** |",
-            f"| `GQA 16Q/4K seq=4096` | {a4['gqa_16q4k_seq4096_FP32_ms']:.4f} | {a4['gqa_16q4k_seq4096_FP16_ms']:.4f} | **{vg['gqa4k_int4_kernel_ms']:.4f}** (`INT4`, `7.11x` KV) | **{a4['gqa_16q4k_seq4096_FP32_ms']/vg['gqa4k_int4_kernel_ms']:.2f}x / {a4['gqa_16q4k_seq4096_FP16_ms']/vg['gqa4k_int4_kernel_ms']:.2f}x** |",
-            f"| `MHA/MLA/DeltaNet seq=8192` | {a4['mha_32h_seq8192_FP32_ms']:.4f} | {a4['mha_32h_seq8192_FP16_ms']:.4f} | **{vg['mla_int4_seq8192_ms']:.4f}** (`MLA`, `204.8x`) / **{vg['deltanet_seq8192_ms']:.4f}** (`DeltaNet`, `512x`) | **{a4['mha_32h_seq8192_FP32_ms']/vg['mla_int4_seq8192_ms']:.2f}x** (`MLA`) / **{a4['mha_32h_seq8192_FP16_ms']/vg['deltanet_seq8192_ms']:.2f}x** (`DeltaNet`) |",
-            f"| `SwiGLU 2048->8192->2048` | {a4['swiglu_2048_8192_FP32_ms']:.4f} | {a4['swiglu_2048_8192_FP16_ms']:.4f} | **{vg['cats_73_ms']:.4f}** (`CATS 73%`) | **{a4['swiglu_2048_8192_FP32_ms']/vg['cats_73_ms']:.2f}x / {a4['swiglu_2048_8192_FP16_ms']/vg['cats_73_ms']:.2f}x** |",
+            f"| `GEMV 2048x4096` | {a4['gemv_2048x4096_FP32_ms']:.4f} | {a4['gemv_2048x4096_FP16_ms']:.4f} | **{fmt_ms(vg['gemv_int4_kernel_ms'])}** (`INT4`, `7.09x`) / **{fmt_ms(vg.get('tq1_158_ms'))}** (`1.58b`, `18.96x`) | **{fmt_sp(a4['gemv_2048x4096_FP32_ms'], vg['gemv_int4_kernel_ms'])} / {fmt_sp(a4['gemv_2048x4096_FP16_ms'], vg['gemv_int4_kernel_ms'])}** |",
+            f"| `MHA 16H seq=2048` | {a4['mha_16h_seq2048_FP32_ms']:.4f} | {a4['mha_16h_seq2048_FP16_ms']:.4f} | **{fmt_ms(vg['mha2k_int4_kernel_ms'])}** (`INT4`, `7.11x` KV) | **{fmt_sp(a4['mha_16h_seq2048_FP32_ms'], vg['mha2k_int4_kernel_ms'])} / {fmt_sp(a4['mha_16h_seq2048_FP16_ms'], vg['mha2k_int4_kernel_ms'])}** |",
+            f"| `GQA 16Q/4K seq=4096` | {a4['gqa_16q4k_seq4096_FP32_ms']:.4f} | {a4['gqa_16q4k_seq4096_FP16_ms']:.4f} | **{fmt_ms(vg['gqa4k_int4_kernel_ms'])}** (`INT4`, `7.11x` KV) | **{fmt_sp(a4['gqa_16q4k_seq4096_FP32_ms'], vg['gqa4k_int4_kernel_ms'])} / {fmt_sp(a4['gqa_16q4k_seq4096_FP16_ms'], vg['gqa4k_int4_kernel_ms'])}** |",
+            f"| `MHA/MLA/DeltaNet seq=8192` | {a4['mha_32h_seq8192_FP32_ms']:.4f} | {a4['mha_32h_seq8192_FP16_ms']:.4f} | **{fmt_ms(vg['mla_int4_seq8192_ms'])}** (`MLA`, `204.8x`) / **{fmt_ms(vg['deltanet_seq8192_ms'])}** (`DeltaNet`, `512x`) | **{fmt_sp(a4['mha_32h_seq8192_FP32_ms'], vg['mla_int4_seq8192_ms'])}** (`MLA`) / **{fmt_sp(a4['mha_32h_seq8192_FP16_ms'], vg['deltanet_seq8192_ms'])}** (`DeltaNet vs FP16`) |",
+            f"| `SwiGLU 2048->8192->2048` | {a4['swiglu_2048_8192_FP32_ms']:.4f} | {a4['swiglu_2048_8192_FP16_ms']:.4f} | **{fmt_ms(vg['cats_73_ms'])}** (`CATS 73%`) | **{fmt_sp(a4['swiglu_2048_8192_FP32_ms'], vg['cats_73_ms'])} / {fmt_sp(a4['swiglu_2048_8192_FP16_ms'], vg['cats_73_ms'])}** |",
         ]
 
     lines += [
