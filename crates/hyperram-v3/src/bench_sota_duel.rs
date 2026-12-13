@@ -2120,12 +2120,12 @@ const URL_CATALOG_64: [&str; 64] = [
     "wss://stream.vmem.io/v5/vector-rag-session",
 ];
 
-const TARGET_EQ_URL: &str = "https://api.vmem.io/v5/infer/qwen4-56b-mtp";
-const TARGET_LIKE_PREFIX: &str = "https://api.vmem.io/v5/";
-const GROUPBY_MIN_LATENCY_US: u32 = 900;
+pub(crate) const TARGET_EQ_URL: &str = "https://api.vmem.io/v5/infer/qwen4-56b-mtp";
+pub(crate) const TARGET_LIKE_PREFIX: &str = "https://api.vmem.io/v5/";
+pub(crate) const GROUPBY_MIN_LATENCY_US: u32 = 900;
 
 #[inline]
-fn generate_financial_telemetry_f64(i: usize) -> f64 {
+pub(crate) fn generate_financial_telemetry_f64(i: usize) -> f64 {
     let blk = i >> 10;
     let in_blk = i & 1023;
     let mut rng = SplitMix64::new((i as u64).wrapping_add(0xA19F_6400_2026_507A));
@@ -2145,7 +2145,7 @@ fn generate_financial_telemetry_f64(i: usize) -> f64 {
 }
 
 #[inline]
-fn generate_log_url_and_latency(i: usize) -> (&'static str, u32) {
+pub(crate) fn generate_log_url_and_latency(i: usize) -> (&'static str, u32) {
     let blk = i >> 12; // 4096-row session bursts (realistic service/CDN route locality + mixed blocks)
     let mut rng = SplitMix64::new((i as u64).wrapping_add(0xF557_2026_0008_CAFE));
     let r = rng.next_u64();

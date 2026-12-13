@@ -1043,3 +1043,77 @@ fn run_tensor_shuffle_benchmark_in_dir(work_dir: &Path) -> Result<TensorShuffleB
         sha256_verified: true,
     })
 }
+
+/// Exports the 3 exact 4 MiB AI tensor/columnar streams (`kv_cache_bf16.bin`, `master_fp32.bin`,
+/// `embeddings_telemetry.bin`) plus FlashStream's measured compression/throughput/SHA-256 JSON
+/// for independent validation against upstream `liblz4`, `libzstd`, and `C-Blosc2`.
+pub fn export_validation_tensors(out_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let rep = run_tensor_shuffle_benchmark(out_dir)?;
+    let stream_len = 4 * 1024 * 1024;
+    let datasets: [(&str, &str, Vec<u8>); 3] = [
+        (
+            "BF16 LLM KV-Cache & Weights",
+            "kv_cache_bf16.bin",
+            gen_bf16_kv_checkpoint(stream_len, 0xBF16_0001),
+        ),
+        (
+            "FP32 Master AI Checkpoint",
+            "master_fp32.bin",
+            gen_fp32_safetensors_checkpoint(stream_len, 0xF320_0002),
+        ),
+        (
+            "u32/FP32 Embedding & Column Stream",
+            "embeddings_telemetry.bin",
+            gen_u32_fp32_column_stream(stream_len, 0xC010_0003),
+        ),
+    ];
+
+    let mut rows_json = String::new();
+    for (idx, (label, fname, data)) in datasets.iter().enumerate() {
+        fs::write(out_dir.join(fname), data).map_err(|e| e.to_string())?;
+        let digest = vector_cdc::sha256(data);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let row = &rep.rows[idx];
+        if !rows_json.is_empty() {
+            rows_json.push_str(",\n");
+        }
+        rows_json.push_str(&format!(
+            "    {{\"name\": \"{label}\", \"file\": \"{fname}\", \"raw_bytes\": {}, \"flashstream_bytes\": {}, \"ratio_vs_raw\": {:.4}, \"comp_gb_s\": {:.4}, \"decomp_gb_s\": {:.4}, \"sha256\": \"{hex}\"}}",
+            row.raw_bytes,
+            row.flashstream_shuffled_bytes,
+            row.ratio_vs_raw,
+            row.comp_gb_s,
+            row.decomp_gb_s
+        ));
+    }
+
+    let json = format!(
+        r#"{{
+  "shuffle2_gb_s": {:.4},
+  "unshuffle2_gb_s": {:.4},
+  "shuffle4_gb_s": {:.4},
+  "unshuffle4_gb_s": {:.4},
+  "container_logical_bytes": {},
+  "container_bytes": {},
+  "sha256_verified": {},
+  "streams": [
+{rows_json}
+  ]
+}}
+"#,
+        rep.shuffle2_gb_s,
+        rep.unshuffle2_gb_s,
+        rep.shuffle4_gb_s,
+        rep.unshuffle4_gb_s,
+        rep.container_logical_bytes,
+        rep.container_bytes,
+        rep.sha256_verified
+    );
+    fs::write(out_dir.join("vmem_flashstream_truth.json"), json).map_err(|e| e.to_string())?;
+    println!(
+        "[flashstream export-validation] Wrote `{}`",
+        out_dir.join("vmem_flashstream_truth.json").display()
+    );
+    Ok(())
+}

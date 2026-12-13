@@ -17,6 +17,7 @@ pub mod bench_hypervram;
 pub mod bench_jit_fusion;
 pub mod bench_sota_duel;
 pub mod common;
+pub mod export_validation;
 
 pub use bench_sota_duel::{
     AlpResidualBackend, HyperAlpHomomorphic, HyperSymbolOrderPreservingJit, SotaDuelQueryRow,

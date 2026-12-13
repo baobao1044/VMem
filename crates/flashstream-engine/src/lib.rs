@@ -6,8 +6,8 @@ pub mod bench;
 pub mod engine;
 
 pub use bench::{
-    run_all_benchmarks, run_tensor_shuffle_benchmark, TensorDatasetBenchRow,
-    TensorShuffleBenchReport,
+    export_validation_tensors, run_all_benchmarks, run_tensor_shuffle_benchmark,
+    TensorDatasetBenchRow, TensorShuffleBenchReport,
 };
 pub use engine::{
     hash_directory_sha256, pack_dir, sync_dir, unpack_container, PackReport, SyncReport,

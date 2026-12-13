@@ -1,0 +1,49 @@
+name: VMem Independent Competitive Validation
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  independent-validation:
+    name: Independent Validation (DuckDB, PyArrow, FAISS, zstd, lz4, Blosc2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout VMem repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python & install unmodified upstream SOTA packages
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install upstream competitors (duckdb, pyarrow, faiss-cpu, zstandard, lz4, blosc2)
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy duckdb pyarrow faiss-cpu zstandard lz4 blosc2
+
+      - name: Build VMem release binaries (pure std Rust, 0 external crates)
+        run: cargo build --release -p hyperram-v3 -p flashstream-engine
+
+      - name: Run Independent Competitive Validation Harness
+        run: |
+          python3 validation/run_independent_validation.py --skip-gpu --vmem-bin-dir target/release --md-out validation_ci.md --json-out validation_ci.json
+          cat validation_ci.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validation report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmem-independent-validation-ubuntu
+          path: |
+            validation_ci.md
+            validation_ci.json

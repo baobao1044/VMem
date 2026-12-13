@@ -4,9 +4,11 @@
 
 use std::env;
 
+use std::path::Path;
+
 use hyperram_v3::{
     bench_amac_autotune, bench_clickbench, bench_dist_c, bench_energy_sched, bench_faiss_duel,
-    bench_hypervram, bench_jit_fusion, bench_sota_duel, run_all,
+    bench_hypervram, bench_jit_fusion, bench_sota_duel, export_validation, run_all,
 };
 
 fn print_usage() {
@@ -21,8 +23,9 @@ fn print_usage() {
     println!("  bench-clickbench     [Checkbox 5] Zero-Aux ClickBench `hits` + SpinParkPool 8T (4M rows)");
     println!("  bench-faiss-duel     [Checkbox 6] HyperVectorV4 (FWHT+32x RaBitQ+Vamana) vs FAISS (nprobe=1..64)");
     println!("  bench-hypervram      [Checkbox 7] HyperVRAM v5 (2D GQA, Quest 90% Skip, KIVI-14x, W4A8, T-MAC)");
-    println!("  bench-sota-duel      [Checkbox 8] Overthrowing ALP (SIGMOD'24) & FSST (PVLDB'20) by 4x-80x+");
-    println!("  run-all              Run all 8 sub-suites sequentially with strict <=140 MiB drop discipline");
+    println!("  bench-sota-duel           [Checkbox 8] Overthrowing ALP (SIGMOD'24) & FSST (PVLDB'20) by 4x-80x+");
+    println!("  export-validation <dir>   Export exact datasets & VMem ground-truth JSON for external SOTA audit");
+    println!("  run-all                   Run all 8 sub-suites sequentially with strict <=140 MiB drop discipline");
 }
 
 fn main() {
@@ -41,6 +44,13 @@ fn main() {
         "bench-faiss-duel" => bench_faiss_duel::run(),
         "bench-hypervram" => bench_hypervram::run(),
         "bench-sota-duel" => bench_sota_duel::run(),
+        "export-validation" => {
+            let out_dir = args.get(2).map(|s| s.as_str()).unwrap_or("validation_out");
+            if let Err(e) = export_validation::run_export_validation(Path::new(out_dir)) {
+                eprintln!("export-validation failed: {e}");
+                std::process::exit(1);
+            }
+        }
         "run-all" => run_all(),
         "-h" | "--help" | "help" => print_usage(),
         other => {

@@ -38,21 +38,21 @@ const RESOLUTIONS: [u32; 8] = [390, 412, 768, 1366, 1440, 1920, 2560, 3840];
 const HOT_REGIONS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 #[derive(Debug, Clone, Copy)]
-struct SyntheticHitRow {
-    event_time_epoch: u32,
-    user_id: u32,
-    region_id: u8,
-    adv_engine_id: u32,
-    resolution_width: u32,
-    is_refresh: u8,
-    response_time_ms: u32,
-    response_time_bucket: u8,
-    load_byte: u8,
-    anomaly_weight_i8: i8,
+pub(crate) struct SyntheticHitRow {
+    pub(crate) event_time_epoch: u32,
+    pub(crate) user_id: u32,
+    pub(crate) region_id: u8,
+    pub(crate) adv_engine_id: u32,
+    pub(crate) resolution_width: u32,
+    pub(crate) is_refresh: u8,
+    pub(crate) response_time_ms: u32,
+    pub(crate) response_time_bucket: u8,
+    pub(crate) load_byte: u8,
+    pub(crate) anomaly_weight_i8: i8,
 }
 
 #[inline]
-fn generate_hit_row(i: usize) -> SyntheticHitRow {
+pub(crate) fn generate_hit_row(i: usize) -> SyntheticHitRow {
     let blk = i >> 10;
     let in_blk = i & 1023;
     let mut rng = SplitMix64::new((i as u64).wrapping_add(0xCB05_2026_0005_1111));
@@ -148,7 +148,7 @@ struct RawClickBenchTable {
 }
 
 impl RawClickBenchTable {
-    fn generate(num_rows: usize) -> Self {
+    pub(crate) fn generate(num_rows: usize) -> Self {
         let mut event_time_epoch = Vec::with_capacity(num_rows);
         let mut user_id = Vec::with_capacity(num_rows);
         let mut region_id = Vec::with_capacity(num_rows);
@@ -267,11 +267,11 @@ impl RawClickBenchTable {
         (counts, sums)
     }
 
-    fn q3_1t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
+    pub(crate) fn q3_1t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
         self.q3_range(0, self.len)
     }
 
-    fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
+    pub(crate) fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
         global_pool().parallel_chunks_reduce(
             self.len,
             64,
@@ -304,11 +304,11 @@ impl RawClickBenchTable {
         FusedDotResult { count, dot }
     }
 
-    fn q4_1t(&self) -> FusedDotResult {
+    pub(crate) fn q4_1t(&self) -> FusedDotResult {
         self.q4_range(0, self.len)
     }
 
-    fn q4_8t(&self) -> FusedDotResult {
+    pub(crate) fn q4_8t(&self) -> FusedDotResult {
         global_pool().parallel_chunks_reduce(
             self.len,
             64,
@@ -328,7 +328,7 @@ impl RawClickBenchTable {
 ///
 /// Stores ONLY the primary compressed columns (`0 B` duplicate auxiliary projections:
 /// `31.29 MiB` resident vs `95.37 MiB` Raw = `3.05x` total table compression!).
-struct HyperClickBenchTable {
+pub(crate) struct HyperClickBenchTable {
     len: usize,
     event_time_epoch: VarWidthPforColumn,
     user_id: VarWidthPforColumn,
@@ -347,7 +347,7 @@ struct HyperClickBenchTable {
 impl HyperClickBenchTable {
     /// Streams one `u32` column at a time into `VarWidthPforColumn` so temporary `15.26 MiB`
     /// `Vec<u32>` buffers never overlap in virtual commit!
-    fn generate_low_commit(num_rows: usize) -> Self {
+    pub(crate) fn generate_low_commit(num_rows: usize) -> Self {
         let build_pfor = |extract: fn(SyntheticHitRow) -> u32| -> VarWidthPforColumn {
             let mut col_buf = Vec::with_capacity(num_rows);
             for i in 0..num_rows {
@@ -413,19 +413,19 @@ impl HyperClickBenchTable {
     }
 
     /// Full physical resident RAM bytes (`0 B` duplicate auxiliary projections -> equals `core_columnar_compressed_bytes()`!).
-    fn total_resident_physical_bytes(&self) -> usize {
+    pub(crate) fn total_resident_physical_bytes(&self) -> usize {
         self.core_columnar_compressed_bytes()
     }
 
-    fn q1_1t(&self) -> usize {
+    pub(crate) fn q1_1t(&self) -> usize {
         self.adv_engine_id.count_ge(1)
     }
 
-    fn q1_8t(&self) -> usize {
+    pub(crate) fn q1_8t(&self) -> usize {
         self.adv_engine_id.count_ge_mt(1, THREADS_8T)
     }
 
-    fn q2_1t(&self) -> (u64, usize, u64) {
+    pub(crate) fn q2_1t(&self) -> (u64, usize, u64) {
         (
             self.adv_engine_id.sum_u64(),
             self.len,
@@ -433,7 +433,7 @@ impl HyperClickBenchTable {
         )
     }
 
-    fn q2_8t(&self) -> (u64, usize, u64) {
+    pub(crate) fn q2_8t(&self) -> (u64, usize, u64) {
         let nb = self.adv_engine_id.num_blocks();
         if nb <= 1 {
             return self.q2_1t();
@@ -454,7 +454,7 @@ impl HyperClickBenchTable {
         (sa, self.len, sr)
     }
 
-    fn q3_1t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
+    pub(crate) fn q3_1t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
         let mut counts = [0u64; MAX_GROUPS];
         let mut sums = [0u64; MAX_GROUPS];
         let preds = [
@@ -471,7 +471,7 @@ impl HyperClickBenchTable {
         (counts, sums)
     }
 
-    fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
+    pub(crate) fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
         let mut counts = [0u64; MAX_GROUPS];
         let mut sums = [0u64; MAX_GROUPS];
         let preds = [
@@ -489,7 +489,7 @@ impl HyperClickBenchTable {
         (counts, sums)
     }
 
-    fn q4_1t(&self) -> FusedDotResult {
+    pub(crate) fn q4_1t(&self) -> FusedDotResult {
         self.jit_q4.execute(
             &self.response_time_bucket_u8,
             &self.load_byte_u8,
@@ -497,7 +497,7 @@ impl HyperClickBenchTable {
         )
     }
 
-    fn q4_8t(&self) -> FusedDotResult {
+    pub(crate) fn q4_8t(&self) -> FusedDotResult {
         self.jit_q4.execute_mt(
             &self.response_time_bucket_u8,
             &self.load_byte_u8,
