@@ -320,7 +320,18 @@ pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String
         })
         .unwrap_or_else(|| PathBuf::from("rustc"));
 
-    let rc = Command::new(&rustc_bin)
+    let mut rc_cmd = Command::new(&rustc_bin);
+    if std::env::var("RUSTUP_HOME").is_err() {
+        if let Ok(sudo_u) = std::env::var("SUDO_USER") {
+            let rh = PathBuf::from(format!("/home/{sudo_u}/.rustup"));
+            if rh.is_dir() {
+                rc_cmd.env("RUSTUP_HOME", rh);
+            }
+        } else if Path::new("/home/runner/.rustup").is_dir() {
+            rc_cmd.env("RUSTUP_HOME", "/home/runner/.rustup");
+        }
+    }
+    let rc = rc_cmd
         .arg(&src_lib)
         .args([
             "--crate-name",

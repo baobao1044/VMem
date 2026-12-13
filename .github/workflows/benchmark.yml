@@ -210,7 +210,7 @@ jobs:
             "8. SOTA Columnar Overthrow vs ALP (SIGMOD '24) & FSST (PVLDB '20)|bench_sota_duel_linux.txt|./target/release/hyperram-v3 bench-sota-duel" \
             "9. SOTA AI/LLM Overthrow (1.58b/2b T-MAC, Radix-CoW 3-Tier KV, MLA + Gated-DeltaNet, CATS SwiGLU)|bench_sota_ai_linux.txt|./target/release/vmem-gguf bench-sota-ai --quick" \
             "10. HyperDIMM Multi-GiB Slot-2 Compressed Dynamic RAM Arena (4.0 GiB Linux SIGSEGV Demand-Paging)|bench_hyperdimm_arena_linux.txt|./target/release/vmem-dimm arena --gib 4" \
-            "11. Full-Stack Linux Ring-0 vmem_zram.ko vs Native Linux zram.ko + MemAvailable Booster + userfaultfd + LD_PRELOAD|bench_linux_ring0_zram_duel_linux.txt|sudo env RUSTC=$(command -v rustc) ./target/release/vmem-dimm linux-duel --mib 256"
+            "11. Full-Stack Linux Ring-0 vmem_zram.ko vs Native Linux zram.ko + MemAvailable Booster + userfaultfd + LD_PRELOAD|bench_linux_ring0_zram_duel_linux.txt|sudo env RUSTC=$(command -v rustc) RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} ./target/release/vmem-dimm linux-duel --mib 256"
           do
             IFS='|' read -r TITLE FILE CMD <<< "$pair"
             echo "=== $TITLE ==="
