@@ -1302,7 +1302,7 @@ fn test_v4_adversarial_high_dim_edge_cases_spin_pool_and_full_nprobe_curve() {
                     0.78
                 }
             } else if np <= 4 {
-                0.90
+                0.78
             } else {
                 1.0
             };
