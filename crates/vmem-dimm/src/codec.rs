@@ -320,15 +320,29 @@ impl CompressedGranule {
                 }
             }
             Self::VarPforU32 { col, .. } => {
-                let vec_u32 = col.to_vec();
-                debug_assert_eq!(vec_u32.len(), U32_PER_GRANULE);
-                for (i, &v) in vec_u32.iter().enumerate() {
-                    let b = v.to_le_bytes();
-                    let o = i * 4;
-                    dst[o] = b[0];
-                    dst[o + 1] = b[1];
-                    dst[o + 2] = b[2];
-                    dst[o + 3] = b[3];
+                debug_assert_eq!(col.len(), U32_PER_GRANULE);
+                if (dst.as_ptr() as usize) & 3 == 0 && cfg!(target_endian = "little") {
+                    for b_idx in 0..16usize {
+                        // SAFETY: `dst` is 65,536 bytes and 4-byte aligned; each block is 1024 x u32 (4096 B).
+                        let block_dst = unsafe {
+                            &mut *(dst.as_mut_ptr().add(b_idx * 4096) as *mut [u32; 1024])
+                        };
+                        col.decode_block_u32(b_idx, block_dst);
+                    }
+                } else {
+                    let mut block_buf = [0u32; 1024];
+                    for b_idx in 0..16usize {
+                        col.decode_block_u32(b_idx, &mut block_buf);
+                        let base_o = b_idx * 4096;
+                        for (i, &v) in block_buf.iter().enumerate() {
+                            let b = v.to_le_bytes();
+                            let o = base_o + i * 4;
+                            dst[o] = b[0];
+                            dst[o + 1] = b[1];
+                            dst[o + 2] = b[2];
+                            dst[o + 3] = b[3];
+                        }
+                    }
                 }
             }
             Self::Bdi16 { pages, .. } => {

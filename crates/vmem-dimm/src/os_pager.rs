@@ -390,7 +390,6 @@ mod imp {
 
     const SIGSEGV: i32 = 11;
     const SA_SIGINFO: i32 = 0x0000_0004;
-    const SA_ONSTACK: i32 = 0x0800_0000;
     const SIG_DFL: usize = 0;
     const SIG_IGN: usize = 1;
 
@@ -476,12 +475,13 @@ mod imp {
 
     pub fn install_global_fault_handler() {
         HANDLER_INIT.call_once(|| {
-            // SAFETY: Installs chained `SA_SIGINFO | SA_ONSTACK` SIGSEGV handler preserving Rust's alt-stack handler.
+            // SAFETY: Installs chained `SA_SIGINFO` SIGSEGV handler running on the faulting thread's
+            // normal 2-8 MiB stack (avoiding Rust's 8 KiB `SA_ONSTACK` sigaltstack overflow during SIMD decode).
             unsafe {
                 let mut act: SigAction = zeroed();
                 act.sa_sigaction = dimm_sigsegv_handler as *const () as usize;
                 let _ = sigemptyset(&mut act.sa_mask);
-                act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+                act.sa_flags = SA_SIGINFO;
                 let rc = sigaction(SIGSEGV, &act, core::ptr::addr_of_mut!(PREV_SIGSEGV));
                 assert_eq!(rc, 0, "sigaction(SIGSEGV) registration failed");
             }

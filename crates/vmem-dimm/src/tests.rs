@@ -314,7 +314,7 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     use crate::config::HyperDimmUserConfig;
     use crate::cruncher::CruncherDataset;
     use crate::governor::MemoryGovernor;
-    use crate::ipc::{read_live_perf_v2_named, PerfV2Publisher};
+    use crate::ipc::PerfV2Publisher;
     use crate::profiles::{
         classify_default_app_policy, resolve_profile, AppMemoryPolicy, RuntimeProfile,
     };
@@ -494,7 +494,7 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     });
     #[cfg(windows)]
     {
-        let read_back = read_live_perf_v2_named(shm_test_name)
+        let read_back = crate::ipc::read_live_perf_v2_named(shm_test_name)
             .expect("Windows Named Shared Memory PerfV2 readback must succeed");
         assert_eq!(read_back.live_amplification_x100, 1435);
         assert_eq!(read_back.peak_bandwidth_mbs, 462_800);

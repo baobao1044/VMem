@@ -759,7 +759,6 @@ impl VarWidthPforColumn {
         if self.len == 0 {
             return out;
         }
-        let mut scratch = [0u32; VARPFOR_BLOCK_LEN];
         for b_idx in 0..self.metas.len() {
             let start = b_idx * VARPFOR_BLOCK_LEN;
             let blen = self.block_len_at(b_idx);
@@ -770,6 +769,7 @@ impl VarWidthPforColumn {
                     .unwrap();
                 self.decode_block_u32(b_idx, dst);
             } else {
+                let mut scratch = [0u32; VARPFOR_BLOCK_LEN];
                 self.decode_block_u32(b_idx, &mut scratch);
                 out[start..start + blen].copy_from_slice(&scratch[..blen]);
             }
