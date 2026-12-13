@@ -80,15 +80,24 @@ impl AmacAnalyticModel {
     /// `LFB` / `MAB` miss concurrency (`up to 32`) instead of hardcoded Skylake constants.
     pub fn from_topology(topology: CpuCacheTopology) -> Self {
         let live_uarch = query_cpu_microarch_and_caches();
+        let live_topo = query_cpu_caches();
         let cores = topology.physical_cores.max(1);
         let l1d_per_core_bytes = ((topology.l1d_total_kb * 1024) / cores).max(16 * 1024);
         let l2_per_core_bytes = ((topology.l2_total_kb * 1024) / cores).max(128 * 1024);
 
-        // Use exact CPUID ways & LFB/MAB when `topology` reflects the live silicon's L1d per-core size;
+        // Use exact CPUID ways & LFB/MAB when `topology` reflects the live silicon's cache hierarchy & core count;
         // otherwise derive VIPT ways (`l1d_bytes / 4 KiB` -> 8-way @ 32 KiB, 12-way @ 48 KiB, 16-way @ 64 KiB)
         // and scaled LFB/MAB capacity (`10..=32`) for synthetic topology overrides.
+        let is_live_host_topology = l1d_per_core_bytes == live_uarch.l1d_bytes_per_core
+            && live_topo.as_ref().is_ok_and(|lt| {
+                topology.physical_cores == lt.physical_cores
+                    && topology.logical_cpus == lt.logical_cpus
+                    && topology.l1d_total_kb == lt.l1d_total_kb
+                    && topology.l2_total_kb == lt.l2_total_kb
+                    && topology.l3_total_kb == lt.l3_total_kb
+            });
         let (uarch_name, l1d_ways, l2_ways, l3_ways, lfb_entries) =
-            if l1d_per_core_bytes == live_uarch.l1d_bytes_per_core {
+            if is_live_host_topology {
                 (
                     live_uarch.uarch_name,
                     live_uarch.l1d_ways,

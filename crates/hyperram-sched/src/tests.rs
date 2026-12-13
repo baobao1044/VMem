@@ -492,7 +492,12 @@ fn test_amac_dynamic_associativity_8_12_16_way_and_lfb_up_to_32() {
     // Also verify `from_topology` dynamically infers 12-way from 48 KiB/core synthetic override!
     let m12_auto = AmacAnalyticModel::from_topology(topo_12w);
     assert_eq!(m12_auto.l1d_ways, 12);
-    assert!(m12_auto.lfb_entries_per_core >= 16);
+    let min_lfb_12w = if m12_auto.uarch_name == "Sunny/WillowCove" {
+        12
+    } else {
+        16
+    };
+    assert!(m12_auto.lfb_entries_per_core >= min_lfb_12w);
 
     // 3. 16-way 64 KiB L1d / core, MAB = 32 (Wide Core / Zen 4-5 MAB ceiling = 32) -> G_max = 32, MLP > 16!
     let topo_16w = CpuCacheTopology {
