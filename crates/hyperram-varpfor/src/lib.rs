@@ -33,5 +33,56 @@ pub use kernels::{
 pub use pool::{global_pool, SpinParkPool, MAX_POOL_THREADS};
 pub use varpfor::{BlockMaskKind, SlopeBlockMeta, VarPforBlockMeta, VarWidthPforColumn};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+static FORCE_NO_AVX2: AtomicBool = AtomicBool::new(false);
+static ENV_NO_AVX2: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn env_disables_avx2() -> bool {
+    *ENV_NO_AVX2.get_or_init(|| {
+        std::env::var("VMEM_NO_AVX2")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Forces `VarWidthPforColumn` into non-AVX2 (`128-bit SSE2` / `Scalar`) execution mode.
+#[inline]
+pub fn set_force_no_avx2(disable_avx2: bool) {
+    FORCE_NO_AVX2.store(disable_avx2, Ordering::Release);
+}
+
+#[inline]
+pub fn varpfor_avx2_enabled() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        !FORCE_NO_AVX2.load(Ordering::Acquire)
+            && !env_disables_avx2()
+            && std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn varpfor_sse2_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        true
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        std::is_x86_feature_detected!("sse2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests;

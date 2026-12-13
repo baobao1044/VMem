@@ -40,12 +40,34 @@ const PRIME_HI_XOR: u64 = 0x85EB_CA6B;
 pub fn is_zero_page(page: &[u8; PAGE_BYTES]) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { is_zero_page_avx2(page) };
         }
+        if crate::simd_sse2_enabled() {
+            // SAFETY: SSE2 baseline on x86_64 / runtime-verified on x86.
+            return unsafe { is_zero_page_sse2(page) };
+        }
     }
     is_zero_page_scalar(page)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn is_zero_page_sse2(page: &[u8; PAGE_BYTES]) -> bool {
+    let ptr = page.as_ptr() as *const __m128i;
+    let zero = _mm_setzero_si128();
+    // 64 cache lines * 64 bytes (4 x __m128i) = 4096 bytes
+    for line in 0..64 {
+        let p = ptr.add(line * 4);
+        let o0 = _mm_or_si128(_mm_loadu_si128(p), _mm_loadu_si128(p.add(1)));
+        let o1 = _mm_or_si128(_mm_loadu_si128(p.add(2)), _mm_loadu_si128(p.add(3)));
+        let acc = _mm_or_si128(o0, o1);
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) != 0xFFFF {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_zero_page_scalar(page: &[u8; PAGE_BYTES]) -> bool {
@@ -87,12 +109,45 @@ pub fn pages_equal(a: &[u8; PAGE_BYTES], b: &[u8; PAGE_BYTES]) -> bool {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { pages_equal_avx2(a, b) };
         }
+        if crate::simd_sse2_enabled() {
+            // SAFETY: SSE2 baseline on x86_64 / runtime-verified on x86.
+            return unsafe { pages_equal_sse2(a, b) };
+        }
     }
     pages_equal_scalar(a, b)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn pages_equal_sse2(a: &[u8; PAGE_BYTES], b: &[u8; PAGE_BYTES]) -> bool {
+    let pa = a.as_ptr() as *const __m128i;
+    let pb = b.as_ptr() as *const __m128i;
+    let zero = _mm_setzero_si128();
+    for line in 0..64 {
+        let off = line * 4;
+        let x0 = _mm_xor_si128(_mm_loadu_si128(pa.add(off)), _mm_loadu_si128(pb.add(off)));
+        let x1 = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(off + 1)),
+            _mm_loadu_si128(pb.add(off + 1)),
+        );
+        let x2 = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(off + 2)),
+            _mm_loadu_si128(pb.add(off + 2)),
+        );
+        let x3 = _mm_xor_si128(
+            _mm_loadu_si128(pa.add(off + 3)),
+            _mm_loadu_si128(pb.add(off + 3)),
+        );
+        let d = _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3));
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn pages_equal_scalar(a: &[u8; PAGE_BYTES], b: &[u8; PAGE_BYTES]) -> bool {
@@ -142,7 +197,7 @@ pub(crate) unsafe fn pages_equal_avx2(a: &[u8; PAGE_BYTES], b: &[u8; PAGE_BYTES]
 pub fn fast_page_hash64(page: &[u8; PAGE_BYTES]) -> u64 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { fast_page_hash64_avx2(page) };
         }

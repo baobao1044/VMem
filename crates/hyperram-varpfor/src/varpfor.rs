@@ -517,7 +517,7 @@ impl VarWidthPforColumn {
         assert!(b_idx < self.metas.len(), "block index out of bounds");
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::varpfor_avx2_enabled() {
                 return unsafe { self.decode_block_u32_avx2(b_idx, out) };
             }
         }
@@ -651,7 +651,7 @@ impl VarWidthPforColumn {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::varpfor_avx2_enabled() {
                 return unsafe { self.eval_block_between_bitmap_avx2(b_idx, lo, hi, blen, mask_out) };
             }
         }
@@ -824,7 +824,7 @@ impl VarWidthPforColumn {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::varpfor_avx2_enabled() {
                 return unsafe { self.sum_block_range_avx2(b_start, b_end) };
             }
         }
@@ -845,7 +845,15 @@ impl VarWidthPforColumn {
             if bw > 0 {
                 let off = meta.payload_offset as usize;
                 let bbytes = packed_block_bytes(bw);
-                total += sum_block_scalar(&self.payload[off..off + bbytes], bw);
+                let slice = &self.payload[off..off + bbytes];
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if crate::varpfor_sse2_enabled() {
+                        total += unsafe { crate::kernels::sum_block_sse2(slice, bw) };
+                        continue;
+                    }
+                }
+                total += sum_block_scalar(slice, bw);
             }
         }
         let p_begin = self.metas[b_start].patch_start as usize;
@@ -933,7 +941,7 @@ impl VarWidthPforColumn {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::varpfor_avx2_enabled() {
                 return unsafe { self.count_ge_block_range_avx2(b_start, b_end, thr) };
             }
         }
@@ -952,10 +960,40 @@ impl VarWidthPforColumn {
                     count += blen;
                     continue;
                 }
-                if thr > sm.true_max {
+                if thr > sm.true_max || blen == 0 {
+                    continue;
+                }
+                let m = sm.slope_q10 as i64;
+                let max_trend = if m >= 0 {
+                    (m * ((blen - 1) as i64)) >> 10
+                } else {
+                    0
+                };
+                let unpatched_max = ((meta.base as i64) + max_trend) as u64
+                    + (max_packed_value(meta.bit_width) as u64);
+                if (thr as u64) > unpatched_max {
+                    if meta.patch_len > 0 {
+                        let start = meta.patch_start as usize;
+                        let end = start + meta.patch_len as usize;
+                        let base_elem = b_idx * VARPFOR_BLOCK_LEN;
+                        for &p_idx in &self.patch_indices[start..end] {
+                            if self.get(base_elem + p_idx as usize) >= thr {
+                                count += 1;
+                            }
+                        }
+                    }
                     continue;
                 }
                 self.decode_block_u32_scalar(b_idx, &mut sloped_buf);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if crate::varpfor_sse2_enabled() {
+                        count += unsafe {
+                            crate::kernels::count_ge_u32_slice_sse2(&sloped_buf[..blen], thr)
+                        };
+                        continue;
+                    }
+                }
                 count += sloped_buf[..blen].iter().filter(|&&x| x >= thr).count();
                 continue;
             }
@@ -972,7 +1010,15 @@ impl VarWidthPforColumn {
             if target_delta <= max_slot {
                 let off = meta.payload_offset as usize;
                 let bbytes = packed_block_bytes(bw);
-                count += count_ge_block_scalar(&self.payload[off..off + bbytes], bw, target_delta);
+                let slice = &self.payload[off..off + bbytes];
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if crate::varpfor_sse2_enabled() {
+                        count += unsafe { crate::kernels::count_ge_block_sse2(slice, bw, target_delta) };
+                        continue;
+                    }
+                }
+                count += count_ge_block_scalar(slice, bw, target_delta);
             } else if meta.patch_len > 0 {
                 let need_extra = target_delta - max_slot;
                 let start = meta.patch_start as usize;
@@ -1005,7 +1051,28 @@ impl VarWidthPforColumn {
                     count += blen;
                     continue;
                 }
-                if thr > sm.true_max {
+                if thr > sm.true_max || blen == 0 {
+                    continue;
+                }
+                let m = sm.slope_q10 as i64;
+                let max_trend = if m >= 0 {
+                    (m * ((blen - 1) as i64)) >> 10
+                } else {
+                    0
+                };
+                let unpatched_max = ((meta.base as i64) + max_trend) as u64
+                    + (max_packed_value(meta.bit_width) as u64);
+                if (thr as u64) > unpatched_max {
+                    if meta.patch_len > 0 {
+                        let start = meta.patch_start as usize;
+                        let end = start + meta.patch_len as usize;
+                        let base_elem = b_idx * VARPFOR_BLOCK_LEN;
+                        for &p_idx in &self.patch_indices[start..end] {
+                            if self.get(base_elem + p_idx as usize) >= thr {
+                                count += 1;
+                            }
+                        }
+                    }
                     continue;
                 }
                 self.decode_block_u32_avx2(b_idx, &mut sloped_buf);
@@ -1106,7 +1173,7 @@ impl VarWidthPforColumn {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::varpfor_avx2_enabled() {
                 return unsafe { self.count_between_block_range_avx2(b_start, b_end, lo, hi) };
             }
         }

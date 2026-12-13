@@ -37,7 +37,7 @@ jobs:
       - name: Build release benchmark binaries
         shell: pwsh
         run: |
-          cargo build --release -p hyperram-v3 -p flashstream-engine -p vmem-gguf
+          cargo build --release -p hyperram-v3 -p flashstream-engine -p vmem-gguf -p vmem-dimm
 
       - name: Run Bench 1 — VarWidthPFOR vs FastLanes / Vortex (Dist C)
         shell: pwsh
@@ -142,6 +142,18 @@ jobs:
           $out >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Run Bench 10 — HyperDIMM Multi-GiB Slot-2 Compressed Dynamic RAM Arena
+        shell: pwsh
+        run: |
+          $out = ./target/release/vmem-dimm.exe arena --gib 4 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "vmem-dimm arena failed with $LASTEXITCODE" }
+          Write-Host $out
+          $out | Out-File -FilePath bench_hyperdimm_arena.txt -Encoding utf8
+          "### 10. HyperDIMM Multi-GiB Slot-2 Compressed Dynamic RAM Arena (4.0 GiB)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
       - name: Upload Raw Cloud Benchmark Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -177,7 +189,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build release benchmark binaries
-        run: cargo build --release -p hyperram-v3 -p flashstream-engine -p vmem-gguf
+        run: cargo build --release -p hyperram-v3 -p flashstream-engine -p vmem-gguf -p vmem-dimm
 
       - name: Run Linux Cloud Benchmark Suite
         run: |
@@ -191,7 +203,8 @@ jobs:
             "6. Zero-CUDA GGUF v3 Sparse-MoE + AMAC/BDI Engram Accelerator|bench_vmem_gguf_linux.txt|./target/release/vmem-gguf demo-opencl" \
             "7. HyperVRAM v5 Headless Zero-GPU Fallback (CPU AVX2+FMA3, W4A8, T-MAC, Quest, KIVI-14x)|bench_hypervram_headless_linux.txt|./target/release/hyperram-v3 bench-hypervram" \
             "8. SOTA Columnar Overthrow vs ALP (SIGMOD '24) & FSST (PVLDB '20)|bench_sota_duel_linux.txt|./target/release/hyperram-v3 bench-sota-duel" \
-            "9. SOTA AI/LLM Overthrow (1.58b/2b T-MAC, Radix-CoW 3-Tier KV, MLA + Gated-DeltaNet, CATS SwiGLU)|bench_sota_ai_linux.txt|./target/release/vmem-gguf bench-sota-ai --quick"
+            "9. SOTA AI/LLM Overthrow (1.58b/2b T-MAC, Radix-CoW 3-Tier KV, MLA + Gated-DeltaNet, CATS SwiGLU)|bench_sota_ai_linux.txt|./target/release/vmem-gguf bench-sota-ai --quick" \
+            "10. HyperDIMM Multi-GiB Slot-2 Compressed Dynamic RAM Arena (4.0 GiB Linux SIGSEGV Demand-Paging)|bench_hyperdimm_arena_linux.txt|./target/release/vmem-dimm arena --gib 4"
           do
             IFS='|' read -r TITLE FILE CMD <<< "$pair"
             echo "=== $TITLE ==="

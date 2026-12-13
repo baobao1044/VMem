@@ -449,6 +449,9 @@ impl JitSplitPlaneFilterSum {
 
     /// Safe execution over [`SplitPlane8_4Blocks`], including exact scalar tail handling for `len % 256 != 0`.
     pub fn execute(&self, blocks: &SplitPlane8_4Blocks) -> SplitPlaneQueryResult {
+        if !std::is_x86_feature_detected!("avx2") {
+            return scalar_split_plane_filter_sum(blocks, self.query);
+        }
         let full_blocks = blocks.num_full_blocks_256();
         let mut res = if full_blocks > 0 {
             unsafe {

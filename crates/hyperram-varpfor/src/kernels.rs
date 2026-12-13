@@ -1061,3 +1061,368 @@ pub unsafe fn unpack_slots_1024_avx2(
         _ => unreachable!(),
     }
 }
+
+// =========================================================================================
+// 128-Bit SSE2 Compressed-Domain Kernels for Non-AVX2 x86_64 CPUs (Baseline on all x86_64!)
+// =========================================================================================
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+unsafe fn hsum_u64_sse2(v: __m128i) -> u64 {
+    let mut lanes = [0u64; 2];
+    _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, v);
+    lanes[0].wrapping_add(lanes[1])
+}
+
+/// 128-bit SSE2 homomorphic compressed-domain block sum (`bw in {2, 4, 8, 16, 32}` in XMM registers,
+/// falling back to `sum_block_scalar` for odd widths). Works on 100% of 64-bit `x86_64` CPUs without AVX2!
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+pub unsafe fn sum_block_sse2(slice: &[u8], bw: u8) -> u64 {
+    let ptr = slice.as_ptr();
+    let zero = _mm_setzero_si128();
+    match bw {
+        0 => 0,
+        2 => {
+            let m03 = _mm_set1_epi8(0x03);
+            let mut acc = zero;
+            // 256 bytes = 16 x 16-byte XMM vectors
+            for w in 0..16 {
+                let v = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let c0 = _mm_and_si128(v, m03);
+                let c1 = _mm_and_si128(_mm_srli_epi16(v, 2), m03);
+                let c2 = _mm_and_si128(_mm_srli_epi16(v, 4), m03);
+                let c3 = _mm_and_si128(_mm_srli_epi16(v, 6), m03);
+                let s01 = _mm_add_epi8(c0, c1);
+                let s23 = _mm_add_epi8(c2, c3);
+                acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_add_epi8(s01, s23), zero));
+            }
+            hsum_u64_sse2(acc)
+        }
+        4 => {
+            let m0f = _mm_set1_epi8(0x0F);
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            // 512 bytes = 32 x 16-byte XMM vectors
+            for w in (0..32).step_by(2) {
+                let v0 = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i);
+                let s0 = _mm_add_epi8(_mm_and_si128(v0, m0f), _mm_and_si128(_mm_srli_epi16(v0, 4), m0f));
+                let s1 = _mm_add_epi8(_mm_and_si128(v1, m0f), _mm_and_si128(_mm_srli_epi16(v1, 4), m0f));
+                acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(s0, zero));
+                acc1 = _mm_add_epi64(acc1, _mm_sad_epu8(s1, zero));
+            }
+            hsum_u64_sse2(_mm_add_epi64(acc0, acc1))
+        }
+        8 => {
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            // 1024 bytes = 64 x 16-byte XMM vectors
+            for w in (0..64).step_by(2) {
+                let v0 = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i);
+                acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(v0, zero));
+                acc1 = _mm_add_epi64(acc1, _mm_sad_epu8(v1, zero));
+            }
+            hsum_u64_sse2(_mm_add_epi64(acc0, acc1))
+        }
+        32 => {
+            let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            for w in (0..256).step_by(2) {
+                let v0 = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i);
+                acc0 = _mm_add_epi64(
+                    acc0,
+                    _mm_add_epi64(_mm_and_si128(v0, mask_u32), _mm_srli_epi64(v0, 32)),
+                );
+                acc1 = _mm_add_epi64(
+                    acc1,
+                    _mm_add_epi64(_mm_and_si128(v1, mask_u32), _mm_srli_epi64(v1, 32)),
+                );
+            }
+            hsum_u64_sse2(_mm_add_epi64(acc0, acc1))
+        }
+        3 => unpack_sum_8lane_sse2::<3, 32>(ptr),
+        5 => unpack_sum_8lane_sse2::<5, 32>(ptr),
+        6 => unpack_sum_8lane_sse2::<6, 16>(ptr),
+        7 => unpack_sum_8lane_sse2::<7, 32>(ptr),
+        10 => unpack_sum_8lane_sse2::<10, 16>(ptr),
+        12 => unpack_sum_8lane_sse2::<12, 8>(ptr),
+        16 => unpack_sum_8lane_sse2::<16, 2>(ptr),
+        _ => sum_block_scalar(slice, bw),
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn unpack_sum_8lane_sse2<const BW: usize, const PERIOD: usize>(ptr: *const u8) -> u64 {
+    let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+    let mask = _mm_set1_epi32(((1u32 << BW) - 1) as i32);
+    let mut sum_lo = _mm_setzero_si128();
+    let mut sum_hi = _mm_setzero_si128();
+    let groups = 128 / PERIOD;
+    let words_per_group = (PERIOD * BW) / 32;
+
+    for g in 0..groups {
+        let base_ptr = ptr.add(g * words_per_group * 32);
+        let mut cur_w = usize::MAX;
+        let mut w0_a = _mm_setzero_si128();
+        let mut w0_b = _mm_setzero_si128();
+        let mut acc32_a = _mm_setzero_si128();
+        let mut acc32_b = _mm_setzero_si128();
+        for sub in 0..PERIOD {
+            let bit_pos = sub * BW;
+            let w_idx = bit_pos >> 5;
+            let shift = bit_pos & 31;
+            if w_idx != cur_w {
+                w0_a = _mm_loadu_si128(base_ptr.add(w_idx * 32) as *const __m128i);
+                w0_b = _mm_loadu_si128(base_ptr.add(w_idx * 32 + 16) as *const __m128i);
+                cur_w = w_idx;
+            }
+            let sh_v = _mm_cvtsi32_si128(shift as i32);
+            let (va, vb) = if shift + BW <= 32 {
+                (
+                    _mm_and_si128(_mm_srl_epi32(w0_a, sh_v), mask),
+                    _mm_and_si128(_mm_srl_epi32(w0_b, sh_v), mask),
+                )
+            } else {
+                let w1_a = _mm_loadu_si128(base_ptr.add((w_idx + 1) * 32) as *const __m128i);
+                let w1_b = _mm_loadu_si128(base_ptr.add((w_idx + 1) * 32 + 16) as *const __m128i);
+                let sh_hi = _mm_cvtsi32_si128((32 - shift) as i32);
+                let a = _mm_and_si128(
+                    _mm_or_si128(_mm_srl_epi32(w0_a, sh_v), _mm_sll_epi32(w1_a, sh_hi)),
+                    mask,
+                );
+                let b = _mm_and_si128(
+                    _mm_or_si128(_mm_srl_epi32(w0_b, sh_v), _mm_sll_epi32(w1_b, sh_hi)),
+                    mask,
+                );
+                w0_a = w1_a;
+                w0_b = w1_b;
+                cur_w = w_idx + 1;
+                (a, b)
+            };
+            acc32_a = _mm_add_epi32(acc32_a, va);
+            acc32_b = _mm_add_epi32(acc32_b, vb);
+        }
+        sum_lo = _mm_add_epi64(
+            sum_lo,
+            _mm_add_epi64(_mm_and_si128(acc32_a, mask_u32), _mm_srli_epi64(acc32_a, 32)),
+        );
+        sum_hi = _mm_add_epi64(
+            sum_hi,
+            _mm_add_epi64(_mm_and_si128(acc32_b, mask_u32), _mm_srli_epi64(acc32_b, 32)),
+        );
+    }
+    hsum_u64_sse2(_mm_add_epi64(sum_lo, sum_hi))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn unpack_count_ge_8lane_sse2<const BW: usize, const PERIOD: usize>(
+    ptr: *const u8,
+    target: u32,
+) -> usize {
+    let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+    let mask = _mm_set1_epi32(((1u32 << BW) - 1) as i32);
+    let v_tm1 = _mm_set1_epi32((target - 1) as i32);
+    let mut cnt_a = _mm_setzero_si128();
+    let mut cnt_b = _mm_setzero_si128();
+    let groups = 128 / PERIOD;
+    let words_per_group = (PERIOD * BW) / 32;
+
+    for g in 0..groups {
+        let base_ptr = ptr.add(g * words_per_group * 32);
+        let mut cur_w = usize::MAX;
+        let mut w0_a = _mm_setzero_si128();
+        let mut w0_b = _mm_setzero_si128();
+        for sub in 0..PERIOD {
+            let bit_pos = sub * BW;
+            let w_idx = bit_pos >> 5;
+            let shift = bit_pos & 31;
+            if w_idx != cur_w {
+                w0_a = _mm_loadu_si128(base_ptr.add(w_idx * 32) as *const __m128i);
+                w0_b = _mm_loadu_si128(base_ptr.add(w_idx * 32 + 16) as *const __m128i);
+                cur_w = w_idx;
+            }
+            let sh_v = _mm_cvtsi32_si128(shift as i32);
+            let (va, vb) = if shift + BW <= 32 {
+                (
+                    _mm_and_si128(_mm_srl_epi32(w0_a, sh_v), mask),
+                    _mm_and_si128(_mm_srl_epi32(w0_b, sh_v), mask),
+                )
+            } else {
+                let w1_a = _mm_loadu_si128(base_ptr.add((w_idx + 1) * 32) as *const __m128i);
+                let w1_b = _mm_loadu_si128(base_ptr.add((w_idx + 1) * 32 + 16) as *const __m128i);
+                let sh_hi = _mm_cvtsi32_si128((32 - shift) as i32);
+                let a = _mm_and_si128(
+                    _mm_or_si128(_mm_srl_epi32(w0_a, sh_v), _mm_sll_epi32(w1_a, sh_hi)),
+                    mask,
+                );
+                let b = _mm_and_si128(
+                    _mm_or_si128(_mm_srl_epi32(w0_b, sh_v), _mm_sll_epi32(w1_b, sh_hi)),
+                    mask,
+                );
+                w0_a = w1_a;
+                w0_b = w1_b;
+                cur_w = w_idx + 1;
+                (a, b)
+            };
+            cnt_a = _mm_sub_epi32(cnt_a, _mm_cmpgt_epi32(va, v_tm1));
+            cnt_b = _mm_sub_epi32(cnt_b, _mm_cmpgt_epi32(vb, v_tm1));
+        }
+    }
+    let cnt32 = _mm_add_epi32(cnt_a, cnt_b);
+    let sum64 = _mm_add_epi64(_mm_and_si128(cnt32, mask_u32), _mm_srli_epi64(cnt32, 32));
+    hsum_u64_sse2(sum64) as usize
+}
+
+/// 128-bit SSE2 compressed-domain `count_ge` (`s_i >= target` across all 1024 slots) for non-AVX2 CPUs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+pub unsafe fn count_ge_block_sse2(slice: &[u8], bw: u8, target: u32) -> usize {
+    if target == 0 {
+        return VARPFOR_BLOCK_LEN;
+    }
+    let max_v = max_packed_value(bw);
+    if target > max_v {
+        return 0;
+    }
+    let ptr = slice.as_ptr();
+    let zero = _mm_setzero_si128();
+    match bw {
+        0 => 0,
+        1 => {
+            // target == 1 (since target > 0 and target <= max_v == 1): popcount 128 bytes via 4-bit SSE2 nibble sum
+            let m0f = _mm_set1_epi8(0x0F);
+            let m33 = _mm_set1_epi8(0x33);
+            let m55 = _mm_set1_epi8(0x55);
+            let mut acc = zero;
+            for w in 0..8 {
+                let mut v = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                v = _mm_sub_epi8(v, _mm_and_si128(_mm_srli_epi16(v, 1), m55));
+                v = _mm_add_epi8(_mm_and_si128(v, m33), _mm_and_si128(_mm_srli_epi16(v, 2), m33));
+                v = _mm_and_si128(_mm_add_epi8(v, _mm_srli_epi16(v, 4)), m0f);
+                acc = _mm_add_epi64(acc, _mm_sad_epu8(v, zero));
+            }
+            hsum_u64_sse2(acc) as usize
+        }
+        2 => {
+            // 256 bytes = 16 x 16-byte XMM vectors (4 crumbs of 0..=3 per byte)
+            let m03 = _mm_set1_epi8(0x03);
+            let v_tm1 = _mm_set1_epi8((target - 1) as i8);
+            let mut bacc = zero;
+            for w in 0..16 {
+                let v = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let c0 = _mm_and_si128(v, m03);
+                let c1 = _mm_and_si128(_mm_srli_epi16(v, 2), m03);
+                let c2 = _mm_and_si128(_mm_srli_epi16(v, 4), m03);
+                let c3 = _mm_and_si128(_mm_srli_epi16(v, 6), m03);
+                bacc = _mm_sub_epi8(bacc, _mm_cmpgt_epi8(c0, v_tm1));
+                bacc = _mm_sub_epi8(bacc, _mm_cmpgt_epi8(c1, v_tm1));
+                bacc = _mm_sub_epi8(bacc, _mm_cmpgt_epi8(c2, v_tm1));
+                bacc = _mm_sub_epi8(bacc, _mm_cmpgt_epi8(c3, v_tm1));
+            }
+            hsum_u64_sse2(_mm_sad_epu8(bacc, zero)) as usize
+        }
+        4 => {
+            // Nibbles are 0..=15 (non-negative signed i8!), so `_mm_cmpgt_epi8(nib, target - 1)` is exact!
+            let m0f = _mm_set1_epi8(0x0F);
+            let v_tm1 = _mm_set1_epi8((target - 1) as i8);
+            let mut bacc0 = zero;
+            let mut bacc1 = zero;
+            for w in (0..32).step_by(2) {
+                let v0 = _mm_loadu_si128(ptr.add(w * 16) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i);
+                let lo0 = _mm_and_si128(v0, m0f);
+                let hi0 = _mm_and_si128(_mm_srli_epi16(v0, 4), m0f);
+                let lo1 = _mm_and_si128(v1, m0f);
+                let hi1 = _mm_and_si128(_mm_srli_epi16(v1, 4), m0f);
+                bacc0 = _mm_sub_epi8(bacc0, _mm_cmpgt_epi8(lo0, v_tm1));
+                bacc0 = _mm_sub_epi8(bacc0, _mm_cmpgt_epi8(hi0, v_tm1));
+                bacc1 = _mm_sub_epi8(bacc1, _mm_cmpgt_epi8(lo1, v_tm1));
+                bacc1 = _mm_sub_epi8(bacc1, _mm_cmpgt_epi8(hi1, v_tm1));
+            }
+            let sum = _mm_add_epi64(_mm_sad_epu8(bacc0, zero), _mm_sad_epu8(bacc1, zero));
+            hsum_u64_sse2(sum) as usize
+        }
+        8 => {
+            // Unsigned byte compare in pure SSE2 via `x ^ 0x80 > (target - 1) ^ 0x80`
+            let sign_b = _mm_set1_epi8(-128i8);
+            let v_tm1 = _mm_set1_epi8(((target - 1) as u8 ^ 0x80) as i8);
+            let mut bacc0 = zero;
+            let mut bacc1 = zero;
+            for w in (0..64).step_by(2) {
+                let v0 = _mm_xor_si128(_mm_loadu_si128(ptr.add(w * 16) as *const __m128i), sign_b);
+                let v1 = _mm_xor_si128(
+                    _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i),
+                    sign_b,
+                );
+                bacc0 = _mm_sub_epi8(bacc0, _mm_cmpgt_epi8(v0, v_tm1));
+                bacc1 = _mm_sub_epi8(bacc1, _mm_cmpgt_epi8(v1, v_tm1));
+            }
+            let sum = _mm_add_epi64(_mm_sad_epu8(bacc0, zero), _mm_sad_epu8(bacc1, zero));
+            hsum_u64_sse2(sum) as usize
+        }
+        3 => unpack_count_ge_8lane_sse2::<3, 32>(ptr, target),
+        5 => unpack_count_ge_8lane_sse2::<5, 32>(ptr, target),
+        6 => unpack_count_ge_8lane_sse2::<6, 16>(ptr, target),
+        7 => unpack_count_ge_8lane_sse2::<7, 32>(ptr, target),
+        10 => unpack_count_ge_8lane_sse2::<10, 16>(ptr, target),
+        12 => unpack_count_ge_8lane_sse2::<12, 8>(ptr, target),
+        16 => unpack_count_ge_8lane_sse2::<16, 2>(ptr, target),
+        32 => {
+            let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+            let sign_flip = _mm_set1_epi32(i32::MIN);
+            let v_tm1 = _mm_set1_epi32(((target - 1) ^ 0x8000_0000) as i32);
+            let mut cnt_a = zero;
+            let mut cnt_b = zero;
+            for w in (0..256).step_by(2) {
+                let v0 = _mm_xor_si128(_mm_loadu_si128(ptr.add(w * 16) as *const __m128i), sign_flip);
+                let v1 = _mm_xor_si128(
+                    _mm_loadu_si128(ptr.add((w + 1) * 16) as *const __m128i),
+                    sign_flip,
+                );
+                cnt_a = _mm_sub_epi32(cnt_a, _mm_cmpgt_epi32(v0, v_tm1));
+                cnt_b = _mm_sub_epi32(cnt_b, _mm_cmpgt_epi32(v1, v_tm1));
+            }
+            let c32 = _mm_add_epi32(cnt_a, cnt_b);
+            let sum64 = _mm_add_epi64(_mm_and_si128(c32, mask_u32), _mm_srli_epi64(c32, 32));
+            hsum_u64_sse2(sum64) as usize
+        }
+        _ => count_ge_block_scalar(slice, bw, target),
+    }
+}
+
+/// 128-bit SSE2 `count_ge` over an arbitrary `&[u32]` slice for non-AVX2 CPUs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+pub unsafe fn count_ge_u32_slice_sse2(slice: &[u32], thr: u32) -> usize {
+    if thr == 0 {
+        return slice.len();
+    }
+    let sign_flip = _mm_set1_epi32(i32::MIN);
+    let v_tm1 = _mm_set1_epi32(((thr - 1) ^ 0x8000_0000) as i32);
+    let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+    let mut cnt = _mm_setzero_si128();
+    let chunks = slice.len() / 4;
+    let ptr = slice.as_ptr();
+    for c in 0..chunks {
+        let v = _mm_xor_si128(_mm_loadu_si128(ptr.add(c * 4) as *const __m128i), sign_flip);
+        cnt = _mm_sub_epi32(cnt, _mm_cmpgt_epi32(v, v_tm1));
+    }
+    let sum64 = _mm_add_epi64(_mm_and_si128(cnt, mask_u32), _mm_srli_epi64(cnt, 32));
+    let mut total = hsum_u64_sse2(sum64) as usize;
+    for &x in &slice[chunks * 4..] {
+        if x >= thr {
+            total += 1;
+        }
+    }
+    total
+}

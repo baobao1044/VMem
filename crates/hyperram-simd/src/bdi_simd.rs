@@ -81,7 +81,7 @@ impl BdiSimdMode {
 pub fn bdi_nonzero_mask8(line: &[u8; BDI_LINE_BYTES]) -> u8 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { bdi_nonzero_mask8_avx2(line) };
         }
@@ -122,7 +122,7 @@ pub fn bdi_encode_line(
 ) -> (BdiSimdMode, usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { bdi_encode_line_avx2(line, out_payload) };
         }
@@ -389,7 +389,7 @@ pub fn bdi_decode_line(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             unsafe {
                 bdi_decode_line_avx2(mode, payload, out_line);

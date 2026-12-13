@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+# Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+[package]
+name = "vmem-dimm"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Software-Defined Slot-2 Dynamic RAM (HyperDIMM): Hardware Demand-Paged Unified Pointer, O(1) CoW DMA, In-Cache SIMD Bandwidth Booster & Live Elastic Daemon"
+
+[lib]
+name = "vmem_dimm"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "vmem-dimm"
+path = "src/main.rs"
+
+[dependencies]
+hyperram_pool = { path = "../hyperram-pool" }
+hyperram_simd = { path = "../hyperram-simd" }
+hyperram_varpfor = { path = "../hyperram-varpfor" }
+hyperram_win11 = { path = "../hyperram-win11" }
+delta_lz = { path = "../delta-lz" }
+vmem_zram = { package = "vmem-zram", path = "../vmem-zram" }
+
+[lints]
+workspace = true

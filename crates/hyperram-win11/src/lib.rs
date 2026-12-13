@@ -1405,6 +1405,160 @@ pub fn reclaim_idle_working_sets(min_working_set_mb: u64, dry_run: bool) -> Recl
     }
 }
 
+/// Smart Zero-SSD-Spike Budgeted Working-Set Pacer (`Windows 11`).
+///
+/// Prevents `pagefile.sys` write spikes on SSDs by:
+/// 1. Stopping as soon as physical RAM usage reaches `target_load_pct` (pass `0` for manual 1-step trim).
+/// 2. Capping each gentle step to at most `max_step_mb` MiB and `max_procs` largest idle background
+///    processes so trimmed pages stay inside Windows's in-RAM Standby / `MemCompression` lists
+///    without triggering Modified Page Writer disk flushes.
+#[cfg(windows)]
+pub fn reclaim_idle_working_sets_paced(
+    min_working_set_mb: u64,
+    target_load_pct: u32,
+    max_step_mb: u64,
+    max_procs: usize,
+    dry_run: bool,
+) -> ReclaimReport {
+    let snap = query_system_ram().ok();
+    let avail_phys_before = snap.as_ref().map(|s| s.avail_phys_bytes).unwrap_or(0);
+    let total_phys = snap.as_ref().map(|s| s.total_phys_bytes).unwrap_or(0);
+    let used_before = total_phys.saturating_sub(avail_phys_before);
+
+    let step_cap_bytes = max_step_mb.max(32).saturating_mul(MIB);
+    let target_budget_bytes = if target_load_pct == 0 || total_phys == 0 {
+        step_cap_bytes
+    } else {
+        let target_used = (total_phys as u128 * (target_load_pct.min(99) as u128) / 100) as u64;
+        if used_before <= target_used {
+            return ReclaimReport {
+                dry_run,
+                inspected_processes: 0,
+                eligible_processes: 0,
+                trimmed_processes: 0,
+                estimated_or_freed_bytes: 0,
+                avail_phys_before,
+                avail_phys_after: avail_phys_before,
+            };
+        }
+        used_before.saturating_sub(target_used).min(step_cap_bytes)
+    };
+
+    let Ok(pids) = enumerate_pids() else {
+        return ReclaimReport {
+            dry_run,
+            inspected_processes: 0,
+            eligible_processes: 0,
+            trimmed_processes: 0,
+            estimated_or_freed_bytes: 0,
+            avail_phys_before,
+            avail_phys_after: avail_phys_before,
+        };
+    };
+
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let foreground_pid = get_foreground_pid();
+    let min_ws_bytes = min_working_set_mb.saturating_mul(MIB);
+
+    let mut inspected_processes = 0usize;
+    let mut candidates: Vec<(u64, u32)> = Vec::new();
+
+    for pid in pids {
+        inspected_processes += 1;
+        if is_protected_pid(pid, current_pid, foreground_pid) {
+            continue;
+        }
+        let Some(qh) = OwnedHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid) else {
+            continue;
+        };
+        let Some(exe_name) = query_process_image_basename(qh.raw()) else {
+            continue;
+        };
+        if is_protected_process_name(&exe_name) {
+            continue;
+        }
+        let Ok(pmc) = get_process_memory_counters(qh.raw()) else {
+            continue;
+        };
+        let ws_bytes = pmc.working_set_size as u64;
+        if ws_bytes >= min_ws_bytes {
+            candidates.push((ws_bytes, pid));
+        }
+    }
+
+    let eligible_processes = candidates.len();
+    // Largest bloated idle background processes first -> fewest processes touched per step!
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    let proc_limit = max_procs.max(1);
+    let mut trimmed_processes = 0usize;
+    let mut estimated_or_freed_bytes: i64 = 0;
+    let mut accumulated_bytes: u64 = 0;
+
+    for (ws_bytes, pid) in candidates {
+        if trimmed_processes >= proc_limit || accumulated_bytes >= target_budget_bytes {
+            break;
+        }
+        if dry_run {
+            trimmed_processes += 1;
+            accumulated_bytes = accumulated_bytes.saturating_add(ws_bytes);
+            estimated_or_freed_bytes =
+                estimated_or_freed_bytes.saturating_add(ws_bytes.min(i64::MAX as u64) as i64);
+            continue;
+        }
+
+        if is_protected_pid(pid, current_pid, get_foreground_pid()) {
+            continue;
+        }
+        let Some(th) = OwnedHandle::open_process(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            pid,
+        ) else {
+            continue;
+        };
+        let Some(recheck_name) = query_process_image_basename(th.raw()) else {
+            continue;
+        };
+        if is_protected_process_name(&recheck_name) {
+            continue;
+        }
+        let ws_before = get_process_memory_counters(th.raw())
+            .map(|c| c.working_set_size as u64)
+            .unwrap_or(ws_bytes);
+
+        let ok = unsafe { K32EmptyWorkingSet(th.raw()) };
+        if ok != 0 {
+            trimmed_processes += 1;
+            if let Ok(after_pmc) = get_process_memory_counters(th.raw()) {
+                let ws_after = after_pmc.working_set_size as u64;
+                let freed = ws_before.saturating_sub(ws_after);
+                accumulated_bytes = accumulated_bytes.saturating_add(freed);
+                let delta = (ws_before as i128) - (ws_after as i128);
+                let clamped = delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                estimated_or_freed_bytes = estimated_or_freed_bytes.saturating_add(clamped);
+            }
+        }
+    }
+
+    let avail_phys_after = if dry_run {
+        avail_phys_before
+    } else {
+        query_system_ram()
+            .map(|s| s.avail_phys_bytes)
+            .unwrap_or(avail_phys_before)
+    };
+
+    ReclaimReport {
+        dry_run,
+        inspected_processes,
+        eligible_processes,
+        trimmed_processes,
+        estimated_or_freed_bytes,
+        avail_phys_before,
+        avail_phys_after,
+    }
+}
+
 /// Safe non-root Linux working-set inspection and current-allocator reclamation report.
 ///
 /// Linux does not permit unprivileged cross-process working-set eviction without `CAP_SYS_ADMIN` /
@@ -1496,6 +1650,33 @@ pub fn reclaim_idle_working_sets(min_working_set_mb: u64, dry_run: bool) -> Recl
         avail_phys_before,
         avail_phys_after,
     }
+}
+
+/// Smart Zero-SSD-Spike Budgeted Working-Set Pacer (`Unix / Linux` non-root fallback).
+#[cfg(unix)]
+pub fn reclaim_idle_working_sets_paced(
+    min_working_set_mb: u64,
+    target_load_pct: u32,
+    _max_step_mb: u64,
+    _max_procs: usize,
+    dry_run: bool,
+) -> ReclaimReport {
+    if target_load_pct > 0 {
+        if let Ok(snap) = query_system_ram() {
+            if snap.memory_load_pct <= target_load_pct {
+                return ReclaimReport {
+                    dry_run,
+                    inspected_processes: 0,
+                    eligible_processes: 0,
+                    trimmed_processes: 0,
+                    estimated_or_freed_bytes: 0,
+                    avail_phys_before: snap.avail_phys_bytes,
+                    avail_phys_after: snap.avail_phys_bytes,
+                };
+            }
+        }
+    }
+    reclaim_idle_working_sets(min_working_set_mb, dry_run)
 }
 
 /// Trims the calling process's own physical working set via `GetCurrentProcess()` and `K32EmptyWorkingSet`,
@@ -2599,6 +2780,118 @@ pub fn pin_current_thread_to_physical_core(core_ordinal: usize) -> Result<usize,
     let cpu_id = guard.pinned_cpu();
     core::mem::forget(guard);
     Ok(cpu_id)
+}
+
+/// Live host power source & battery snapshot (used by `HyperDIMM` Battery Mode & Auto-Tuning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemPowerSnapshot {
+    pub on_battery: bool,
+    pub battery_saver_active: bool,
+    pub battery_percent: u8,
+}
+
+/// Queries live AC / Battery status (`GetSystemPowerStatus` on Windows; `/sys/class/power_supply` on Linux).
+pub fn query_power_status() -> SystemPowerSnapshot {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinPowerStatus {
+            ac_line_status: u8,
+            battery_flag: u8,
+            battery_life_percent: u8,
+            system_status_flag: u8,
+            battery_life_time: u32,
+            battery_full_life_time: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemPowerStatus(lp: *mut WinPowerStatus) -> i32;
+        }
+        let mut st = WinPowerStatus {
+            ac_line_status: 1,
+            battery_flag: 0,
+            battery_life_percent: 100,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        let ok = unsafe { GetSystemPowerStatus(&mut st) };
+        if ok != 0 {
+            let on_battery = st.ac_line_status == 0;
+            let pct = if st.battery_life_percent <= 100 {
+                st.battery_life_percent
+            } else {
+                100
+            };
+            return SystemPowerSnapshot {
+                on_battery,
+                battery_saver_active: st.system_status_flag == 1,
+                battery_percent: pct,
+            };
+        }
+        SystemPowerSnapshot {
+            on_battery: false,
+            battery_saver_active: false,
+            battery_percent: 100,
+        }
+    }
+    #[cfg(unix)]
+    {
+        let status = std::fs::read_to_string("/sys/class/power_supply/BAT0/status")
+            .unwrap_or_default();
+        let on_battery = status.trim().eq_ignore_ascii_case("Discharging");
+        let pct = std::fs::read_to_string("/sys/class/power_supply/BAT0/capacity")
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(100)
+            .min(100);
+        SystemPowerSnapshot {
+            on_battery,
+            battery_saver_active: on_battery && pct <= 20,
+            battery_percent: pct,
+        }
+    }
+}
+
+/// Safely trims a single specific background `pid` if and only if it passes all fail-closed
+/// protection invariants (not current PID, not foreground window, not critical Windows process,
+/// not `Taskmgr.exe`, and `working_set >= min_working_set_mb`). Returns `Some(freed_bytes)` on trim.
+pub fn trim_process_by_pid_safe(pid: u32, min_working_set_mb: u64) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let current_pid = unsafe { GetCurrentProcessId() };
+        if is_protected_pid(pid, current_pid, get_foreground_pid()) {
+            return None;
+        }
+        let th = OwnedHandle::open_process(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            pid,
+        )?;
+        let exe_name = query_process_image_basename(th.raw())?;
+        if is_protected_process_name(&exe_name)
+            || exe_name.eq_ignore_ascii_case("Taskmgr.exe")
+            || exe_name.eq_ignore_ascii_case("explorer.exe")
+        {
+            return None;
+        }
+        let ws_before = get_process_memory_counters(th.raw()).ok()?.working_set_size as u64;
+        if ws_before < min_working_set_mb.saturating_mul(MIB) {
+            return None;
+        }
+        let ok = unsafe { K32EmptyWorkingSet(th.raw()) };
+        if ok == 0 {
+            return None;
+        }
+        let ws_after = get_process_memory_counters(th.raw())
+            .map(|c| c.working_set_size as u64)
+            .unwrap_or(ws_before);
+        Some(ws_before.saturating_sub(ws_after))
+    }
+    #[cfg(unix)]
+    {
+        let _ = (pid, min_working_set_mb);
+        None
+    }
 }
 
 #[cfg(test)]

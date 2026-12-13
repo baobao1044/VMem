@@ -196,7 +196,7 @@ impl SimdForArray {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::simd_avx2_enabled() {
                 // SAFETY: AVX2 support verified at runtime; slices are pre-sized to `self.len`.
                 unsafe {
                     self.decode_all_avx2(&mut out);
@@ -216,7 +216,7 @@ impl SimdForArray {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::simd_avx2_enabled() {
                 // SAFETY: AVX2 verified via runtime feature detection.
                 return unsafe { self.sum_u64_avx2() };
             }
@@ -239,7 +239,7 @@ impl SimdForArray {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::simd_avx2_enabled() {
                 // SAFETY: AVX2 verified via runtime feature detection and `weights.len() == self.len`.
                 return unsafe { self.dot_i64_avx2(weights) };
             }
@@ -258,7 +258,7 @@ impl SimdForArray {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::simd_avx2_enabled() {
                 // SAFETY: AVX2 verified via runtime feature detection.
                 return unsafe { self.count_ge_avx2(threshold) };
             }
@@ -1169,12 +1169,67 @@ impl SimdForArray {
 pub fn raw_avx2_sum_u64(data: &[u32]) -> u64 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { raw_avx2_sum_u64_inner(data) };
         }
+        if crate::simd_sse2_enabled() {
+            // SAFETY: 128-bit SSE2 baseline on x86_64 / runtime-verified on x86.
+            return unsafe { raw_sse2_sum_u64_inner(data) };
+        }
     }
     raw_scalar_sum_u64(data)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn raw_sse2_sum_u64_inner(data: &[u32]) -> u64 {
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let zero = _mm_setzero_si128();
+    let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+
+    let mut acc0 = zero;
+    let mut acc1 = zero;
+    let mut acc2 = zero;
+    let mut acc3 = zero;
+
+    let mut i = 0usize;
+    // Process 16 x u32 (64 bytes = 1 cache line) per SSE2 iteration
+    while i + 16 <= len {
+        let v0 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+        let v1 = _mm_loadu_si128(ptr.add(i + 4) as *const __m128i);
+        let v2 = _mm_loadu_si128(ptr.add(i + 8) as *const __m128i);
+        let v3 = _mm_loadu_si128(ptr.add(i + 12) as *const __m128i);
+
+        acc0 = _mm_add_epi64(
+            acc0,
+            _mm_add_epi64(_mm_and_si128(v0, mask_u32), _mm_srli_epi64(v0, 32)),
+        );
+        acc1 = _mm_add_epi64(
+            acc1,
+            _mm_add_epi64(_mm_and_si128(v1, mask_u32), _mm_srli_epi64(v1, 32)),
+        );
+        acc2 = _mm_add_epi64(
+            acc2,
+            _mm_add_epi64(_mm_and_si128(v2, mask_u32), _mm_srli_epi64(v2, 32)),
+        );
+        acc3 = _mm_add_epi64(
+            acc3,
+            _mm_add_epi64(_mm_and_si128(v3, mask_u32), _mm_srli_epi64(v3, 32)),
+        );
+        i += 16;
+    }
+
+    let sum128 = _mm_add_epi64(_mm_add_epi64(acc0, acc1), _mm_add_epi64(acc2, acc3));
+    let mut lanes = [0u64; 2];
+    _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, sum128);
+    let mut total = lanes[0].wrapping_add(lanes[1]);
+    while i < len {
+        total = total.wrapping_add(*ptr.add(i) as u64);
+        i += 1;
+    }
+    total
 }
 
 pub(crate) fn raw_scalar_sum_u64(data: &[u32]) -> u64 {
@@ -1251,12 +1306,65 @@ pub fn raw_avx2_count_ge(data: &[u32], threshold: u32) -> usize {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::simd_avx2_enabled() {
             // SAFETY: AVX2 detected at runtime.
             return unsafe { raw_avx2_count_ge_inner(data, threshold) };
         }
+        if crate::simd_sse2_enabled() {
+            // SAFETY: Pure SSE2 (`_mm_xor_si128` sign-bias + `_mm_cmpgt_epi32`), works on 100% of x86_64 CPUs!
+            return unsafe { raw_sse2_count_ge_inner(data, threshold) };
+        }
     }
     raw_scalar_count_ge(data, threshold)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn raw_sse2_count_ge_inner(data: &[u32], threshold: u32) -> usize {
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let zero = _mm_setzero_si128();
+    let sign_flip = _mm_set1_epi32(i32::MIN);
+    // Unsigned `v >= threshold` <=> signed `(v ^ 0x80000000) > ((threshold - 1) ^ 0x80000000)` (since threshold > 0)!
+    let thr_minus_1_biased = _mm_set1_epi32(((threshold - 1) ^ 0x8000_0000) as i32);
+    let mask_u32 = _mm_set_epi32(0, -1, 0, -1);
+
+    let mut total64 = zero;
+    let mut i = 0usize;
+    const CHUNK_ELEMS: usize = 65_536;
+    while i + 16 <= len {
+        let chunk_end = (i + CHUNK_ELEMS).min(len - (len % 16));
+        let mut c0 = zero;
+        let mut c1 = zero;
+        while i < chunk_end {
+            let v0 = _mm_xor_si128(_mm_loadu_si128(ptr.add(i) as *const __m128i), sign_flip);
+            let v1 = _mm_xor_si128(_mm_loadu_si128(ptr.add(i + 4) as *const __m128i), sign_flip);
+            let v2 = _mm_xor_si128(_mm_loadu_si128(ptr.add(i + 8) as *const __m128i), sign_flip);
+            let v3 = _mm_xor_si128(_mm_loadu_si128(ptr.add(i + 12) as *const __m128i), sign_flip);
+
+            c0 = _mm_sub_epi32(c0, _mm_cmpgt_epi32(v0, thr_minus_1_biased));
+            c1 = _mm_sub_epi32(c1, _mm_cmpgt_epi32(v1, thr_minus_1_biased));
+            c0 = _mm_sub_epi32(c0, _mm_cmpgt_epi32(v2, thr_minus_1_biased));
+            c1 = _mm_sub_epi32(c1, _mm_cmpgt_epi32(v3, thr_minus_1_biased));
+            i += 16;
+        }
+        let c32 = _mm_add_epi32(c0, c1);
+        total64 = _mm_add_epi64(
+            total64,
+            _mm_add_epi64(_mm_and_si128(c32, mask_u32), _mm_srli_epi64(c32, 32)),
+        );
+    }
+
+    let mut lanes = [0u64; 2];
+    _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, total64);
+    let mut count = (lanes[0] + lanes[1]) as usize;
+    while i < len {
+        if *ptr.add(i) >= threshold {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
 }
 
 pub(crate) fn raw_scalar_count_ge(data: &[u32], threshold: u32) -> usize {

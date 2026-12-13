@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+# Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+[package]
+name = "vmem-zram"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "VMem zram-for-Windows: #![no_std] Pure-Rust Ring-0 WDM Compressed RAM Virtual Swap Block Device Driver (vmem_zram.sys)"
+
+[lib]
+name = "vmem_zram"
+path = "src/lib.rs"
+
+[dependencies]
+
+[features]
+kernel-sys = []
+
+[lints]
+workspace = true

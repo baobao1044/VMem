@@ -155,6 +155,18 @@ name = "vector_cdc"
 version = "0.1.0"
 
 [[package]]
+name = "vmem-dimm"
+version = "0.1.0"
+dependencies = [
+ "delta_lz",
+ "hyperram_pool",
+ "hyperram_simd",
+ "hyperram_varpfor",
+ "hyperram_win11",
+ "vmem-zram",
+]
+
+[[package]]
 name = "vmem-gguf"
 version = "0.1.0"
 dependencies = [
@@ -162,3 +174,7 @@ dependencies = [
  "hyperram_vram",
  "midas_store",
 ]
+
+[[package]]
+name = "vmem-zram"
+version = "0.1.0"

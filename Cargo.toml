@@ -29,6 +29,8 @@ members = [
     "crates/hyperram-vram",
     "crates/hyperram-v3",
     "crates/vmem-gguf",
+    "crates/vmem-dimm",
+    "crates/vmem-zram",
 ]
 
 [workspace.package]

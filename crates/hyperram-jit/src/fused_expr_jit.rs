@@ -523,6 +523,13 @@ impl JitFusedExprU8 {
         if self.spec.lo > self.spec.hi || (self.spec.bit_pat & !self.spec.bit_mask) != 0 {
             return FusedQueryResult::default();
         }
+        if !std::is_x86_feature_detected!("avx2") {
+            let mut r = scalar_fused_expr_u8(data, self.spec);
+            if self.projection == FusedProjection::CountOnly {
+                r.sum = 0;
+            }
+            return r;
+        }
         let simd_len = data.len() & !31;
         let mut res = FusedQueryResult::default();
         if simd_len > 0 {
@@ -547,6 +554,9 @@ impl JitFusedExprU8 {
     pub fn execute_count(&self, data: &[u8]) -> u64 {
         if self.spec.lo > self.spec.hi || (self.spec.bit_pat & !self.spec.bit_mask) != 0 {
             return 0;
+        }
+        if !std::is_x86_feature_detected!("avx2") {
+            return scalar_fused_expr_u8(data, self.spec).count;
         }
         let simd_len = data.len() & !31;
         let mut res = FusedQueryResult::default();
