@@ -1732,9 +1732,9 @@ mod linux_preload {
         fn __libc_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
         fn __libc_free(ptr: *mut c_void);
         fn __libc_memalign(align: usize, size: usize) -> *mut c_void;
-        fn getenv(name: *const u8) -> *const u8;
+        fn getenv(name: *const i8) -> *mut i8;
         fn getpid() -> i32;
-        fn open(path: *const u8, flags: i32) -> i32;
+        fn open(path: *const i8, flags: i32, ...) -> i32;
         fn mmap(
             addr: *mut c_void,
             len: usize,
@@ -1744,7 +1744,7 @@ mod linux_preload {
             off: i64,
         ) -> *mut c_void;
         fn close(fd: i32) -> i32;
-        fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
         fn atexit(cb: extern "C" fn()) -> i32;
         fn pthread_key_create(
             key: *mut u32,
@@ -1781,7 +1781,7 @@ mod linux_preload {
 
     #[inline]
     unsafe fn parse_env_usize(c_name: &[u8], default_val: usize) -> usize {
-        let p = getenv(c_name.as_ptr());
+        let p = getenv(c_name.as_ptr() as *const i8) as *const u8;
         if p.is_null() {
             return default_val;
         }
@@ -1811,7 +1811,7 @@ mod linux_preload {
             1 => false,
             2 => true,
             _ => {
-                let p = getenv(b"VMEM_LD_PRELOAD_ACTIVE\0".as_ptr());
+                let p = getenv(b"VMEM_LD_PRELOAD_ACTIVE\0".as_ptr() as *const i8) as *const u8;
                 let on = !p.is_null() && *p == b'1';
                 HOOK_MODE.store(if on { 2 } else { 1 }, Ordering::Release);
                 on
@@ -1927,8 +1927,8 @@ mod linux_preload {
             G_MIN_BYTES.store(min_kb * 1024, Ordering::Release);
 
             let mut shm_ptr: *mut InjectorTelemetrySnapshot = null_mut();
-            let shm_c = getenv(b"VMEM_SHM_PATH\0".as_ptr());
-            if !shm_c.is_null() && *shm_c != 0 {
+            let shm_c = getenv(b"VMEM_SHM_PATH\0".as_ptr() as *const i8);
+            if !shm_c.is_null() && (*shm_c as u8) != 0 {
                 let fd = open(shm_c, O_RDWR);
                 if fd >= 0 {
                     let map_failed = (-1isize) as *mut c_void;
@@ -2165,7 +2165,7 @@ mod linux_preload {
         static REAL_USABLE: AtomicUsize = AtomicUsize::new(0);
         let mut fn_addr = REAL_USABLE.load(Ordering::Acquire);
         if fn_addr == 0 {
-            let sym = dlsym(RTLD_NEXT, b"malloc_usable_size\0".as_ptr());
+            let sym = dlsym(RTLD_NEXT, b"malloc_usable_size\0".as_ptr() as *const i8);
             if !sym.is_null() {
                 fn_addr = sym as usize;
                 REAL_USABLE.store(fn_addr, Ordering::Release);

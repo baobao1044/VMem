@@ -61,7 +61,7 @@ mod imp {
 
     extern "C" {
         fn geteuid() -> u32;
-        fn open(path: *const u8, flags: i32) -> i32;
+        fn open(path: *const i8, flags: i32, ...) -> i32;
         fn close(fd: i32) -> i32;
         fn pread(fd: i32, buf: *mut c_void, count: usize, offset: i64) -> isize;
         fn pwrite(fd: i32, buf: *const c_void, count: usize, offset: i64) -> isize;
@@ -190,11 +190,11 @@ mod imp {
         c_path.extend_from_slice(dev_path.as_bytes());
         c_path.push(0);
         unsafe {
-            let fd_direct = open(c_path.as_ptr(), O_RDWR | O_DIRECT);
+            let fd_direct = open(c_path.as_ptr() as *const i8, O_RDWR | O_DIRECT);
             if fd_direct >= 0 {
                 return Ok((fd_direct, true));
             }
-            let fd_buf = open(c_path.as_ptr(), O_RDWR);
+            let fd_buf = open(c_path.as_ptr() as *const i8, O_RDWR);
             if fd_buf >= 0 {
                 return Ok((fd_buf, false));
             }
