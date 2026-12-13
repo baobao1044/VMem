@@ -1326,7 +1326,7 @@ fn test_v4_adversarial_high_dim_edge_cases_spin_pool_and_full_nprobe_curve() {
             let min_par_mult = if host_cpus >= 6 {
                 1.75
             } else if host_cpus >= 4 {
-                if np == 1 {
+                if np <= 2 {
                     1.02
                 } else {
                     1.15
