@@ -113,7 +113,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "bench-hypervram headless fallback failed with $LASTEXITCODE" }
           Write-Host $out
           $out | Out-File -FilePath bench_hypervram_headless.txt -Encoding utf8
-          "### 7. HyperVRAM Headless Zero-GPU Fallback (CPU AVX2+FMA3)" >> $env:GITHUB_STEP_SUMMARY
+          "### 7. HyperVRAM v5 Headless Zero-GPU Fallback (CPU AVX2+FMA3, W4A8, T-MAC, Quest, KIVI-14x)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 8 — SOTA Columnar Duel vs ALP (SIGMOD '24) & FSST (PVLDB '20)
+        shell: pwsh
+        run: |
+          $out = ./target/release/hyperram-v3.exe bench-sota-duel 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "bench-sota-duel failed with $LASTEXITCODE" }
+          Write-Host $out
+          $out | Out-File -FilePath bench_sota_duel.txt -Encoding utf8
+          "### 8. SOTA Columnar Overthrow vs ALP (SIGMOD '24) & FSST (PVLDB '20)" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          $out >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run Bench 9 — SOTA AI/LLM Overthrow (1.58b T-MAC, Radix-CoW KV, MLA/DeltaNet, CATS SwiGLU)
+        shell: pwsh
+        run: |
+          $out = ./target/release/vmem-gguf.exe bench-sota-ai --quick 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "bench-sota-ai failed with $LASTEXITCODE" }
+          Write-Host $out
+          $out | Out-File -FilePath bench_sota_ai.txt -Encoding utf8
+          "### 9. SOTA AI/LLM Overthrow (1.58b/2b T-MAC, Radix-CoW 3-Tier KV, MLA + Gated-DeltaNet, CATS SwiGLU)" >> $env:GITHUB_STEP_SUMMARY
           '```text' >> $env:GITHUB_STEP_SUMMARY
           $out >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
@@ -165,7 +189,9 @@ jobs:
             "4. Quantized Vector Search vs FAISS (Iso-Recall)|bench_faiss_duel_linux.txt|./target/release/hyperram-v3 bench-faiss-duel" \
             "5. FlashStream 5-Layer SSD & USB Engine|bench_flashstream_linux.txt|./target/release/flashstream-engine benchmark-all" \
             "6. Zero-CUDA GGUF v3 Sparse-MoE + AMAC/BDI Engram Accelerator|bench_vmem_gguf_linux.txt|./target/release/vmem-gguf demo-opencl" \
-            "7. HyperVRAM Headless Zero-GPU Fallback (CPU AVX2+FMA3)|bench_hypervram_headless_linux.txt|./target/release/hyperram-v3 bench-hypervram"
+            "7. HyperVRAM v5 Headless Zero-GPU Fallback (CPU AVX2+FMA3, W4A8, T-MAC, Quest, KIVI-14x)|bench_hypervram_headless_linux.txt|./target/release/hyperram-v3 bench-hypervram" \
+            "8. SOTA Columnar Overthrow vs ALP (SIGMOD '24) & FSST (PVLDB '20)|bench_sota_duel_linux.txt|./target/release/hyperram-v3 bench-sota-duel" \
+            "9. SOTA AI/LLM Overthrow (1.58b/2b T-MAC, Radix-CoW 3-Tier KV, MLA + Gated-DeltaNet, CATS SwiGLU)|bench_sota_ai_linux.txt|./target/release/vmem-gguf bench-sota-ai --quick"
           do
             IFS='|' read -r TITLE FILE CMD <<< "$pair"
             echo "=== $TITLE ==="

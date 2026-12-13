@@ -20,6 +20,8 @@ hyperram_vram = { path = "../hyperram-vram" }
 hyperram_profiler = { path = "../hyperram-profiler" }
 hyperram_algebra = { path = "../hyperram-algebra" }
 hyperram_competitors = { path = "../hyperram-competitors" }
+hyperram_jit = { path = "../hyperram-jit" }
+hyperram_simd = { path = "../hyperram-simd" }
 
 [lints]
 workspace = true

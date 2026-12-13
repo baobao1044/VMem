@@ -53,9 +53,11 @@ dependencies = [
  "hyperram_algebra",
  "hyperram_competitors",
  "hyperram_faiss_duel",
+ "hyperram_jit",
  "hyperram_jit_fusion",
  "hyperram_profiler",
  "hyperram_sched",
+ "hyperram_simd",
  "hyperram_varpfor",
  "hyperram_vram",
 ]
@@ -158,4 +160,5 @@ version = "0.1.0"
 dependencies = [
  "hyperram_pool",
  "hyperram_vram",
+ "midas_store",
 ]

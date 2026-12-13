@@ -3,7 +3,8 @@
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
 use crate::{
-    FastLanes1024, NativeU16Column, NativeU32Column, NativeU8Column, VortexCascadeColumn,
+    AlpF64Column, FastLanes1024, FsstSymbolColumn, NativeU16Column, NativeU32Column,
+    NativeU8Column, VortexCascadeColumn,
 };
 use std::time::Instant;
 
@@ -416,4 +417,328 @@ fn test_competitors_benchmark_out_of_l3() {
         vx_ge,
         col_vx.encoding_counts()
     );
+}
+
+#[test]
+fn test_alp_f64_lossless_ieee754_special_values_and_bw32() {
+    // 1. Empty column edge case
+    let empty = AlpF64Column::from_slice(&[]);
+    assert!(empty.is_empty());
+    assert_eq!(empty.sum_f64(), 0.0);
+    assert_eq!(empty.count_between_f64(-10.0, 10.0), 0);
+    assert_eq!(empty.filtered_sum_f64(-10.0, 10.0), (0, 0.0));
+
+    // 2. Decimal financial/sensor values + special IEEE-754 bit patterns (-0.0, subnormal, Inf, NaN,bw=32)
+    let mut rng = XorShift64::new(0xA170_2026);
+    for &len in &[1usize, 17, 1023, 1024, 1025, 4321] {
+        let mut raw = Vec::with_capacity(len);
+        for i in 0..len {
+            let v = if i % 199 == 0 {
+                -0.0f64
+            } else if i % 251 == 0 {
+                std::f64::consts::PI * ((i as f64) + 0.123456789123)
+            } else if i % 313 == 0 {
+                f64::from_bits(1) // smallest positive subnormal
+            } else if (i / 1024) == 2 {
+                // Force full 32-bit unsigned delta >= 2^31 (`_mm_cvtepi32_pd` sign-bit boundary!)
+                let u: u32 = if i % 3 == 0 {
+                    0
+                } else if i % 3 == 1 {
+                    0xFFFF_FFF0
+                } else {
+                    0x8000_0123 + (rng.next_u32() & 0x3FFF_FFFF)
+                };
+                (u as f64) * 0.01 - 5_000_000.0
+            } else {
+                let cents = -25_000i64 + ((rng.next_u32() % 90_000) as i64);
+                (cents as f64) * 0.01
+            };
+            raw.push(v);
+        }
+
+        let alp = AlpF64Column::from_slice(&raw);
+        assert_eq!(alp.len(), len);
+        let decoded = alp.to_vec();
+        assert_eq!(decoded.len(), len);
+        for i in 0..len {
+            assert_eq!(
+                alp.get(i).to_bits(),
+                raw[i].to_bits(),
+                "ALP get({i}) bit mismatch on len={len}"
+            );
+            assert_eq!(
+                decoded[i].to_bits(),
+                raw[i].to_bits(),
+                "ALP AVX2 decode({i}) bit mismatch on len={len}"
+            );
+        }
+
+        let exp_sum: f64 = raw.iter().copied().sum();
+        let got_sum = alp.sum_f64();
+        let got_sum_scalar = alp.sum_f64_scalar();
+        assert!((got_sum - exp_sum).abs() <= 1e-7 * exp_sum.abs().max(1.0));
+        assert!((got_sum_scalar - exp_sum).abs() <= 1e-7 * exp_sum.abs().max(1.0));
+
+        for &(lo, hi) in &[(-100.0, 250.50), (0.0, 0.0), (10.25, -5.0), (-1e12, 1e12)] {
+            let exp_cnt = raw.iter().filter(|&&v| v >= lo && v <= hi).count();
+            let exp_fsum: f64 = raw.iter().copied().filter(|&v| v >= lo && v <= hi).sum();
+            assert_eq!(alp.count_between_f64(lo, hi), exp_cnt);
+            assert_eq!(alp.count_between_f64_scalar(lo, hi), exp_cnt);
+            let (fc, fs) = alp.filtered_sum_f64(lo, hi);
+            assert_eq!(fc, exp_cnt);
+            assert!((fs - exp_fsum).abs() <= 1e-7 * exp_fsum.abs().max(1.0));
+        }
+    }
+
+    // 3. Explicit NaN & +-Infinity lossless bit-exactness + ordered comparison exclusion
+    let specials = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        42.25,
+        -19.75,
+    ];
+    let alp_sp = AlpF64Column::from_slice(&specials);
+    for (i, &v) in specials.iter().enumerate() {
+        assert_eq!(alp_sp.get(i).to_bits(), v.to_bits());
+        assert_eq!(alp_sp.to_vec()[i].to_bits(), v.to_bits());
+    }
+    assert_eq!(alp_sp.count_between_f64(-100.0, 100.0), 4); // -0.0, 0.0, 42.25, -19.75 (NaN & +-Inf excluded)
+    assert_eq!(alp_sp.count_between_f64(f64::NAN, 100.0), 0);
+
+    // 4. High-exponent `e = 17..=18` and high-factor `f = 14 > 10` exact decimal quantization (`0` exceptions!)
+    let exp18_vec: Vec<f64> = (0..1024)
+        .map(|i| ((1_000_000 + i as i64) as f64) * 1e-18)
+        .collect();
+    let alp_e18 = AlpF64Column::from_slice(&exp18_vec);
+    assert_eq!(alp_e18.block_metas()[0].exp_e, 18);
+    assert_eq!(
+        alp_e18.total_exceptions(),
+        0,
+        "18-decimal floats within 2^51 must quantize at e=18 with 0 exceptions"
+    );
+    for (i, &v) in exp18_vec.iter().enumerate() {
+        assert_eq!(alp_e18.get(i).to_bits(), v.to_bits());
+        assert_eq!(alp_e18.to_vec()[i].to_bits(), v.to_bits());
+    }
+
+    let fac14_vec: Vec<f64> = (0..1024)
+        .map(|i| ((50_000 + (i as i64) * 100_000_000_000_000 - 50_000) as f64) * 1e-18)
+        .collect();
+    let alp_f14 = AlpF64Column::from_slice(&fac14_vec);
+    assert_eq!(alp_f14.total_exceptions(), 0);
+    for (i, &v) in fac14_vec.iter().enumerate() {
+        assert_eq!(alp_f14.get(i).to_bits(), v.to_bits());
+    }
+}
+
+#[test]
+fn test_fsst_symbol_column_lossless_escapes_and_queries() {
+    let empty = FsstSymbolColumn::from_strs(&[]);
+    assert!(empty.is_empty());
+    assert_eq!(empty.count_eq("x"), 0);
+    assert_eq!(empty.count_prefix("x"), 0);
+    assert!(empty.groupby_filtered_sum_u32(&[], 0).is_empty());
+
+    // Include empty strings, multi-byte UTF-8 Vietnamese/emoji, long URLs, and >190 distinct ASCII/UTF-8 bytes
+    let catalog = [
+        "",
+        "https://api.vmem.io/v5/infer/qwen4",
+        "https://api.vmem.io/v5/embed/rabitq",
+        "https://cdn.vmem.io/assets/hero.svg",
+        "https://docs.vmem.io/vi/kien-truc-v5",
+        "VMem đột phá vượt trần phần cứng 🚀",
+        "short",
+        "https://api.vmem.io/v5/kv/quest-prune?budget=0.10&gqa=8",
+    ];
+    let n = 3_111usize;
+    let mut rows = Vec::with_capacity(n);
+    let mut vals = Vec::with_capacity(n);
+    let mut rng = XorShift64::new(0xF557_2020);
+    for i in 0..n {
+        if i % 377 == 0 {
+            // Diverse byte patterns exercising `0xFF` escape paths
+            rows.push(format!("custom://{i:06x}/Δ-{}-Ω", (i * 73) % 997));
+        } else {
+            rows.push(catalog[(rng.next_u32() as usize) % catalog.len()].to_owned());
+        }
+        vals.push((rng.next_u32() % 1000) + 1);
+    }
+
+    let fsst = FsstSymbolColumn::from_strings(&rows);
+    assert_eq!(fsst.len(), n);
+    assert_eq!(fsst.to_strings(), rows);
+    for i in (0..n).step_by(97) {
+        assert_eq!(fsst.get_string(i), rows[i]);
+    }
+    assert!(
+        fsst.compression_ratio() > 1.8,
+        "Expected FSST compression > 1.8x on URL corpus, got {:.2}x",
+        fsst.compression_ratio()
+    );
+
+    for needle in [
+        "",
+        "https://api.vmem.io/v5/infer/qwen4",
+        "VMem đột phá vượt trần phần cứng 🚀",
+        "non_existent_url_xyz",
+    ] {
+        let exp = rows.iter().filter(|s| s.as_str() == needle).count() as u64;
+        assert_eq!(fsst.count_eq(needle), exp, "FSST count_eq mismatch for `{needle}`");
+    }
+
+    for prefix in ["", "https://api.vmem.io/", "https://", "custom://", "zzz://"] {
+        let exp = rows.iter().filter(|s| s.starts_with(prefix)).count() as u64;
+        assert_eq!(
+            fsst.count_prefix(prefix),
+            exp,
+            "FSST count_prefix mismatch for `{prefix}`"
+        );
+    }
+
+    let min_v = 500u32;
+    let got_gb = fsst.groupby_filtered_sum_u32(&vals, min_v);
+    let mut truth_map = std::collections::BTreeMap::<String, (u64, u64)>::new();
+    for (s, &v) in rows.iter().zip(&vals) {
+        if v >= min_v {
+            let e = truth_map.entry(s.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v as u64;
+        }
+    }
+    let exp_gb: Vec<(String, u64, u64)> = truth_map
+        .into_iter()
+        .map(|(k, (c, sm))| (k, c, sm))
+        .collect();
+    assert_eq!(got_gb, exp_gb);
+}
+
+#[test]
+fn test_alp_and_fsst_adversarial_ulp_overflow_and_block_boundaries() {
+    fn next_up(x: f64) -> f64 {
+        if x.is_nan() || x == f64::INFINITY {
+            return x;
+        }
+        if x == 0.0 {
+            return f64::from_bits(1);
+        }
+        let b = x.to_bits();
+        f64::from_bits(if x > 0.0 { b + 1 } else { b - 1 })
+    }
+    fn next_down(x: f64) -> f64 {
+        -next_up(-x)
+    }
+
+    // 1. ALP safe-integer limit `±(1i64 << 51)` + NaN payloads + subnormals + 1-ULP grid probes
+    let limit = (1i64 << 51) as f64;
+    let mut vals = vec![
+        -limit - 1024.0,
+        -limit,
+        -limit + 1.0,
+        limit - 1.0,
+        limit,
+        limit + 1024.0,
+        f64::MIN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+        f64::from_bits(0x800F_FFFF_FFFF_FFFF),
+        f64::from_bits(0x7FF8_0000_0000_0042),
+        f64::from_bits(0xFFF8_0000_0000_0099),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+    ];
+    for i in 0..1030i64 {
+        vals.push(((i - 515) as f64) * 0.01);
+    }
+    let col = AlpF64Column::from_slice(&vals);
+    let dec = col.to_vec();
+    for (i, &v) in vals.iter().enumerate() {
+        assert_eq!(col.get(i).to_bits(), v.to_bits(), "get bit mismatch at {i}");
+        assert_eq!(dec[i].to_bits(), v.to_bits(), "avx2 bit mismatch at {i}");
+    }
+
+    for &anchor in &[-5.15, -0.01, 0.0, 0.29, 5.14, limit - 1.0] {
+        for lo in [next_down(anchor), anchor, next_up(anchor)] {
+            for hi in [next_down(anchor), anchor, next_up(anchor), anchor + 1.0] {
+                let exp_c = vals.iter().filter(|&&v| v >= lo && v <= hi).count();
+                assert_eq!(col.count_between_f64(lo, hi), exp_c);
+                assert_eq!(col.count_between_f64_scalar(lo, hi), exp_c);
+                let (fc, _) = col.filtered_sum_f64(lo, hi);
+                let (fcs, _) = col.filtered_sum_f64_scalar(lo, hi);
+                assert_eq!(fc, exp_c);
+                assert_eq!(fcs, exp_c);
+            }
+        }
+    }
+
+    // 1b. Periodic stride-32 `NaN`/`+-Inf` sentinels must not blind `choose_alp_exponents`
+    let stride_nan_block: Vec<f64> = (0..1024)
+        .map(|i| {
+            if i % 32 == 0 {
+                if i % 64 == 0 {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                }
+            } else {
+                ((10_000 + i * 3) as f64) * 0.01
+            }
+        })
+        .collect();
+    let alp_stride = AlpF64Column::from_slice(&stride_nan_block);
+    assert_eq!(
+        alp_stride.total_exceptions(),
+        32,
+        "Expected only 32 true NaN/Inf exceptions on stride-32 sentinel block, got {}",
+        alp_stride.total_exceptions()
+    );
+    for (i, &v) in stride_nan_block.iter().enumerate() {
+        assert_eq!(alp_stride.get(i).to_bits(), v.to_bits());
+    }
+
+    // 2. FSST across block boundaries `N = 0, 1, 1023, 1024, 1025, 4095, 4096, 4097`
+    for &n in &[0usize, 1, 1023, 1024, 1025, 4095, 4096, 4097] {
+        let rows: Vec<String> = (0..n)
+            .map(|i| match i % 6 {
+                0 => String::new(),
+                1 => "a".to_owned(),
+                2 => format!("https://edge.vmem.io/s/{:04}/αβγ", i % 300),
+                3 => "x".repeat(260),
+                4 => format!("prefix-collision-{:03}", i % 17),
+                _ => "🚀🔥✨UTF8-4B-tail".to_owned(),
+            })
+            .collect();
+        let weights: Vec<u32> = (0..n).map(|i| (i as u32 * 37) % 100).collect();
+        let fsst = FsstSymbolColumn::from_strings(&rows);
+        assert_eq!(fsst.len(), n);
+        assert_eq!(fsst.to_strings(), rows);
+        for needle in ["", "a", &"x".repeat(260), "missing"] {
+            let exp = rows.iter().filter(|s| s.as_str() == needle).count() as u64;
+            assert_eq!(fsst.count_eq(needle), exp);
+        }
+        for pfx in ["", "https://edge.vmem.io/s/00", "prefix-collision-", &"x".repeat(259), "zzz"] {
+            let exp = rows.iter().filter(|s| s.starts_with(pfx)).count() as u64;
+            assert_eq!(fsst.count_prefix(pfx), exp);
+        }
+        let got_gb = fsst.groupby_filtered_sum_u32(&weights, 50);
+        let mut truth = std::collections::BTreeMap::<String, (u64, u64)>::new();
+        for (s, &w) in rows.iter().zip(&weights) {
+            if w >= 50 {
+                let e = truth.entry(s.clone()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += w as u64;
+            }
+        }
+        let exp_gb: Vec<(String, u64, u64)> =
+            truth.into_iter().map(|(k, (c, sm))| (k, c, sm)).collect();
+        assert_eq!(got_gb, exp_gb);
+    }
 }

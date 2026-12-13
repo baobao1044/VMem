@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 hyperram_vram = { path = "../hyperram-vram" }
 hyperram_pool = { path = "../hyperram-pool" }
+midas_store = { path = "../midas-store" }
 
 [lints]
 workspace = true

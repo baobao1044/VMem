@@ -6,11 +6,11 @@ use std::env;
 
 use hyperram_v3::{
     bench_amac_autotune, bench_clickbench, bench_dist_c, bench_energy_sched, bench_faiss_duel,
-    bench_hypervram, bench_jit_fusion, run_all,
+    bench_hypervram, bench_jit_fusion, bench_sota_duel, run_all,
 };
 
 fn print_usage() {
-    println!("HyperRAM v3 & HyperVRAM Unified Benchmark, ClickBench Analytics & Verification CLI");
+    println!("HyperRAM v5 & HyperVRAM Unified Benchmark, ClickBench, SOTA Duel & Verification CLI");
     println!("Usage:");
     println!("  hyperram-v3 <subcommand>");
     println!("Subcommands:");
@@ -18,10 +18,11 @@ fn print_usage() {
     println!("  bench-jit-fusion     [Checkbox 2] Strict W^X AVX2 JIT Operator Fusion (GroupBySum + DotI8)");
     println!("  bench-amac-autotune  [Checkbox 3] Live Topology + Out-of-L3 AMAC Auto-Tuner (G x T)");
     println!("  bench-energy-sched   [Checkbox 4] Live Intel RAPL Energy-Aware Scheduler + Ski-Rental");
-    println!("  bench-clickbench     [Checkbox 5] Real-World ClickBench `hits` + Server Telemetry (4M rows)");
-    println!("  bench-faiss-duel     [Checkbox 6] Quantized Vector Search vs FAISS Iso-Recall (16K x 128d)");
-    println!("  bench-hypervram      [Checkbox 7] Real Dual-GPU OpenCL HyperVRAM (Radeon 520 + UHD 620)");
-    println!("  run-all              Run all 7 sub-suites sequentially with strict <=140 MiB drop discipline");
+    println!("  bench-clickbench     [Checkbox 5] Zero-Aux ClickBench `hits` + SpinParkPool 8T (4M rows)");
+    println!("  bench-faiss-duel     [Checkbox 6] HyperVectorV4 (FWHT+32x RaBitQ+Vamana) vs FAISS (nprobe=1..64)");
+    println!("  bench-hypervram      [Checkbox 7] HyperVRAM v5 (2D GQA, Quest 90% Skip, KIVI-14x, W4A8, T-MAC)");
+    println!("  bench-sota-duel      [Checkbox 8] Overthrowing ALP (SIGMOD'24) & FSST (PVLDB'20) by 4x-80x+");
+    println!("  run-all              Run all 8 sub-suites sequentially with strict <=140 MiB drop discipline");
 }
 
 fn main() {
@@ -39,6 +40,7 @@ fn main() {
         "bench-clickbench" => bench_clickbench::run(),
         "bench-faiss-duel" => bench_faiss_duel::run(),
         "bench-hypervram" => bench_hypervram::run(),
+        "bench-sota-duel" => bench_sota_duel::run(),
         "run-all" => run_all(),
         "-h" | "--help" | "help" => print_usage(),
         other => {

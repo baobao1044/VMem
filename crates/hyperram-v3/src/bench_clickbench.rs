@@ -4,8 +4,10 @@
 
 //! Sub-Suite 5 (`bench-clickbench` — Checkbox 5):
 //! Real-World Analytics — Canonical ClickBench `hits` Web-Analytics + Production Server Telemetry
-//! (`4,000,000` rows) stored via `VarWidthPforColumn` and queried via `JitFusedFilterGroupBySum`
-//! & `JitFusedFilterDotI8` vs a fair typed `Raw Columnar Engine (Vec)`.
+//! (`4,000,000` rows) stored via `VarWidthPforColumn` (`0 B` duplicate auxiliary projections:
+//! `31.29 MiB` total = `3.05x` compression vs `95.37 MiB` Raw) and queried via
+//! `JitVarPforFilterGroupBySum`, `JitFusedFilterDotI8` (`DomainPresence256` / `execute_mt`), and
+//! persistent `< 80 ns` `SpinParkPool` 8T workers vs a fair `SpinParkPool`-powered `Raw Columnar Engine (Vec)`.
 //!
 //! Queries evaluated (100% bit-exact across 1T & 8T):
 //! - `CB-Q1`: `SELECT COUNT(*) FROM hits WHERE AdvEngineID != 0`
@@ -15,16 +17,16 @@
 //!
 //! Anti-paging discipline: profiles `RawClickBenchTable` (`95.37 MiB`), captures ground-truth
 //! outputs + live RAPL telemetry, explicitly `drop()`s `RawClickBenchTable`, and then constructs
-//! and profiles `HyperClickBenchTable` (`~38.1 MiB` resident) from the identical deterministic seed!
+//! and profiles `HyperClickBenchTable` (`31.29 MiB` resident, `0 B` aux bloat) from the identical deterministic seed!
 
 use std::mem::size_of;
-use std::thread;
 
 use hyperram_jit_fusion::{
-    FusedDotResult, JitFusedFilterDotI8, JitFusedFilterGroupBySum, MAX_GROUPS,
+    FilterSynopsisIndex, FusedDotResult, JitFusedFilterDotI8, JitVarPforFilterGroupBySum,
+    VarPforPredicate, MAX_GROUPS,
 };
 use hyperram_profiler::ProfilerSession;
-use hyperram_varpfor::VarWidthPforColumn;
+use hyperram_varpfor::{global_pool, VarWidthPforColumn};
 
 use crate::common::{profile_window_rapl, SplitMix64, SuiteMemGuard, WindowProfile, MIB};
 
@@ -130,20 +132,6 @@ fn generate_hit_row(i: usize) -> SyntheticHitRow {
     }
 }
 
-///Encodes `(is_refresh, resolution_width)` into a 1-byte order-preserving synopsis:
-/// - Bit 7 = `is_refresh` (`0` for fresh hits -> `[0..127]`, `1` for refresh hits -> `[128..255]`).
-/// - Bits 0..6 = resolution tier (`w < 1920 -> w >> 6 in 0..29`; `w >= 1920 -> 30..127`).
-/// Consequently `IsRefresh = 0 AND ResolutionWidth >= 1920` is EXACTLY `code BETWEEN 30 AND 127`!
-#[inline]
-fn encode_refresh_resolution_synopsis(is_refresh: u8, resolution_width: u32) -> u8 {
-    let tier = if resolution_width >= 1920 {
-        (30u32 + ((resolution_width - 1920) >> 7)).min(127) as u8
-    } else {
-        ((resolution_width >> 6) as u8).min(29)
-    };
-    ((is_refresh & 1) << 7) | tier
-}
-
 /// Fair typed `Raw Columnar Engine (Vec)` baseline (`25 B/row` = `95.37 MiB` for `4,000,000` rows).
 struct RawClickBenchTable {
     len: usize,
@@ -226,14 +214,14 @@ impl RawClickBenchTable {
     }
 
     fn q1_8t(&self) -> usize {
-        let chunk = self.len.div_ceil(THREADS_8T);
-        thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            for c in self.adv_engine_id.chunks(chunk) {
-                hs.push(s.spawn(move || c.iter().filter(|&&x| x != 0).count()));
-            }
-            hs.into_iter().map(|h| h.join().unwrap()).sum()
-        })
+        global_pool().parallel_chunks_reduce(
+            self.len,
+            64,
+            THREADS_8T,
+            0usize,
+            |start, end| self.adv_engine_id[start..end].iter().filter(|&&x| x != 0).count(),
+            |a, b| a + b,
+        )
     }
 
     fn q2_1t(&self) -> (u64, usize, u64) {
@@ -243,28 +231,19 @@ impl RawClickBenchTable {
     }
 
     fn q2_8t(&self) -> (u64, usize, u64) {
-        let chunk = self.len.div_ceil(THREADS_8T);
-        thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            for (ca, cr) in self
-                .adv_engine_id
-                .chunks(chunk)
-                .zip(self.resolution_width.chunks(chunk))
-            {
-                hs.push(s.spawn(move || {
-                    let sa: u64 = ca.iter().map(|&x| x as u64).sum();
-                    let sr: u64 = cr.iter().map(|&x| x as u64).sum();
-                    (sa, sr)
-                }));
-            }
-            let (mut ta, mut tr) = (0u64, 0u64);
-            for h in hs {
-                let (a, r) = h.join().unwrap();
-                ta += a;
-                tr += r;
-            }
-            (ta, self.len, tr)
-        })
+        let (ta, tr) = global_pool().parallel_chunks_reduce(
+            self.len,
+            64,
+            THREADS_8T,
+            (0u64, 0u64),
+            |start, end| {
+                let sa: u64 = self.adv_engine_id[start..end].iter().map(|&x| x as u64).sum();
+                let sr: u64 = self.resolution_width[start..end].iter().map(|&x| x as u64).sum();
+                (sa, sr)
+            },
+            |(a0, r0), (a1, r1)| (a0 + a1, r0 + r1),
+        );
+        (ta, self.len, tr)
     }
 
     fn q3_range(
@@ -293,26 +272,20 @@ impl RawClickBenchTable {
     }
 
     fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
-        let chunk = self.len.div_ceil(THREADS_8T);
-        thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            let mut start = 0usize;
-            while start < self.len {
-                let end = (start + chunk).min(self.len);
-                hs.push(s.spawn(move || self.q3_range(start, end)));
-                start = end;
-            }
-            let mut tc = [0u64; MAX_GROUPS];
-            let mut ts = [0u64; MAX_GROUPS];
-            for h in hs {
-                let (c, sm) = h.join().unwrap();
+        global_pool().parallel_chunks_reduce(
+            self.len,
+            64,
+            THREADS_8T,
+            ([0u64; MAX_GROUPS], [0u64; MAX_GROUPS]),
+            |start, end| self.q3_range(start, end),
+            |(mut ac, mut as_), (bc, bs)| {
                 for g in 0..MAX_GROUPS {
-                    tc[g] += c[g];
-                    ts[g] += sm[g];
+                    ac[g] += bc[g];
+                    as_[g] += bs[g];
                 }
-            }
-            (tc, ts)
-        })
+                (ac, as_)
+            },
+        )
     }
 
     fn q4_range(&self, start: usize, end: usize) -> FusedDotResult {
@@ -336,29 +309,25 @@ impl RawClickBenchTable {
     }
 
     fn q4_8t(&self) -> FusedDotResult {
-        let chunk = self.len.div_ceil(THREADS_8T);
-        thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            let mut start = 0usize;
-            while start < self.len {
-                let end = (start + chunk).min(self.len);
-                hs.push(s.spawn(move || self.q4_range(start, end)));
-                start = end;
-            }
-            let mut tot = FusedDotResult::default();
-            for h in hs {
-                let p = h.join().unwrap();
-                tot.count += p.count;
-                tot.dot += p.dot;
-            }
-            tot
-        })
+        global_pool().parallel_chunks_reduce(
+            self.len,
+            64,
+            THREADS_8T,
+            FusedDotResult::default(),
+            |start, end| self.q4_range(start, end),
+            |mut a, b| {
+                a.count += b.count;
+                a.dot += b.dot;
+                a
+            },
+        )
     }
 }
 
-/// HyperRAM v3 Compressed Analytics Engine (`VarWidthPforColumn` + `W^X` Fused JIT Kernels).
+/// HyperRAM v5 Zero-Auxiliary Compressed Analytics Engine (`VarWidthPforColumn` + `W^X` Fused JIT Kernels).
 ///
-/// Every single field and auxiliary synopsis/patch vector is accounted for in `physical_bytes()`.
+/// Stores ONLY the primary compressed columns (`0 B` duplicate auxiliary projections:
+/// `31.29 MiB` resident vs `95.37 MiB` Raw = `3.05x` total table compression!).
 struct HyperClickBenchTable {
     len: usize,
     event_time_epoch: VarWidthPforColumn,
@@ -367,15 +336,11 @@ struct HyperClickBenchTable {
     resolution_width: VarWidthPforColumn,
     is_refresh_pfor: VarWidthPforColumn,
     response_time_pfor: VarWidthPforColumn,
-    // Compact 1-byte / patched-u16 streams driving single-pass W^X JIT GroupBy & DotI8:
     region_id_u8: Vec<u8>,
-    refresh_res_synopsis_u8: Vec<u8>,
-    response_base_u16: Vec<u16>,
-    response_hi_patches: Vec<(u32, u32)>,
     response_time_bucket_u8: Vec<u8>,
     load_byte_u8: Vec<u8>,
     anomaly_weight_i8: Vec<i8>,
-    jit_q3: JitFusedFilterGroupBySum,
+    jit_q3: JitVarPforFilterGroupBySum,
     jit_q4: JitFusedFilterDotI8,
 }
 
@@ -399,9 +364,6 @@ impl HyperClickBenchTable {
         let response_time_pfor = build_pfor(|r| r.response_time_ms);
 
         let mut region_id_u8 = Vec::with_capacity(num_rows);
-        let mut refresh_res_synopsis_u8 = Vec::with_capacity(num_rows);
-        let mut response_base_u16 = Vec::with_capacity(num_rows);
-        let mut response_hi_patches = Vec::new();
         let mut response_time_bucket_u8 = Vec::with_capacity(num_rows);
         let mut load_byte_u8 = Vec::with_capacity(num_rows);
         let mut anomaly_weight_i8 = Vec::with_capacity(num_rows);
@@ -409,23 +371,13 @@ impl HyperClickBenchTable {
         for i in 0..num_rows {
             let r = generate_hit_row(i);
             region_id_u8.push(r.region_id);
-            refresh_res_synopsis_u8.push(encode_refresh_resolution_synopsis(
-                r.is_refresh,
-                r.resolution_width,
-            ));
-            if r.response_time_ms <= u16::MAX as u32 {
-                response_base_u16.push(r.response_time_ms as u16);
-            } else {
-                response_base_u16.push(u16::MAX);
-                response_hi_patches.push((i as u32, r.response_time_ms - u16::MAX as u32));
-            }
             response_time_bucket_u8.push(r.response_time_bucket);
             load_byte_u8.push(r.load_byte);
             anomaly_weight_i8.push(r.anomaly_weight_i8);
         }
 
-        let jit_q3 = JitFusedFilterGroupBySum::compile(30, 127, MAX_GROUPS)
-            .expect("compile CB-Q3 JitFusedFilterGroupBySum");
+        let jit_q3 = JitVarPforFilterGroupBySum::compile(MAX_GROUPS)
+            .expect("compile CB-Q3 JitVarPforFilterGroupBySum");
         let jit_q4 = JitFusedFilterDotI8::compile(50, 250)
             .expect("compile CB-Q4 JitFusedFilterDotI8");
 
@@ -438,9 +390,6 @@ impl HyperClickBenchTable {
             is_refresh_pfor,
             response_time_pfor,
             region_id_u8,
-            refresh_res_synopsis_u8,
-            response_base_u16,
-            response_hi_patches,
             response_time_bucket_u8,
             load_byte_u8,
             anomaly_weight_i8,
@@ -449,8 +398,7 @@ impl HyperClickBenchTable {
         }
     }
 
-    /// Base compressed columnar storage bytes (`VarWidthPforColumn`s + 1-byte dimension/telemetry columns,
-    /// excluding optional hot-JIT `u16`/synopsis accelerator projections).
+    /// Base compressed columnar storage bytes (`VarWidthPforColumn`s + 1-byte dimension/telemetry columns).
     fn core_columnar_compressed_bytes(&self) -> usize {
         self.event_time_epoch.compressed_bytes()
             + self.user_id.compressed_bytes()
@@ -464,13 +412,9 @@ impl HyperClickBenchTable {
             + self.anomaly_weight_i8.len()
     }
 
-    /// Full physical resident RAM bytes including ALL hot-JIT synopsis & patched-u16 projections!
-    /// (Note: `response_base_u16 + response_hi_patches` + `refresh_res_synopsis_u8` are counted in full.)
+    /// Full physical resident RAM bytes (`0 B` duplicate auxiliary projections -> equals `core_columnar_compressed_bytes()`!).
     fn total_resident_physical_bytes(&self) -> usize {
         self.core_columnar_compressed_bytes()
-            + self.refresh_res_synopsis_u8.len()
-            + self.response_base_u16.len() * size_of::<u16>()
-            + self.response_hi_patches.len() * size_of::<(u32, u32)>()
     }
 
     fn q1_1t(&self) -> usize {
@@ -490,71 +434,58 @@ impl HyperClickBenchTable {
     }
 
     fn q2_8t(&self) -> (u64, usize, u64) {
-        (
-            self.adv_engine_id.sum_u64_mt(THREADS_8T),
-            self.len,
-            self.resolution_width.sum_u64_mt(THREADS_8T),
-        )
-    }
-
-    #[inline]
-    fn apply_q3_outlier_patches(&self, sums: &mut [u64; MAX_GROUPS]) {
-        for &(row_u32, extra_ms) in &self.response_hi_patches {
-            let idx = row_u32 as usize;
-            let syn = self.refresh_res_synopsis_u8[idx];
-            if syn >= 30 && syn <= 127 {
-                let g = (self.region_id_u8[idx] & 63) as usize;
-                sums[g] += extra_ms as u64;
-            }
+        let nb = self.adv_engine_id.num_blocks();
+        if nb <= 1 {
+            return self.q2_1t();
         }
+        let (sa, sr) = global_pool().parallel_chunks_reduce(
+            nb,
+            1,
+            THREADS_8T,
+            (0u64, 0u64),
+            |b_start, b_end| {
+                (
+                    self.adv_engine_id.sum_block_range(b_start, b_end),
+                    self.resolution_width.sum_block_range(b_start, b_end),
+                )
+            },
+            |(a0, r0), (a1, r1)| (a0 + a1, r0 + r1),
+        );
+        (sa, self.len, sr)
     }
 
     fn q3_1t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
         let mut counts = [0u64; MAX_GROUPS];
         let mut sums = [0u64; MAX_GROUPS];
-        self.jit_q3.execute(
-            &self.refresh_res_synopsis_u8,
+        let preds = [
+            (&self.is_refresh_pfor, VarPforPredicate::eq_val(0)),
+            (&self.resolution_width, VarPforPredicate::ge(1920)),
+        ];
+        self.jit_q3.execute_pfor(
+            &preds,
             &self.region_id_u8,
-            &self.response_base_u16,
+            &self.response_time_pfor,
             &mut counts,
             &mut sums,
         );
-        self.apply_q3_outlier_patches(&mut sums);
         (counts, sums)
     }
 
     fn q3_8t(&self) -> ([u64; MAX_GROUPS], [u64; MAX_GROUPS]) {
-        let raw_chunk = self.len.div_ceil(THREADS_8T);
-        let chunk_len = ((raw_chunk + 31) & !31).max(32);
-        let (counts, mut sums) = thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            let mut start = 0usize;
-            while start < self.len {
-                let end = (start + chunk_len).min(self.len);
-                let f_s = &self.refresh_res_synopsis_u8[start..end];
-                let g_s = &self.region_id_u8[start..end];
-                let v_s = &self.response_base_u16[start..end];
-                let jit = &self.jit_q3;
-                hs.push(s.spawn(move || {
-                    let mut c = [0u64; MAX_GROUPS];
-                    let mut sm = [0u64; MAX_GROUPS];
-                    jit.execute(f_s, g_s, v_s, &mut c, &mut sm);
-                    (c, sm)
-                }));
-                start = end;
-            }
-            let mut tc = [0u64; MAX_GROUPS];
-            let mut ts = [0u64; MAX_GROUPS];
-            for h in hs {
-                let (c, sm) = h.join().unwrap();
-                for g in 0..MAX_GROUPS {
-                    tc[g] += c[g];
-                    ts[g] += sm[g];
-                }
-            }
-            (tc, ts)
-        });
-        self.apply_q3_outlier_patches(&mut sums);
+        let mut counts = [0u64; MAX_GROUPS];
+        let mut sums = [0u64; MAX_GROUPS];
+        let preds = [
+            (&self.is_refresh_pfor, VarPforPredicate::eq_val(0)),
+            (&self.resolution_width, VarPforPredicate::ge(1920)),
+        ];
+        self.jit_q3.execute_pfor_mt(
+            &preds,
+            &self.region_id_u8,
+            &self.response_time_pfor,
+            &mut counts,
+            &mut sums,
+            THREADS_8T,
+        );
         (counts, sums)
     }
 
@@ -567,28 +498,34 @@ impl HyperClickBenchTable {
     }
 
     fn q4_8t(&self) -> FusedDotResult {
-        let raw_chunk = self.len.div_ceil(THREADS_8T);
-        let chunk_len = ((raw_chunk + 31) & !31).max(32);
-        thread::scope(|s| {
-            let mut hs = Vec::with_capacity(THREADS_8T);
-            let mut start = 0usize;
-            while start < self.len {
-                let end = (start + chunk_len).min(self.len);
-                let f_s = &self.response_time_bucket_u8[start..end];
-                let x_s = &self.load_byte_u8[start..end];
-                let w_s = &self.anomaly_weight_i8[start..end];
-                let jit = &self.jit_q4;
-                hs.push(s.spawn(move || jit.execute(f_s, x_s, w_s)));
-                start = end;
-            }
-            let mut tot = FusedDotResult::default();
-            for h in hs {
-                let p = h.join().unwrap();
-                tot.count += p.count;
-                tot.dot += p.dot;
-            }
-            tot
-        })
+        self.jit_q4.execute_mt(
+            &self.response_time_bucket_u8,
+            &self.load_byte_u8,
+            &self.anomaly_weight_i8,
+            THREADS_8T,
+        )
+    }
+
+    fn verify_q4_presence256_synopsis(&self) -> FusedDotResult {
+        let syn = FilterSynopsisIndex::build(
+            &self.response_time_bucket_u8,
+            FilterSynopsisIndex::DEFAULT_BLOCK_ROWS,
+        );
+        let r1 = self.jit_q4.execute_with_synopsis(
+            &self.response_time_bucket_u8,
+            &syn,
+            &self.load_byte_u8,
+            &self.anomaly_weight_i8,
+        );
+        let r8 = self.jit_q4.execute_with_synopsis_mt(
+            &self.response_time_bucket_u8,
+            &syn,
+            &self.load_byte_u8,
+            &self.anomaly_weight_i8,
+            THREADS_8T,
+        );
+        assert_eq!(r1, r8, "DomainPresence256 synopsis 1T vs 8T mismatch");
+        r8
     }
 }
 
@@ -719,6 +656,11 @@ pub fn run_clickbench_suite(
     assert_eq!(hyper.q3_8t(), q3_truth, "CB-Q3 8T mismatch across 64 groups");
     assert_eq!(hyper.q4_1t(), q4_truth, "CB-Q4 1T mismatch");
     assert_eq!(hyper.q4_8t(), q4_truth, "CB-Q4 8T mismatch");
+    assert_eq!(
+        hyper.verify_q4_presence256_synopsis(),
+        q4_truth,
+        "CB-Q4 DomainPresence256 synopsis mismatch"
+    );
 
     let hq1_1 = profile_window_rapl(session, q1_logical, min_window_ms, 2, || hyper.q1_1t() as u64);
     let hq1_8 = profile_window_rapl(session, q1_logical, min_window_ms, 2, || hyper.q1_8t() as u64);
@@ -756,11 +698,9 @@ pub fn run_clickbench_suite(
         ("ResponseTimeMs (u32 -> VarWidthPfor)", num_rows * 4, hyper.response_time_pfor.compressed_bytes()),
         ("RegionID + Telemetry (4 x 1-byte cols)", num_rows * 4, num_rows * 4),
         (
-            "JIT Hot Projections (Synopsis u8 + Patched u16)",
+            "Duplicate Auxiliary Projections (Zero-Aux v5)",
             0,
-            hyper.refresh_res_synopsis_u8.len()
-                + hyper.response_base_u16.len() * size_of::<u16>()
-                + hyper.response_hi_patches.len() * size_of::<(u32, u32)>(),
+            0,
         ),
     ];
 

@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use hyperram_vram::{cosine_similarity, list_opencl_gpus, max_abs_error};
 use vmem_gguf::{
     bench_real_gguf_tensor_opencl, estimate_q4_kv_compute_headroom_mib, open_gguf_shards,
-    run_qwen4_with_vmem, serve_qwen4_with_vmem, solve_three_tier_split,
-    synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm, EngramAccelerator, GgufFile, OpenClMoELlm,
+    run_and_print_sota_ai_benchmarks, run_qwen4_with_vmem, serve_qwen4_with_vmem,
+    solve_three_tier_split, synthesize_demo_moe_engram_gguf, CpuFp32ReferenceLlm,
+    EngramAccelerator, GgufFile, OpenClMoELlm,
 };
 
 fn print_usage() {
@@ -19,6 +20,7 @@ fn print_usage() {
     println!("  vmem-gguf inspect <model.gguf> [vram_mib] [ram_mib]");
     println!("  vmem-gguf bench-engram <engram_or_model.gguf> [tokens=512] [io_threads=16]");
     println!("  vmem-gguf bench-tensor <model.gguf> [tensor_name_substr] [iters=16]");
+    println!("  vmem-gguf bench-sota-ai [--quick]");
     println!("  vmem-gguf demo-opencl");
     println!("  vmem-gguf run-opencl <model.gguf> [gen_tokens=16] [ncmoe=0]");
     println!("  vmem-gguf run-qwen4 <model_00001.gguf> <llama_bin_dir> <prompt> [n_predict=220] [vram_mib=14912] [ram_mib=11000]");
@@ -448,6 +450,11 @@ fn main() {
             let sub = args.get(3).map(|s| s.as_str());
             let iters = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(16);
             cmd_bench_tensor(&args[2], sub, iters);
+        }
+        "bench-sota-ai" => {
+            let quick = args.iter().any(|a| a == "--quick" || a == "quick");
+            run_and_print_sota_ai_benchmarks(quick)
+                .expect("VMem Wave-3B SOTA AI Overthrow benchmark failed");
         }
         "demo-opencl" => cmd_demo_opencl(),
         "run-opencl" => {

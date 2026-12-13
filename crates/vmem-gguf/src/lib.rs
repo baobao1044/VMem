@@ -5,13 +5,24 @@
 //! `vmem_gguf` — Zero-Dependency Pure-`std` Rust GGUF v2/v3 Reader, `AMAC` + `BdiPage` PLE Engram
 //! SSD Accelerator, and Zero-CUDA Multi-Vendor OpenCL 1.2 LLM Inference Engine.
 
+pub mod cats_swiglu;
 pub mod dequant;
 pub mod engram;
 pub mod gguf;
 pub mod iq_grids;
+pub mod mla_deltanet;
 pub mod opencl_llm;
 pub mod qwen4_driver;
+pub mod radix_cow_kv;
+pub mod sota_bench;
+pub mod sub2bit;
 pub mod tokenizer;
+
+pub use cats_swiglu::{
+    bench_cats_sparse_swiglu_ffn, calibrate_cats_threshold, cpu_swiglu_fp32_reference,
+    transpose_w_down_col_major, CatsSwiGluBenchRow, CpuCatsSwiGluFfn, GpuCatsSwiGluFfn,
+    CATS_SWIGLU_OPENCL_SOURCE,
+};
 
 pub use dequant::{
     bf16_to_f32, compress_bf16_dfloat11, compress_f32_exp_plane_lossless, decode_bf16_bytes_slice,
@@ -29,6 +40,14 @@ pub use gguf::{
     solve_three_tier_split_with_options, GgmlType, GgufBuilder, GgufFile, GgufTensorInfo,
     GgufValue, ThreeTierPlacementPlan, DEFAULT_Q4_KV_COMPUTE_HEADROOM_MIB,
 };
+pub use mla_deltanet::{
+    bench_mla_and_deltanet_vs_mha, cpu_gated_deltanet_chunk_avx2,
+    cpu_gated_deltanet_explicit_matrix_reference, cpu_mla_absorbed_fp32,
+    cpu_mla_absorbed_quantized_flash, mla_unabsorbed_fp32_reference, AbsorbedMlaProjections,
+    GatedDeltaNetConfig, GpuGatedDeltaNetEngine, GpuMlaExecutor, MlaConfig, MlaDeltaNetBenchRow,
+    MlaLatentQuant, QuantizedMlaLatentCache, MLA_AND_DELTANET_OPENCL_SOURCE,
+    MLA_MAX_TOTAL_LATENT_DIM,
+};
 pub use opencl_llm::{
     bench_real_gguf_tensor_opencl, cpu_gemv_int4_kulisch_i64, draft_suffix_continuation,
     synthesize_demo_moe_engram_gguf, CompressedTokenEmbedding, CpuFp32ReferenceLlm,
@@ -45,6 +64,21 @@ pub use qwen4_driver::{
     parse_speculative_args_from_help, prewarm_cpu_resident_spans, proxy_http_with_engram_prestage,
     reclaim_gpu_only_pagecache, run_qwen4_with_vmem, select_optimal_mtp_draft_fanout,
     serve_qwen4_with_vmem, Qwen4VmemRunReport, TierByteRanges,
+};
+pub use radix_cow_kv::{
+    FlashStreamSpillReport, ForkedAgentKvSession, GpuRadixKvMover, KvBlockGeometry,
+    RadixCowKvCache, RadixCowStats, RADIX_KV_OPENCL_SOURCE,
+};
+pub use sota_bench::{
+    bench_radix_cow_3tier_prefill, run_and_print_sota_ai_benchmarks, RadixCowBenchRow,
+    SotaAiOverthrowReport,
+};
+pub use sub2bit::{
+    bench_sub2bit_vs_int4_and_fp32, concat_tmac_matrices, cpu_gemm_sub2bit_batch_avx2,
+    cpu_gemv_sub2bit_avx2, extract_tq1_0_trits_exact, extract_tq2_0_trits_exact,
+    pack_256_trits_to_raw_tq1_0, pack_5trits_split23, stream_gguf_to_cpu_tmac_matrix,
+    CoalescedSub2BitTensor, CpuSub2BitMatrix, GpuSub2BitExecutor, GpuSub2BitMoESlab,
+    Sub2BitBenchRow, Sub2BitKind, VramSub2BitWeights, SUB2BIT_OPENCL_SOURCE,
 };
 pub use tokenizer::GgufBpeTokenizer;
 
@@ -1973,5 +2007,888 @@ mod tests {
             .unwrap();
         assert_eq!(g_spec.generated_tokens, g_base.generated_tokens);
         assert!(cosine_similarity(&g_spec.last_logits, &g_base.last_logits) > 0.99999);
+    }
+
+    #[test]
+    fn test_13_sub2bit_native_tq1_0_tq2_0_2bit_zero_transcode_cpu_gpu_and_llm_forward() {
+        use hyperram_vram::opencl::{CL_MEM_READ_ONLY, CL_MEM_READ_WRITE};
+        use hyperram_vram::{cpu_gemv_fp32_reference, GpuContext};
+
+        // 1. Exhaustive 3^5 = 243 trit states through `pack_5trits_split23` + fixed-point base-3 decoder
+        assert_eq!(pack_5trits_split23([0, 0, 0, 0, 0]), 0x80);
+        const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+        for s in 0..243u32 {
+            let mut trits = [0i8; 5];
+            let mut tmp = s;
+            for i in (0..5).rev() {
+                trits[i] = ((tmp % 3) as i8) - 1;
+                tmp /= 3;
+            }
+            let b = pack_5trits_split23(trits);
+            for (k, &p3) in POW3.iter().enumerate() {
+                let q = b.wrapping_mul(p3);
+                let decoded = ((((q as u16) * 3) >> 8) as i8) - 1;
+                assert_eq!(decoded, trits[k], "Trit mismatch for state {s} at pos {k}");
+            }
+        }
+
+        // 2. Lossless 256-trit `TQ1_0` and `TQ2_0` block roundtrip
+        let mut orig_trits = [0i8; 256];
+        for i in 0..256 {
+            orig_trits[i] = ((i * 37 + 11) % 3) as i8 - 1;
+        }
+        let d_bits = f32_to_f16(0.1875);
+        let mut raw_tq1 = [0u8; 54];
+        pack_256_trits_to_raw_tq1_0(&orig_trits, d_bits, &mut raw_tq1);
+        let mut dec_trits = [0i8; 256];
+        let dec_d = extract_tq1_0_trits_exact(&raw_tq1, &mut dec_trits);
+        assert_eq!(dec_d, d_bits);
+        assert_eq!(dec_trits, orig_trits);
+
+        let scale_val = f16_to_f32(d_bits);
+        let fp_from_trits: Vec<f32> = orig_trits.iter().map(|&t| (t as f32) * scale_val).collect();
+        let raw_tq2 = encode_tq2_0(&fp_from_trits);
+        let mut dec_tq2 = [0i8; 256];
+        let _ = extract_tq2_0_trits_exact(raw_tq2[..66].try_into().unwrap(), &mut dec_tq2);
+        assert_eq!(dec_tq2, orig_trits);
+
+        // 3. Edge shapes (`k = 128, 256, 384`, unaligned `m = 1, 7, 19, 37`, `batch_b = 0, 1, 3`, all-zero)
+        let gpus = list_opencl_gpus();
+        let mut rng_s2b = 0x2026_5B2B_CAFE_BEEFu64;
+        for &(m, k) in &[(1usize, 128usize), (7, 128), (19, 384), (37, 256), (65, 512)] {
+            let mut w = vec![0.0f32; m * k];
+            for v in &mut w {
+                rng_s2b ^= rng_s2b << 13;
+                rng_s2b ^= rng_s2b >> 7;
+                rng_s2b ^= rng_s2b << 17;
+                let u1 = (((rng_s2b & 0xFFFF) as f32) / 32768.0) - 1.0;
+                let u2 = ((((rng_s2b >> 16) & 0xFFFF) as f32) / 32768.0) - 1.0;
+                *v = (u1 + 0.5 * u2) * 0.25;
+            }
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 41 + 7) % 157) as f32 - 78.0) * 0.02)
+                .collect();
+
+            // Exact ternary truth (`{-d, 0, +d}`) for BOTH `k % 256 == 0` (`TQ1_0`) and `k % 256 != 0` (`block_k = 128`)!
+            let w_tern_ref = if k % 256 == 0 {
+                let raw = encode_tq1_0(&w);
+                let mut dec = vec![0.0f32; m * k];
+                dequantize_gguf_bytes(GgmlType::Tq1_0, &raw, &mut dec).unwrap();
+                dec
+            } else {
+                let mut dec = vec![0.0f32; m * k];
+                for r in 0..m {
+                    for blk in 0..(k / 128) {
+                        let sl = &w[r * k + blk * 128..r * k + (blk + 1) * 128];
+                        let dst = &mut dec[r * k + blk * 128..r * k + (blk + 1) * 128];
+                        let sum_abs: f32 = sl.iter().map(|v| v.abs()).sum();
+                        let thresh = 0.5 * (sum_abs / 128.0).max(1.0e-30);
+                        let mut active_sum = 0.0f32;
+                        let mut active_cnt = 0u32;
+                        let mut tr = [0i8; 128];
+                        for (c, &v) in sl.iter().enumerate() {
+                            tr[c] = if v > thresh {
+                                active_sum += v;
+                                active_cnt += 1;
+                                1
+                            } else if v < -thresh {
+                                active_sum -= v;
+                                active_cnt += 1;
+                                -1
+                            } else {
+                                0
+                            };
+                        }
+                        let d_hat = f16_to_f32(f32_to_f16(if active_cnt > 0 {
+                            active_sum / (active_cnt as f32)
+                        } else {
+                            0.0
+                        }));
+                        for c in 0..128 {
+                            dst[c] = (tr[c] as f32) * d_hat;
+                        }
+                    }
+                }
+                dec
+            };
+
+            for kind in [Sub2BitKind::Ternary1p58, Sub2BitKind::Crumb2Bit] {
+                let src_w = if kind == Sub2BitKind::Ternary1p58 {
+                    &w_tern_ref
+                } else {
+                    &w
+                };
+                let y_truth = cpu_gemv_fp32_reference(src_w, &x, m, k);
+                let min_cos = if kind == Sub2BitKind::Ternary1p58 {
+                    0.999
+                } else {
+                    0.92
+                };
+
+                let cpu_mat = CpuSub2BitMatrix::quantize_f32(src_w, m, k, kind);
+                let mut y_cpu = vec![0.0f32; m];
+                cpu_gemv_sub2bit_avx2(&cpu_mat, &x, &mut y_cpu);
+                if m == 1 {
+                    if kind == Sub2BitKind::Ternary1p58 {
+                        assert!(
+                            (y_cpu[0] - y_truth[0]).abs() < 0.05,
+                            "CPU Sub2Bit Ternary1p58 (1x{k}) scalar error too high: {} vs {}",
+                            y_cpu[0],
+                            y_truth[0]
+                        );
+                    } else {
+                        // On a single scalar output (`m = 1`), 2-bit quantization noise has 1-sigma ~ 0.73;
+                        // verify exact single-row tail bounds & finite fidelity (`< 2.0` = < 3 sigma) + exact GPU parity below!
+                        assert!(
+                            y_cpu[0].is_finite() && (y_cpu[0] - y_truth[0]).abs() < 1.5,
+                            "CPU Sub2Bit Crumb2Bit (1x{k}) scalar error too high: {} vs {}",
+                            y_cpu[0],
+                            y_truth[0]
+                        );
+                    }
+                } else {
+                    assert!(
+                        cosine_similarity(&y_cpu, &y_truth) > min_cos,
+                        "CPU Sub2Bit {kind:?} ({m}x{k}) cosine too low: {}",
+                        cosine_similarity(&y_cpu, &y_truth)
+                    );
+                }
+
+                // Batch = 0 (empty no-op) & Batch = 3
+                cpu_gemm_sub2bit_batch_avx2(&cpu_mat, &[], 0, &mut []);
+                let mut x_b3 = Vec::with_capacity(3 * k);
+                for b in 0..3 {
+                    for &xv in &x {
+                        x_b3.push(xv * (0.5 + 0.4 * (b as f32)));
+                    }
+                }
+                let mut y_b3 = vec![0.0f32; 3 * m];
+                cpu_gemm_sub2bit_batch_avx2(&cpu_mat, &x_b3, 3, &mut y_b3);
+                for b in 0..3 {
+                    let mut y_single = vec![0.0f32; m];
+                    cpu_gemv_sub2bit_avx2(&cpu_mat, &x_b3[b * k..(b + 1) * k], &mut y_single);
+                    assert!(max_abs_error(&y_b3[b * m..(b + 1) * m], &y_single) < 1e-4);
+                }
+
+                // All-zero weight & activation check (no NaN / Inf)
+                let zero_cpu = CpuSub2BitMatrix::quantize_f32(&vec![0.0f32; m * k], m, k, kind);
+                let mut y_z = vec![1.0f32; m];
+                cpu_gemv_sub2bit_avx2(&zero_cpu, &x, &mut y_z);
+                assert!(y_z.iter().all(|&v| v == 0.0));
+
+                // GPU OpenCL parity across all live GPUs (`Radeon 520` + `Intel UHD 620`)
+                let gpu_host = CoalescedSub2BitTensor::quantize_f32(src_w, m, k, kind);
+                for g in &gpus {
+                    let ctx = GpuContext::new_profiled(g).unwrap();
+                    let vram_w = VramSub2BitWeights::upload(&ctx, &gpu_host).unwrap();
+                    let mut exec = GpuSub2BitExecutor::new(&ctx, k, m).unwrap();
+                    let d_x = ctx.upload_slice(CL_MEM_READ_ONLY, &x).unwrap();
+                    let d_y = ctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, m).unwrap();
+                    let _ = exec.run_profiled(&ctx, &vram_w, &d_x, &d_y).unwrap();
+                    let mut y_gpu = vec![0.0f32; m];
+                    ctx.read_buffer(&d_y, &mut y_gpu).unwrap();
+                    if m == 1 {
+                        assert!(
+                            (y_gpu[0] - y_cpu[0]).abs() < 0.03,
+                            "GPU `{}` Sub2Bit {kind:?} (1x{k}) CPU-vs-GPU scalar mismatch: {} vs {}",
+                            g.device_name,
+                            y_gpu[0],
+                            y_cpu[0]
+                        );
+                    } else {
+                        assert!(
+                            cosine_similarity(&y_gpu, &y_truth) > min_cos,
+                            "GPU `{}` Sub2Bit {kind:?} ({m}x{k}) cosine too low: {}",
+                            g.device_name,
+                            cosine_similarity(&y_gpu, &y_truth)
+                        );
+                    }
+
+                    // Batched GPU dispatch (`batch_b = 0` & `batch_b = 3`) on fast queue
+                    let fctx = GpuContext::new_fast(g).unwrap();
+                    let fvram_w = VramSub2BitWeights::upload(&fctx, &gpu_host).unwrap();
+                    let mut fexec = GpuSub2BitExecutor::new(&fctx, k, m).unwrap();
+                    let fd_xb3 = fctx.upload_slice(CL_MEM_READ_ONLY, &x_b3).unwrap();
+                    let fd_yb3 = fctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, 3 * m).unwrap();
+                    fexec.enqueue_batch_fast(&fctx, &fvram_w, &fd_xb3, 0, &fd_yb3).unwrap();
+                    fexec.ensure_capacity(&fctx, 3, m, k, fvram_w.blocks_per_row).unwrap();
+                    fexec.enqueue_batch_fast(&fctx, &fvram_w, &fd_xb3, 3, &fd_yb3).unwrap();
+                    fctx.finish().unwrap();
+                    let mut y_gb3 = vec![0.0f32; 3 * m];
+                    fctx.read_buffer(&fd_yb3, &mut y_gb3).unwrap();
+                    assert!(cosine_similarity(&y_gb3, &y_b3) > 0.995);
+                }
+            }
+        }
+
+        // 4. `concat_rows` lossless row concatenation
+        let w_a: Vec<f32> = (0..(5 * 256)).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let w_b: Vec<f32> = (0..(11 * 256)).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let mut w_ab = w_a.clone();
+        w_ab.extend_from_slice(&w_b);
+        let ca = CoalescedSub2BitTensor::quantize_f32(&w_a, 5, 256, Sub2BitKind::Crumb2Bit);
+        let cb = CoalescedSub2BitTensor::quantize_f32(&w_b, 11, 256, Sub2BitKind::Crumb2Bit);
+        let cab = CoalescedSub2BitTensor::concat_rows(&[&ca, &cb]).unwrap();
+        let cab_ref = CoalescedSub2BitTensor::quantize_f32(&w_ab, 16, 256, Sub2BitKind::Crumb2Bit);
+        assert_eq!(cab.packed_words, cab_ref.packed_words);
+        assert_eq!(cab.params_f16x2, cab_ref.params_f16x2);
+
+        // 5. End-to-End Native `TQ1_0` GGUF MoE LLM Loading (`< 2.1 bpw` Zero-Transcode!) + Forward Parity
+        let g_tq1 = temp_gguf_path("native_tq1_0_llm");
+        {
+            let d = 256usize;
+            let v = 256usize;
+            let n_exp = 2usize;
+            let mut rng = 0x2026_1213_CAFE_1580u64;
+            let mut mk = |len: usize, sc: f32| -> Vec<f32> {
+                (0..len)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        (((rng & 0xFFFF) as f32) / 32768.0 - 1.0) * sc
+                    })
+                    .collect()
+            };
+            let mut b = GgufBuilder::new();
+            b.add_str("general.architecture", "vmem_moe");
+            b.add_u32("vmem_moe.embedding_length", d as u32);
+            b.add_u32("vmem_moe.block_count", 1);
+            b.add_u32("vmem_moe.attention.head_count", 4);
+            b.add_u32("vmem_moe.attention.head_count_kv", 4);
+            b.add_u32("vmem_moe.attention.key_length", 64);
+            b.add_u32("vmem_moe.feed_forward_length", d as u32);
+            b.add_u32("vmem_moe.expert_count", n_exp as u32);
+            b.add_u32("vmem_moe.expert_used_count", 2);
+            b.add_tensor("token_embd.weight", vec![d as u64, v as u64], GgmlType::Tq1_0, encode_tq1_0(&mk(v * d, 0.25)));
+            b.add_tensor("output.weight", vec![d as u64, v as u64], GgmlType::Tq1_0, encode_tq1_0(&mk(v * d, 0.08)));
+            b.add_tensor("output_norm.weight", vec![d as u64], GgmlType::F32, encode_f32(&vec![1.0f32; d]));
+            b.add_tensor("blk.0.attn_norm.weight", vec![d as u64], GgmlType::F32, encode_f32(&vec![1.0f32; d]));
+            b.add_tensor("blk.0.ffn_norm.weight", vec![d as u64], GgmlType::F32, encode_f32(&vec![1.0f32; d]));
+            for nm in [
+                "blk.0.attn_q.weight",
+                "blk.0.attn_k.weight",
+                "blk.0.attn_v.weight",
+                "blk.0.attn_output.weight",
+            ] {
+                b.add_tensor(nm, vec![d as u64, d as u64], GgmlType::Tq1_0, encode_tq1_0(&mk(d * d, 0.08)));
+            }
+            b.add_tensor("blk.0.ffn_gate_inp.weight", vec![d as u64, n_exp as u64], GgmlType::F32, encode_f32(&mk(n_exp * d, 0.12)));
+            for nm in [
+                "blk.0.ffn_gate_exps.weight",
+                "blk.0.ffn_up_exps.weight",
+                "blk.0.ffn_down_exps.weight",
+            ] {
+                b.add_tensor(nm, vec![d as u64, d as u64, n_exp as u64], GgmlType::Tq1_0, encode_tq1_0(&mk(n_exp * d * d, 0.08)));
+            }
+            b.write_to_file(&g_tq1.0).unwrap();
+        }
+        let tq1_gguf = GgufFile::open(&g_tq1.0).unwrap();
+        let mut ref_llm = CpuFp32ReferenceLlm::load(&tq1_gguf).unwrap();
+        let ref_rep = ref_llm.forward_sequence(&tq1_gguf, &[3, 9, 15, 27]).unwrap();
+
+        // CPU Sub-2-Bit LLM (`gpu = None` keeps all 11 256x256 linear + MoE matrices in raw 54 B/256w `CpuSub2Bit`!)
+        let mut cpu_llm = OpenClMoELlm::load(&tq1_gguf, None, 1).unwrap();
+        let (cpu_vram_b, cpu_moe_bytes) = cpu_llm.memory_footprint_bytes();
+        assert_eq!(cpu_vram_b, 0);
+        // Exact byte-for-byte proof: 11 matrices * (256 * 256 / 256 blocks) * 54 B/block = 152,064 B (vs 411,136 B in INT4 = 2.70x smaller!)
+        assert_eq!(
+            cpu_moe_bytes,
+            11 * 256 * 54,
+            "Expected exact 152,064 B raw 1.6875-bpw TQ1_0 footprint across all 11 matrices, got {} B",
+            cpu_moe_bytes
+        );
+        let cpu_rep = cpu_llm.generate_greedy(&tq1_gguf, &[3, 9, 15, 27], 2).unwrap();
+        assert_eq!(cpu_rep.generated_tokens.len(), 2);
+        let cpu_rep0 = cpu_llm.generate_greedy(&tq1_gguf, &[3, 9, 15, 27], 0).unwrap();
+        assert!(
+            cosine_similarity(&cpu_rep0.last_logits, &ref_rep) > 0.990,
+            "CPU TQ1_0 LLM cosine too low: {}",
+            cosine_similarity(&cpu_rep0.last_logits, &ref_rep)
+        );
+
+        for g0 in &gpus {
+            // Heterogeneous GPU (`VramSub2Bit` attention + LM head) + CPU (`CpuSub2Bit` MoE experts, `ncmoe = 1`)
+            let mut gpu_llm = OpenClMoELlm::load(&tq1_gguf, Some(g0), 1).unwrap();
+            let (vram_b, cram_b) = gpu_llm.memory_footprint_bytes();
+            // 5 non-MoE 256x256 matrices in VramSub2Bit (~69 KiB + 3 KiB norms = ~72 KiB << ~190 KiB INT4!)
+            // + 6 MoE expert 256x256 matrices in raw CpuSub2Bit = 6 * 256 * 54 = 82,944 B exact!
+            assert!(
+                vram_b < 90 * 1024,
+                "Expected native VramSub2Bit footprint (<90 KiB) on `{}`, got {} B",
+                g0.device_name,
+                vram_b
+            );
+            assert_eq!(
+                cram_b,
+                6 * 256 * 54,
+                "Expected exact 82,944 B raw TQ1_0 CPU MoE footprint, got {} B",
+                cram_b
+            );
+            let gpu_rep0 = gpu_llm.generate_greedy(&tq1_gguf, &[3, 9, 15, 27], 0).unwrap();
+            assert!(
+                cosine_similarity(&gpu_rep0.last_logits, &ref_rep) > 0.990,
+                "GPU `{}` TQ1_0 LLM cosine too low: {}",
+                g0.device_name,
+                cosine_similarity(&gpu_rep0.last_logits, &ref_rep)
+            );
+            assert!(
+                cosine_similarity(&gpu_rep0.last_logits, &cpu_rep0.last_logits) > 0.998,
+                "GPU `{}` vs CPU TQ1_0 LLM parity too low: {}",
+                g0.device_name,
+                cosine_similarity(&gpu_rep0.last_logits, &cpu_rep0.last_logits)
+            );
+
+            // 100% All-GPU (`ncmoe = 0`) Native Zero-Transcode `GpuSub2BitSlab` (`2` cl_mem handles, `0` INT4 expansion!)
+            let mut gpu_all_llm = OpenClMoELlm::load(&tq1_gguf, Some(g0), 0).unwrap();
+            let (vram_all, cram_all) = gpu_all_llm.memory_footprint_bytes();
+            assert_eq!(cram_all, 0);
+            assert_eq!(gpu_all_llm.gpu_expert_cl_mem_count(), 2);
+            assert_eq!(
+                vram_all,
+                11 * 256 * 54,
+                "Expected exact 152,064 B all-VRAM Sub2Bit footprint (`ncmoe = 0`) on `{}`, got {} B",
+                g0.device_name,
+                vram_all
+            );
+            let gpu_all_rep0 = gpu_all_llm
+                .generate_greedy(&tq1_gguf, &[3, 9, 15, 27], 0)
+                .unwrap();
+            assert!(
+                cosine_similarity(&gpu_all_rep0.last_logits, &ref_rep) > 0.990,
+                "All-GPU (`ncmoe = 0`) `{}` TQ1_0 LLM cosine too low: {}",
+                g0.device_name,
+                cosine_similarity(&gpu_all_rep0.last_logits, &ref_rep)
+            );
+            assert!(
+                cosine_similarity(&gpu_all_rep0.last_logits, &cpu_rep0.last_logits) > 0.998,
+                "All-GPU (`ncmoe = 0`) `{}` vs CPU TQ1_0 parity too low: {}",
+                g0.device_name,
+                cosine_similarity(&gpu_all_rep0.last_logits, &cpu_rep0.last_logits)
+            );
+        }
+
+        // 6. Verify `stream_gguf_to_cpu_tmac_matrix`, `concat_tmac_matrices` (aligned & unaligned), and `CpuTmacSub2Bit`
+        let q_info = tq1_gguf.tensor("blk.0.attn_q.weight").unwrap();
+        let k_info = tq1_gguf.tensor("blk.0.attn_k.weight").unwrap();
+        let tmac_q = stream_gguf_to_cpu_tmac_matrix(&tq1_gguf, q_info, 0).unwrap();
+        let tmac_k = stream_gguf_to_cpu_tmac_matrix(&tq1_gguf, k_info, 0).unwrap();
+        let tmac_qk = concat_tmac_matrices(&[&tmac_q, &tmac_k]).unwrap();
+        assert_eq!(tmac_qk.m, 512);
+        let lin_tmac = TieredLinearInt4::CpuTmacSub2Bit { tmac: tmac_q };
+        let x_tmac: Vec<f32> = (0..256).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+        let mut y_tmac = vec![0.0f32; 256];
+        lin_tmac.forward(None, &x_tmac, &mut y_tmac).unwrap();
+        let mut y_tmac_b2 = vec![0.0f32; 512];
+        let mut x_tmac_b2 = x_tmac.clone();
+        x_tmac_b2.extend_from_slice(&x_tmac);
+        lin_tmac
+            .forward_batch(None, &x_tmac_b2, 2, &mut y_tmac_b2)
+            .unwrap();
+        assert!(max_abs_error(&y_tmac, &y_tmac_b2[..256]) < 1e-5);
+        // Unaligned 64-row `concat_tmac_matrices` (17 + 19 = 36 rows)
+        let u1 = hyperram_vram::TmacBitSliceMatrix::quantize(
+            &vec![0.25f32; 17 * 128],
+            17,
+            128,
+            hyperram_vram::TmacBitWidth::Ternary1p58,
+        );
+        let u2 = hyperram_vram::TmacBitSliceMatrix::quantize(
+            &vec![-0.25f32; 19 * 128],
+            19,
+            128,
+            hyperram_vram::TmacBitWidth::Ternary1p58,
+        );
+        let u12 = concat_tmac_matrices(&[&u1, &u2]).unwrap();
+        assert_eq!(u12.m, 36);
+    }
+
+    #[test]
+    fn test_14_radix_cow_3tier_prefix_kv_exact_greedy_cow_isolation_and_fls_leaftl_spill() {
+        // 1. Geometry boundary validation
+        assert!(KvBlockGeometry::new(2, 4, 64, 0).is_err());
+        assert!(KvBlockGeometry::new(2, 4, 64, 12).is_err());
+        assert!(KvBlockGeometry::new(2, 4, 64, 18).is_err());
+        assert!(KvBlockGeometry::new(2, 4, 64, 260).is_err());
+        assert!(KvBlockGeometry::new(0, 4, 64, 16).is_err());
+        assert!(KvBlockGeometry::new(2, 0, 64, 16).is_err());
+        assert!(KvBlockGeometry::new(2, 4, 0, 16).is_err());
+        assert!(KvBlockGeometry::new(2, 4, 48, 16).is_err());
+        let g16 = KvBlockGeometry::new(2, 4, 64, 16).unwrap();
+        assert!(g16.pages_per_block >= 1);
+
+        // 2. End-to-end exact greedy token identity across CPU and all live OpenCL GPUs
+        let gguf_guard = temp_gguf_path("radix_cow_kv");
+        synthesize_demo_moe_engram_gguf(&gguf_guard.0, 128, 2, 2, 1024).unwrap();
+        let gguf = GgufFile::open(&gguf_guard.0).unwrap();
+        let gpus = list_opencl_gpus();
+
+        let mut targets: Vec<Option<&hyperram_vram::GpuInfo>> = gpus.iter().map(Some).collect();
+        targets.push(None);
+
+        let shared32: Vec<u32> = (0..32u32).map(|i| (i * 7 + 3) % 59 + 2).collect();
+        let p_short = vec![5u32, 11, 17, 23, 29]; // < block_tokens (16)
+        let mut p_rem1 = shared32.clone();
+        p_rem1.push(41); // len = 33 -> rem == 1 (`matched_nodes.pop()` guard!)
+        let mut p_rem7 = shared32.clone();
+        p_rem7.extend_from_slice(&[13, 19, 23, 31, 37, 43, 47]); // len = 39 -> rem == 7
+        let mut p_branch_b = shared32[..16].to_vec();
+        p_branch_b.extend((0..20u32).map(|i| (i * 11 + 9) % 53 + 3)); // shares block 0, diverges at block 1
+
+        for dev in targets {
+            let mut llm = OpenClMoELlm::load(&gguf, dev, 0).unwrap();
+            // Use `max_vram_blocks = 2` on GPU to actively exercise Tier-1 VRAM LRU -> Tier-2 RAM promotion!
+            let mut cache = llm
+                .new_radix_cow_kv_cache(16, if dev.is_some() { 2 } else { 0 })
+                .unwrap();
+
+            // Empty spill before any blocks exist must return clean noop report
+            let fls_guard = TempFileGuard(std::env::temp_dir().join(format!(
+                "vmem_test14_radix_{}_{}.fls",
+                std::process::id(),
+                if dev.is_some() { "gpu" } else { "cpu" }
+            )));
+            let empty_spill = cache.spill_cold_pages_to_flashstream(&fls_guard.0, 4).unwrap();
+            assert_eq!(empty_spill.evicted_pages, 0);
+
+            for prompt in [&p_short, &shared32, &shared32, &p_rem1, &p_rem7, &p_branch_b] {
+                let base = llm.generate_greedy(&gguf, prompt, 5).unwrap();
+                let cached = llm
+                    .generate_greedy_with_radix_cache(&mut cache, &gguf, prompt, 5)
+                    .unwrap();
+                assert_eq!(
+                    cached.generated_tokens, base.generated_tokens,
+                    "Radix-CoW greedy mismatch on `{}` for prompt len {}",
+                    llm.device_label,
+                    prompt.len()
+                );
+            }
+
+            // 3. 8-Agent Exact-CoW Forking + Copy-on-Write Mutation Isolation
+            let mut sessions = Vec::new();
+            for aid in 0..8 {
+                sessions.push(
+                    cache
+                        .fork_agent_session(&format!("agent-{aid}"), &shared32)
+                        .unwrap(),
+                );
+            }
+            assert!(cache.pool_stats().capacity_multiplier > 4.5);
+            let p0_agent0 = sessions[0].block_page_ids[0][0];
+            let p0_agent1 = sessions[1].block_page_ids[0][0];
+            assert!(cache.is_page_cow_shared(p0_agent0));
+            let orig_bytes = cache.peek_pool_page(p0_agent1).unwrap();
+
+            let mutated_bytes = [0xA5u8; 4096];
+            cache
+                .mutate_forked_session_page(sessions[0].session_id, 0, 0, &mutated_bytes)
+                .unwrap();
+            assert_eq!(cache.peek_pool_page(p0_agent0).unwrap(), mutated_bytes);
+            assert_eq!(
+                cache.peek_pool_page(p0_agent1).unwrap(),
+                orig_bytes,
+                "CoW write to agent-0 must NOT corrupt sibling agent-1!"
+            );
+
+            // 4. Multi-wave Tier-3 FlashStream `.fls` LeaFTL Spill (`0` Host-RAM shadow bloat!) & Cold Restore (`WAF = 1.000`)
+            let sp1 = cache.spill_cold_pages_to_flashstream(&fls_guard.0, 2).unwrap();
+            assert!(sp1.evicted_pages > 0);
+            assert_eq!(sp1.write_amplification_factor, 1.0);
+            assert_eq!(cache.fls_shadow_ram_bytes(), 0);
+            let total_pgs = cache.pool_stats().logical_pages;
+            let sp2 = cache
+                .spill_cold_pages_to_flashstream(&fls_guard.0, total_pgs)
+                .unwrap();
+            assert!(sp2.total_fls_chunks >= sp1.evicted_pages);
+            assert_eq!(cache.fls_shadow_ram_bytes(), 0);
+
+            // Cold-spilled forked session read + mutation while cold must NOT resurrect stale pre-mutation bytes!
+            assert!(cache.peek_pool_page(p0_agent1).is_none());
+            assert_eq!(
+                cache
+                    .read_forked_session_page(sessions[1].session_id, 0, 0)
+                    .unwrap(),
+                orig_bytes
+            );
+            assert!(cache.peek_pool_page(p0_agent0).is_none());
+            let post_spill_mut = [0x5Au8; 4096];
+            cache
+                .mutate_forked_session_page(sessions[0].session_id, 0, 0, &post_spill_mut)
+                .unwrap();
+            // Evict everything again (compacting `.fls`) and verify `p0_agent0` restores `post_spill_mut`, NOT stale `0xA5`!
+            let total_pgs2 = cache.pool_stats().logical_pages;
+            let _ = cache
+                .spill_cold_pages_to_flashstream(&fls_guard.0, total_pgs2)
+                .unwrap();
+            assert!(cache.peek_pool_page(p0_agent0).is_none());
+            assert_eq!(
+                cache
+                    .read_forked_session_page(sessions[0].session_id, 0, 0)
+                    .unwrap(),
+                post_spill_mut,
+                "Compacted .fls resurrected stale pre-mutation bytes for forked CoW session!"
+            );
+
+            let base_after = llm.generate_greedy(&gguf, &p_rem7, 5).unwrap();
+            let restored = llm
+                .generate_greedy_with_radix_cache(&mut cache, &gguf, &p_rem7, 5)
+                .unwrap();
+            assert_eq!(restored.generated_tokens, base_after.generated_tokens);
+            assert!(cache.stats.tier3_fls_block_restores > 0);
+        }
+
+        // 5. Multi-Superblock (`> 2 MiB`, `>= 2` 2 MiB FDP superblocks) `.fls` Compaction + CoW Overlap Stress
+        {
+            let big_geom = KvBlockGeometry::new(4, 4, 64, 64).unwrap(); // 18 pages (72 KiB) per block
+            let mut big_cache = RadixCowKvCache::new(big_geom, 0);
+            let big_fls = TempFileGuard(
+                std::env::temp_dir().join(format!("vmem_test14_big2m_{}.fls", std::process::id())),
+            );
+            let mut words = vec![0u32; big_geom.total_block_words];
+            for blk_i in 0..32u32 {
+                let toks: Vec<u32> = (0..64u32).map(|t| blk_i * 100 + t + 1).collect();
+                for (wi, w) in words.iter_mut().enumerate() {
+                    *w = blk_i
+                        .wrapping_mul(0x9E37_79B9)
+                        .wrapping_add((wi as u32).wrapping_mul(0x85EB_CA6B));
+                }
+                let nid = big_cache.get_or_create_child_node(0, &toks);
+                big_cache.commit_node_payload(nid, &words, None, None);
+            }
+            let first_toks: Vec<u32> = (0..64u32).map(|t| t + 1).collect();
+            let fork_a = big_cache.fork_agent_session("fork-a", &first_toks).unwrap();
+            let fork_b = big_cache.fork_agent_session("fork-b", &first_toks).unwrap();
+            let orig_b0 = big_cache.read_forked_session_page(fork_b.session_id, 0, 0).unwrap();
+
+            // Wave 1: spill 300 pages, Wave 2: spill remaining (> 576 total 4 KiB pages > 2.25 MiB -> >= 2 superblocks!)
+            let w1 = big_cache.spill_cold_pages_to_flashstream(&big_fls.0, 300).unwrap();
+            assert_eq!(w1.evicted_pages, 300);
+            let mut mod_a0 = [0x3Cu8; 4096];
+            mod_a0[0] = 0xFE;
+            big_cache
+                .mutate_forked_session_page(fork_a.session_id, 0, 0, &mod_a0)
+                .unwrap();
+            let w2 = big_cache.spill_cold_pages_to_flashstream(&big_fls.0, 1000).unwrap();
+            assert!(
+                w2.superblocks_written >= 2 && w2.container_bytes > 2 * 1024 * 1024,
+                "Expected multi-superblock (>2 MiB) .fls container, got {} superblocks ({} B)",
+                w2.superblocks_written,
+                w2.container_bytes
+            );
+            assert_eq!(big_cache.fls_shadow_ram_bytes(), 0);
+            assert_eq!(
+                big_cache.read_forked_session_page(fork_a.session_id, 0, 0).unwrap(),
+                mod_a0
+            );
+            assert_eq!(
+                big_cache.read_forked_session_page(fork_b.session_id, 0, 0).unwrap(),
+                orig_b0
+            );
+        }
+    }
+
+    #[test]
+    fn test_15_matrix_absorbed_mla_and_gated_deltanet_o1_state_cpu_gpu_parity() {
+        use hyperram_vram::GpuContext;
+
+        // 1. Config boundary checks
+        assert!(MlaConfig { d_model: 0, n_heads: 4, d_nope: 64, d_rope: 0, d_v: 64, d_kv_latent: 64 }.validate().is_err());
+        assert!(MlaConfig { d_model: 128, n_heads: 4, d_nope: 64, d_rope: 16, d_v: 64, d_kv_latent: 64 }.validate().is_err());
+        assert!(MlaConfig { d_model: 128, n_heads: 4, d_nope: 64, d_rope: 64, d_v: 64, d_kv_latent: 544 }.validate().is_err());
+        assert!(GatedDeltaNetConfig { num_heads: 0, d_k: 64, d_v: 64 }.validate().is_err());
+        assert!(GatedDeltaNetConfig { num_heads: 4, d_k: 62, d_v: 64 }.validate().is_err());
+        assert!(GatedDeltaNetConfig { num_heads: 4, d_k: 300, d_v: 64 }.validate().is_err());
+
+        let gpus = list_opencl_gpus();
+        let mk = |n: usize, sd: usize, sc: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((((i * 83 + sd * 31 + 13) % 211) as f32 - 105.0) / 105.0) * sc)
+                .collect()
+        };
+
+        // 2. Exact algebraic identity (`mla_unabsorbed_fp32_reference == cpu_mla_absorbed_fp32`)
+        //    AND CPU/GPU quantized MLA parity across BOTH `d_total = 256` (`d_c=192, d_rope=64`)
+        //    AND `d_total = 576` (`d_c=512, d_rope=64` DeepSeek-V3 max boundary!) + unaligned `n_heads = 5`, `seq_len = 0, 1, 17, 131`!
+        for &(nh, dc, dr, seq_len) in &[
+            (5usize, 192usize, 64usize, 131usize),
+            (8usize, 256usize, 64usize, 513usize),
+            (4usize, 512usize, 64usize, 17usize),
+        ] {
+            let cfg = MlaConfig {
+                d_model: 128,
+                n_heads: nh,
+                d_nope: 64,
+                d_rope: dr,
+                d_v: 64,
+                d_kv_latent: dc,
+            };
+            let q_nope = mk(nh * 64, 1, 0.25);
+            let q_rope = mk(nh * dr, 2, 0.25);
+            let c_kv = mk(seq_len * dc, 3, 0.25);
+            let k_rope = mk(seq_len * dr, 4, 0.25);
+            let w_uk = mk(nh * 64 * dc, 5, 0.08);
+            let w_uv = mk(nh * 64 * dc, 6, 0.08);
+            let w_o = mk(128 * nh * 64, 7, 0.06);
+
+            let ref_out = mla_unabsorbed_fp32_reference(
+                &cfg, &q_nope, &q_rope, &c_kv, &k_rope, &w_uk, &w_uv, &w_o, seq_len,
+            );
+            let proj = AbsorbedMlaProjections::absorb(cfg, &w_uk, &w_uv, &w_o).unwrap();
+            let abs_out = cpu_mla_absorbed_fp32(&proj, &q_nope, &q_rope, &c_kv, &k_rope, seq_len);
+            let max_mag = ref_out
+                .iter()
+                .map(|v| v.abs())
+                .fold(1.0f32, f32::max);
+            let rel_err = max_abs_error(&ref_out, &abs_out) / max_mag;
+            assert!(
+                rel_err < 1e-5 && cosine_similarity(&ref_out, &abs_out) > 0.9999999,
+                "Absorbed MLA algebraic identity relative error too high: {rel_err}"
+            );
+
+            let q_abs = proj.absorb_queries(&q_nope, &q_rope);
+
+            // Empty `seq_len == 0` check on CPU & GPU
+            let empty_cache =
+                QuantizedMlaLatentCache::quantize(&[], Some(&[]), 0, dc, dr, MlaLatentQuant::Int4);
+            let mut u_zero = vec![1.0f32; nh * dc];
+            cpu_mla_absorbed_quantized_flash(&cfg, &q_abs, &empty_cache, &mut u_zero);
+            assert!(u_zero.iter().all(|&v| v == 0.0));
+
+            for quant in [MlaLatentQuant::Int4, MlaLatentQuant::Crumb2Bit] {
+                let q_cache =
+                    QuantizedMlaLatentCache::quantize(&c_kv, Some(&k_rope), seq_len, dc, dr, quant);
+                let mut u_cpu = vec![0.0f32; nh * dc];
+                cpu_mla_absorbed_quantized_flash(&cfg, &q_abs, &q_cache, &mut u_cpu);
+                let y_cpu = proj.project_absorbed_output(&u_cpu);
+                let min_c = if quant == MlaLatentQuant::Int4 { 0.995 } else { 0.94 };
+                assert!(cosine_similarity(&y_cpu, &ref_out) > min_c);
+
+                for g in &gpus {
+                    let ctx = GpuContext::new_profiled(g).unwrap();
+                    let exec = GpuMlaExecutor::new(&ctx).unwrap();
+                    let (uz, _, bz) = exec.run_profiled(&ctx, &cfg, &q_abs, &empty_cache, 1).unwrap();
+                    assert_eq!(bz, 0);
+                    assert!(uz.iter().all(|&v| v == 0.0));
+
+                    let (u_gpu, _, _) = exec.run_profiled(&ctx, &cfg, &q_abs, &q_cache, 1).unwrap();
+                    assert!(
+                        cosine_similarity(&u_gpu, &u_cpu) > 0.9999,
+                        "GPU `{}` MLA {:?} (dt={}) mismatch vs CPU: {}",
+                        g.device_name,
+                        quant,
+                        dc + dr,
+                        cosine_similarity(&u_gpu, &u_cpu)
+                    );
+                }
+            }
+        }
+
+        // 3. `Gated-DeltaNet` O(1)-VRAM Stateful Multi-Chunk Continuation (`d_k = 64, 128, 96`)
+        for &dk in &[64usize, 128, 96] {
+            let cfg = GatedDeltaNetConfig {
+                num_heads: 4,
+                d_k: dk,
+                d_v: 48,
+            };
+            let t_total = 11usize;
+            let t_split = 5usize;
+            let init_st = mk(4 * 48 * dk, 10, 0.005);
+            let q_seq = mk(t_total * 4 * dk, 11, 0.01);
+            let mut k_seq = mk(t_total * 4 * dk, 12, 0.01);
+            for sl in k_seq.chunks_exact_mut(dk) {
+                let nrm = sl.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                for v in sl {
+                    *v /= nrm;
+                }
+            }
+            let v_seq = mk(t_total * 4 * 48, 13, 0.01);
+            let a_seq = vec![0.93f32; t_total * 4];
+            let b_seq = vec![0.28f32; t_total * 4];
+
+            let mut st_ref = init_st.clone();
+            let o_ref = cpu_gated_deltanet_explicit_matrix_reference(
+                &cfg, &mut st_ref, &q_seq, &k_seq, &v_seq, &a_seq, &b_seq, t_total,
+            );
+
+            // 2-chunk stateful continuation on CPU AVX2
+            let mut st_cpu = init_st.clone();
+            let mut o_cpu = vec![0.0f32; t_total * 4 * 48];
+            cpu_gated_deltanet_chunk_avx2(&cfg, &mut st_cpu, &[], &[], &[], &[], &[], 0, &mut []);
+            cpu_gated_deltanet_chunk_avx2(
+                &cfg,
+                &mut st_cpu,
+                &q_seq[..t_split * 4 * dk],
+                &k_seq[..t_split * 4 * dk],
+                &v_seq[..t_split * 4 * 48],
+                &a_seq[..t_split * 4],
+                &b_seq[..t_split * 4],
+                t_split,
+                &mut o_cpu[..t_split * 4 * 48],
+            );
+            cpu_gated_deltanet_chunk_avx2(
+                &cfg,
+                &mut st_cpu,
+                &q_seq[t_split * 4 * dk..],
+                &k_seq[t_split * 4 * dk..],
+                &v_seq[t_split * 4 * 48..],
+                &a_seq[t_split * 4..],
+                &b_seq[t_split * 4..],
+                t_total - t_split,
+                &mut o_cpu[t_split * 4 * 48..],
+            );
+            assert!(max_abs_error(&o_cpu, &o_ref) < 1e-4);
+            assert!(max_abs_error(&st_cpu, &st_ref) < 1e-4);
+
+            for g in &gpus {
+                let ctx = GpuContext::new_profiled(g).unwrap();
+                let eng = GpuGatedDeltaNetEngine::new(&ctx, cfg, Some(&init_st)).unwrap();
+                let vram0 = eng.state_vram_bytes();
+                let (o_empty, _) = eng.run_chunk_profiled(&ctx, &[], &[], &[], &[], &[], 0).unwrap();
+                assert!(o_empty.is_empty());
+                let (o_g1, _) = eng
+                    .run_chunk_profiled(
+                        &ctx,
+                        &q_seq[..t_split * 4 * dk],
+                        &k_seq[..t_split * 4 * dk],
+                        &v_seq[..t_split * 4 * 48],
+                        &a_seq[..t_split * 4],
+                        &b_seq[..t_split * 4],
+                        t_split,
+                    )
+                    .unwrap();
+                let (o_g2, _) = eng
+                    .run_chunk_profiled(
+                        &ctx,
+                        &q_seq[t_split * 4 * dk..],
+                        &k_seq[t_split * 4 * dk..],
+                        &v_seq[t_split * 4 * 48..],
+                        &a_seq[t_split * 4..],
+                        &b_seq[t_split * 4..],
+                        t_total - t_split,
+                    )
+                    .unwrap();
+                assert_eq!(eng.state_vram_bytes(), vram0);
+                let mut o_gpu = o_g1;
+                o_gpu.extend_from_slice(&o_g2);
+                let st_gpu = eng.read_state(&ctx).unwrap();
+                assert!(max_abs_error(&o_gpu, &o_ref) < 1e-4);
+                assert!(max_abs_error(&st_gpu, &st_ref) < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn test_16_cats_dynamic_swiglu_sparsity_cpu_gpu_parity_and_boundaries() {
+        use hyperram_vram::opencl::{CL_MEM_READ_ONLY, CL_MEM_READ_WRITE};
+        use hyperram_vram::GpuContext;
+
+        // 1. Threshold calibration edge cases (verifying `calibrate_cats_threshold` applies `SiLU` once to pre-activations!)
+        assert_eq!(calibrate_cats_threshold(&[], 0.7), 0.0);
+        assert_eq!(calibrate_cats_threshold(&[1.0, -2.0, 3.0], 0.0), 0.0);
+        // Pre-activations `[-2.0, -0.5, 0.0, 1.0]` -> sorted `|SiLU(g)| = [0.0, 0.188770, 0.238406, 0.731059]`, idx 2 = `|SiLU(-2.0)|`
+        let tau_small = calibrate_cats_threshold(&[-2.0, -0.5, 0.0, 1.0], 0.50);
+        assert!(
+            (tau_small - 0.23840584).abs() < 1e-4,
+            "Expected |SiLU(-2.0)| ~= 0.238406, got {tau_small}"
+        );
+        let samples: Vec<f32> = (1..=100).map(|v| v as f32).collect();
+        let tau70 = calibrate_cats_threshold(&samples, 0.70);
+        assert!((70.0..=71.0).contains(&tau70));
+
+        // 2. Boundary & unaligned FFN dimensions (`ffn_dim = 160` unaligned to 128, and `ffn_dim = 512`)
+        //    across `tau = 0.0` (0% skip), `tau = calibrated 65%`, and `tau = 1e9` (100% skip -> all-zero!)
+        let gpus = list_opencl_gpus();
+        for &(dm, fh) in &[(256usize, 160usize), (256, 512)] {
+            let mk = |n: usize, sd: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| (((i * 67 + sd * 23 + 9) % 193) as f32 - 96.0) * 0.012)
+                    .collect()
+            };
+            let mut wg = mk(fh * dm, 1);
+            for r in 0..fh {
+                let mult = if (r.wrapping_mul(2_654_435_761) % 100) < 30 {
+                    2.6f32
+                } else {
+                    0.25f32
+                };
+                for c in 0..dm {
+                    wg[r * dm + c] *= mult;
+                }
+            }
+            let wu = mk(fh * dm, 2);
+            let wd = mk(dm * fh, 3);
+            let x = mk(dm, 4);
+
+            let y_fp32 = cpu_swiglu_fp32_reference(&wg, &wu, &wd, &x, dm, fh);
+            let cpu_ffn = CpuCatsSwiGluFfn::from_fp32(&wg, &wu, &wd, dm, fh);
+
+            // Calibrate 65% gate threshold directly from raw pre-activation `W_gate * x` (`calibrate_cats_threshold` applies `SiLU`!)
+            let gate_fp32 = hyperram_vram::cpu_gemv_fp32_reference(&wg, &x, fh, dm);
+            let tau65 = calibrate_cats_threshold(&gate_fp32, 0.65);
+
+            // 0% skip (`tau = 0.0`), 65% skip (`tau65`), and 100% skip (`tau = 1.0e9`)
+            let mut y_tau0 = vec![0.0f32; dm];
+            let (act0, sp0) = cpu_ffn.forward_cats(&x, 0.0, &mut y_tau0);
+            assert_eq!(act0, fh);
+            assert!(sp0.abs() < 1e-6);
+            assert!(cosine_similarity(&y_tau0, &y_fp32) > 0.99);
+
+            let mut y_tau65 = vec![0.0f32; dm];
+            let (act65, sp65) = cpu_ffn.forward_cats(&x, tau65, &mut y_tau65);
+            assert!(act65 > 0 && act65 < fh);
+            assert!(
+                (0.55..=0.75).contains(&sp65),
+                "Expected ~65% empirical CATS sparsity, got {:.3}",
+                sp65
+            );
+            assert!(cosine_similarity(&y_tau65, &y_fp32) > 0.95);
+
+            let mut y_tau_all_skip = vec![99.0f32; dm];
+            let (act_none, sp_none) = cpu_ffn.forward_cats(&x, 1.0e9, &mut y_tau_all_skip);
+            assert_eq!(act_none, 0);
+            assert!((sp_none - 1.0).abs() < 1e-6);
+            assert!(y_tau_all_skip.iter().all(|&v| v == 0.0));
+
+            for g in &gpus {
+                let ctx = GpuContext::new_profiled(g).unwrap();
+                let gpu_ffn = GpuCatsSwiGluFfn::upload(&ctx, &cpu_ffn).unwrap();
+                let d_x = ctx.upload_slice(CL_MEM_READ_ONLY, &x).unwrap();
+                let d_y = ctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, dm).unwrap();
+                let mut y_gpu = vec![0.0f32; dm];
+
+                // tau = 0.0 (100% active)
+                let _ = gpu_ffn.run_profiled(&ctx, &d_x, 0.0, &d_y).unwrap();
+                ctx.read_buffer(&d_y, &mut y_gpu).unwrap();
+                assert_eq!(gpu_ffn.read_last_active_count(&ctx).unwrap(), fh);
+                assert!(cosine_similarity(&y_gpu, &y_tau0) > 0.9999);
+
+                // tau = tau65 (~65% sparse)
+                let _ = gpu_ffn.run_profiled(&ctx, &d_x, tau65, &d_y).unwrap();
+                ctx.read_buffer(&d_y, &mut y_gpu).unwrap();
+                assert_eq!(gpu_ffn.read_last_active_count(&ctx).unwrap(), act65);
+                assert!(
+                    cosine_similarity(&y_gpu, &y_tau65) > 0.9999,
+                    "GPU `{}` CATS ({dm}x{fh}) mismatch vs CPU: {}",
+                    g.device_name,
+                    cosine_similarity(&y_gpu, &y_tau65)
+                );
+
+                // tau = 1.0e9 (0 active channels -> exact zeros, 0 hang/NaN)
+                let _ = gpu_ffn.run_profiled(&ctx, &d_x, 1.0e9, &d_y).unwrap();
+                ctx.read_buffer(&d_y, &mut y_gpu).unwrap();
+                assert_eq!(gpu_ffn.read_last_active_count(&ctx).unwrap(), 0);
+                assert!(y_gpu.iter().all(|&v| v == 0.0));
+
+                // Also verify `enqueue_fast` on dedicated fast queue
+                let fctx = GpuContext::new_fast(g).unwrap();
+                let fgpu_ffn = GpuCatsSwiGluFfn::upload(&fctx, &cpu_ffn).unwrap();
+                let fd_x = fctx.upload_slice(CL_MEM_READ_ONLY, &x).unwrap();
+                let fd_y = fctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, dm).unwrap();
+                fgpu_ffn.enqueue_fast(&fctx, &fd_x, tau65, &fd_y).unwrap();
+                fctx.finish().unwrap();
+                fctx.read_buffer(&fd_y, &mut y_gpu).unwrap();
+                assert!(cosine_similarity(&y_gpu, &y_tau65) > 0.9999);
+            }
+        }
     }
 }

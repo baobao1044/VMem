@@ -31,10 +31,11 @@ use std::time::Instant;
 use hyperram_vram::opencl::{CL_MEM_READ_ONLY, CL_MEM_READ_WRITE};
 use hyperram_vram::{
     choose_gpu_kv_splitk_plan, cosine_similarity, cpu_attention_fp32_reference,
-    cpu_attention_kv_int4_causal_batch_avx2, cpu_gemm_int4_batch_avx2, cpu_gemv_fp32_reference,
-    cpu_gemv_int4_avx2, enqueue_kv_int4_causal_prefill_tiled_fast, AdaptiveGpuGemvExecutor,
-    ClBuffer, ClKernelGuard, ClProgramGuard, GpuContext, GpuInfo, GqaSplitKvGpuExecutor,
-    Group32Int4Tensor, GEMM_INT4_BATCH_MAX_B, GEMM_INT4_BATCH_ROWS_PER_WORKGROUP,
+    cpu_attention_kv_int4_causal_batch_avx2, cpu_gemm_int4_batch_avx2, cpu_gemm_tmac_batch_lut,
+    cpu_gemv_fp32_reference, cpu_gemv_int4_avx2, cpu_gemv_tmac_lut,
+    enqueue_kv_int4_causal_prefill_tiled_fast, AdaptiveGpuGemvExecutor, ClBuffer, ClKernelGuard,
+    ClProgramGuard, GpuContext, GpuInfo, GqaSplitKvGpuExecutor, Group32Int4Tensor,
+    TmacBitSliceMatrix, GEMM_INT4_BATCH_MAX_B, GEMM_INT4_BATCH_ROWS_PER_WORKGROUP,
     GEMV_OPENCL_SOURCE, GROUP_SIZE, KV_ATTENTION_OPENCL_SOURCE, U32_PER_GROUP,
 };
 
@@ -44,6 +45,11 @@ use crate::dequant::{
 };
 use crate::engram::EngramAccelerator;
 use crate::gguf::{find_tensor_across_shards, GgmlType, GgufBuilder, GgufFile, GgufTensorInfo};
+use crate::radix_cow_kv::{GpuRadixKvMover, KvBlockGeometry, RadixCowKvCache};
+use crate::sub2bit::{
+    cpu_gemm_sub2bit_batch_avx2, cpu_gemv_sub2bit_avx2, CoalescedSub2BitTensor, CpuSub2BitMatrix,
+    GpuSub2BitExecutor, GpuSub2BitMoESlab, Sub2BitKind, VramSub2BitWeights,
+};
 use crate::tokenizer::GgufBpeTokenizer;
 
 /// Pure OpenCL C 1.2 On-Device LLM Graph Kernels (portable across `AMD Radeon 520` GCN 1.0,
@@ -1611,6 +1617,8 @@ pub struct OpenClLlmRuntime {
     _graph_prog: ClProgramGuard,
     _kulisch_prog: ClProgramGuard,
     pub gemv_exec: AdaptiveGpuGemvExecutor,
+    pub sub2bit_exec: GpuSub2BitExecutor,
+    pub radix_kv_mover: GpuRadixKvMover,
     gemv_max_m: usize,
     gemv_max_k: usize,
     pub gqa_static_exec: Option<GqaSplitKvGpuExecutor>,
@@ -1672,6 +1680,8 @@ impl OpenClLlmRuntime {
 
         let exec_max = max_dim.max(512).next_power_of_two();
         let gemv_exec = AdaptiveGpuGemvExecutor::new(&ctx, &gemv_prog, exec_max, exec_max)?;
+        let sub2bit_exec = GpuSub2BitExecutor::new(&ctx, exec_max, exec_max)?;
+        let radix_kv_mover = GpuRadixKvMover::new(&ctx)?;
         let gqa_static_exec = GqaSplitKvGpuExecutor::new(&ctx, &kv_prog, 64, 256, 16).ok();
 
         let k_gemv_int4 = gemv_prog.create_kernel("gemv_int4_fused_kernel")?;
@@ -1737,6 +1747,8 @@ impl OpenClLlmRuntime {
             _graph_prog: graph_prog,
             _kulisch_prog: kulisch_prog,
             gemv_exec,
+            sub2bit_exec,
+            radix_kv_mover,
             gemv_max_m: exec_max,
             gemv_max_k: exec_max,
             gqa_static_exec,
@@ -1806,6 +1818,8 @@ impl OpenClLlmRuntime {
             self.gemv_max_m = nm;
             self.gemv_max_k = nk;
         }
+        self.sub2bit_exec
+            .ensure_capacity(&self.ctx, 1, m, k, (k / 128).max(1))?;
         Ok(())
     }
 
@@ -1856,6 +1870,15 @@ impl OpenClLlmRuntime {
         grow(&self.ctx, &mut self.d_ffn_gu, b_len * 2 * ffn_max_dim.max(1))?;
         grow(&self.ctx, &mut self.d_ffn_sw, b_len * ffn_max_dim.max(1))?;
         grow(&self.ctx, &mut self.d_logits, b_len * vocab_size)?;
+        let max_m_s2b = vocab_size.max(qkv_raw_dim).max(2 * ffn_max_dim).max(d_model);
+        let max_k_s2b = d_model.max(ffn_max_dim).max(q_dim).max(128);
+        self.sub2bit_exec.ensure_capacity(
+            &self.ctx,
+            b_len,
+            max_m_s2b,
+            max_k_s2b,
+            (max_k_s2b / 128).max(1),
+        )?;
         Ok(())
     }
 
@@ -2207,6 +2230,15 @@ pub enum TieredLinearInt4 {
         k: usize,
         q4: Group32Int4Tensor,
     },
+    VramSub2Bit {
+        w: VramSub2BitWeights,
+    },
+    CpuSub2Bit {
+        mat: CpuSub2BitMatrix,
+    },
+    CpuTmacSub2Bit {
+        tmac: TmacBitSliceMatrix,
+    },
 }
 
 impl TieredLinearInt4 {
@@ -2242,21 +2274,111 @@ impl TieredLinearInt4 {
         Ok(Self::CpuRam { m, k, q4 })
     }
 
+    /// Loads a GGUF matrix slice directly into **Native Zero-Expansion Sub-2-Bit (`1.69–2.13 bpw`)**
+    /// when `info.ggml_type` is `TQ1_0`, `TQ2_0`, `IQ1_S`, `IQ1_M`, `IQ2_*`, or `Q2_K` (`k % 128 == 0`),
+    /// eliminating the `2.15x–2.70x` expansion to `Group32Int4Tensor`!
+    pub fn load_from_gguf_native(
+        rt: Option<&OpenClLlmRuntime>,
+        gguf: &GgufFile,
+        info: &GgufTensorInfo,
+        slice: usize,
+        force_cpu: bool,
+    ) -> Result<Self, String> {
+        let (m, k) = info
+            .matrix_m_k()
+            .ok_or_else(|| format!("Tensor `{}` is not a 2D/3D matrix", info.name))?;
+        if Sub2BitKind::from_ggml_type(info.ggml_type).is_some() && k >= 128 && k % 128 == 0 {
+            if !force_cpu {
+                if let Some(gpu_rt) = rt {
+                    let host = CoalescedSub2BitTensor::stream_from_gguf(gguf, info, slice)?;
+                    let w = VramSub2BitWeights::upload(&gpu_rt.ctx, &host)?;
+                    return Ok(Self::VramSub2Bit { w });
+                }
+            }
+            let mat = CpuSub2BitMatrix::stream_from_gguf(gguf, info, slice)?;
+            return Ok(Self::CpuSub2Bit { mat });
+        }
+        let q4 = stream_transcode_matrix_to_hypervram(gguf, info, slice)?;
+        Self::from_q4(rt, q4, m, k, force_cpu)
+    }
+
+    /// Concatenates multiple GGUF matrix slices row-wise (`[W_q; W_k; W_v]` or `[W_gate; W_up]`),
+    /// keeping homogeneous `TQ1_0` / `2-bit` projections in native sub-2-bit (`0` INT4 expansion!).
+    pub fn concat_gguf_slices_native(
+        rt: Option<&OpenClLlmRuntime>,
+        items: &[(&GgufFile, &GgufTensorInfo, usize)],
+        force_cpu: bool,
+    ) -> Result<(Self, usize, usize), String> {
+        let first = items
+            .first()
+            .ok_or_else(|| "Empty concat_gguf_slices_native list".to_string())?;
+        let (_, k0) = first.1.matrix_m_k().ok_or("Expected 2D/3D tensor")?;
+        let first_s2b = Sub2BitKind::from_ggml_type(first.1.ggml_type);
+        let all_same_s2b = first_s2b.is_some()
+            && k0 >= 128
+            && k0 % 128 == 0
+            && items
+                .iter()
+                .all(|(_, inf, _)| Sub2BitKind::from_ggml_type(inf.ggml_type) == first_s2b);
+
+        if all_same_s2b {
+            if !force_cpu {
+                if let Some(gpu_rt) = rt {
+                    let mut parts = Vec::with_capacity(items.len());
+                    for &(sh, inf, sl) in items {
+                        parts.push(CoalescedSub2BitTensor::stream_from_gguf(sh, inf, sl)?);
+                    }
+                    let refs: Vec<&CoalescedSub2BitTensor> = parts.iter().collect();
+                    let cat = CoalescedSub2BitTensor::concat_rows(&refs)?;
+                    let total_m = cat.m;
+                    let w = VramSub2BitWeights::upload(&gpu_rt.ctx, &cat)?;
+                    return Ok((Self::VramSub2Bit { w }, total_m, k0));
+                }
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for &(sh, inf, sl) in items {
+                parts.push(CpuSub2BitMatrix::stream_from_gguf(sh, inf, sl)?);
+            }
+            let refs: Vec<&CpuSub2BitMatrix> = parts.iter().collect();
+            let mat = CpuSub2BitMatrix::concat_rows(&refs)?;
+            let total_m = mat.m;
+            return Ok((Self::CpuSub2Bit { mat }, total_m, k0));
+        }
+
+        let mut q4_parts = Vec::with_capacity(items.len());
+        let mut total_m = 0usize;
+        for &(sh, inf, sl) in items {
+            let (mi, ki) = inf.matrix_m_k().ok_or("Expected 2D/3D tensor")?;
+            if ki != k0 {
+                return Err(format!("Inner dim mismatch in concat: {ki} != {k0}"));
+            }
+            q4_parts.push(stream_transcode_matrix_to_hypervram(sh, inf, sl)?);
+            total_m += mi;
+        }
+        let refs: Vec<&Group32Int4Tensor> = q4_parts.iter().collect();
+        let cat = Group32Int4Tensor::concat_rows(&refs, k0);
+        let lin = Self::from_q4(rt, cat, total_m, k0, force_cpu)?;
+        Ok((lin, total_m, k0))
+    }
+
     pub fn vram_bytes(&self) -> usize {
         match self {
             Self::Vram { vram_bytes, .. } => *vram_bytes,
-            Self::CpuRam { .. } => 0,
+            Self::VramSub2Bit { w } => w.vram_bytes,
+            Self::CpuRam { .. } | Self::CpuSub2Bit { .. } | Self::CpuTmacSub2Bit { .. } => 0,
         }
     }
 
     pub fn cpu_ram_bytes(&self) -> usize {
         match self {
-            Self::Vram { .. } => 0,
+            Self::Vram { .. } | Self::VramSub2Bit { .. } => 0,
             Self::CpuRam { q4, .. } => q4.total_bytes(),
+            Self::CpuSub2Bit { mat } => mat.total_bytes(),
+            Self::CpuTmacSub2Bit { tmac } => tmac.total_bytes(),
         }
     }
 
-    /// Hardware-profiled `y = W * x` (`AdaptiveGpuGemvExecutor::run_profiled`) for `bench-tensor`.
+    /// Hardware-profiled `y = W * x` (`AdaptiveGpuGemvExecutor::run_profiled` or `GpuSub2BitExecutor::run_profiled`).
     pub fn forward_profiled(
         &self,
         rt: Option<&mut OpenClLlmRuntime>,
@@ -2290,15 +2412,38 @@ impl TieredLinearInt4 {
                 gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y)?;
                 Ok(hw_ns)
             }
+            Self::VramSub2Bit { w } => {
+                let gpu_rt =
+                    rt.ok_or_else(|| "VRAM Sub2Bit tensor requires OpenClLlmRuntime".to_string())?;
+                gpu_rt.ensure_scratch(w.k, w.m)?;
+                gpu_rt.ensure_gemv_capacity(w.m, w.k)?;
+                gpu_rt.ctx.write_buffer(&gpu_rt.d_x, x)?;
+                let hw_ns =
+                    gpu_rt
+                        .sub2bit_exec
+                        .run_profiled(&gpu_rt.ctx, w, &gpu_rt.d_x, &gpu_rt.d_y)?;
+                gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y)?;
+                Ok(hw_ns)
+            }
             Self::CpuRam { m, k, q4 } => {
                 let t0 = Instant::now();
                 cpu_gemv_int4_avx2(q4, x, *m, *k, y);
                 Ok(t0.elapsed().as_nanos() as u64)
             }
+            Self::CpuSub2Bit { mat } => {
+                let t0 = Instant::now();
+                cpu_gemv_sub2bit_avx2(mat, x, y);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+            Self::CpuTmacSub2Bit { tmac } => {
+                let t0 = Instant::now();
+                cpu_gemv_tmac_lut(tmac, x, y);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
         }
     }
 
-    /// Executes `y = W * x` using `AdaptiveGpuGemvExecutor::enqueue_fast` or `cpu_gemv_int4_avx2`.
+    /// Executes `y = W * x` using `AdaptiveGpuGemvExecutor`, `GpuSub2BitExecutor`, `cpu_gemv_int4_avx2`, or `cpu_gemv_tmac_lut`.
     pub fn forward(
         &self,
         rt: Option<&mut OpenClLlmRuntime>,
@@ -2332,9 +2477,31 @@ impl TieredLinearInt4 {
                 gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y)?;
                 Ok(0)
             }
+            Self::VramSub2Bit { w } => {
+                let gpu_rt =
+                    rt.ok_or_else(|| "VRAM Sub2Bit tensor requires OpenClLlmRuntime".to_string())?;
+                gpu_rt.ensure_scratch(w.k, w.m)?;
+                gpu_rt.ensure_gemv_capacity(w.m, w.k)?;
+                unsafe { gpu_rt.ctx.write_buffer_offset_async(&gpu_rt.d_x, 0, x)? };
+                gpu_rt
+                    .sub2bit_exec
+                    .enqueue_batch_fast(&gpu_rt.ctx, w, &gpu_rt.d_x, 1, &gpu_rt.d_y)?;
+                gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y)?;
+                Ok(0)
+            }
             Self::CpuRam { m, k, q4 } => {
                 let t0 = Instant::now();
                 cpu_gemv_int4_avx2(q4, x, *m, *k, y);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+            Self::CpuSub2Bit { mat } => {
+                let t0 = Instant::now();
+                cpu_gemv_sub2bit_avx2(mat, x, y);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+            Self::CpuTmacSub2Bit { tmac } => {
+                let t0 = Instant::now();
+                cpu_gemv_tmac_lut(tmac, x, y);
                 Ok(t0.elapsed().as_nanos() as u64)
             }
         }
@@ -2363,6 +2530,10 @@ impl TieredLinearInt4 {
             }
             Self::CpuRam { m, k, q4 } => {
                 cpu_gemv_int4_kulisch_i64(q4, &act, *m, *k, y);
+                Ok(())
+            }
+            Self::VramSub2Bit { .. } | Self::CpuSub2Bit { .. } | Self::CpuTmacSub2Bit { .. } => {
+                let _ = self.forward(rt, x, y)?;
                 Ok(())
             }
         }
@@ -2416,7 +2587,10 @@ impl TieredLinearInt4 {
                 }
                 Ok(())
             }
-            Self::CpuRam { .. } => {
+            Self::VramSub2Bit { w } => gpu_rt
+                .sub2bit_exec
+                .enqueue_batch_fast(&gpu_rt.ctx, w, d_in, batch_b, d_out),
+            Self::CpuRam { .. } | Self::CpuSub2Bit { .. } | Self::CpuTmacSub2Bit { .. } => {
                 Err("enqueue_device_batch requires VRAM-resident TieredLinearInt4".to_string())
             }
         }
@@ -2446,9 +2620,31 @@ impl TieredLinearInt4 {
                 gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y_batch)?;
                 Ok(0)
             }
+            Self::VramSub2Bit { w } => {
+                let gpu_rt =
+                    rt.ok_or_else(|| "VRAM Sub2Bit tensor requires OpenClLlmRuntime".to_string())?;
+                gpu_rt.ensure_scratch(batch_b * w.k, batch_b * w.m)?;
+                gpu_rt
+                    .sub2bit_exec
+                    .ensure_capacity(&gpu_rt.ctx, batch_b, w.m, w.k, w.blocks_per_row)?;
+                unsafe { gpu_rt.ctx.write_buffer_offset_async(&gpu_rt.d_x, 0, x_batch)? };
+                self.enqueue_device_batch(gpu_rt, &gpu_rt.d_x, batch_b, &gpu_rt.d_y)?;
+                gpu_rt.ctx.read_buffer(&gpu_rt.d_y, y_batch)?;
+                Ok(0)
+            }
             Self::CpuRam { m, k, q4 } => {
                 let t0 = Instant::now();
                 cpu_gemm_int4_batch_avx2(q4, x_batch, batch_b, *m, *k, y_batch);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+            Self::CpuSub2Bit { mat } => {
+                let t0 = Instant::now();
+                cpu_gemm_sub2bit_batch_avx2(mat, x_batch, batch_b, y_batch);
+                Ok(t0.elapsed().as_nanos() as u64)
+            }
+            Self::CpuTmacSub2Bit { tmac } => {
+                let t0 = Instant::now();
+                cpu_gemm_tmac_batch_lut(tmac, x_batch, batch_b, y_batch);
                 Ok(t0.elapsed().as_nanos() as u64)
             }
         }
@@ -2655,9 +2851,6 @@ pub fn bench_real_gguf_tensor_opencl(
         .ok_or_else(|| "Unknown block geometry".to_string())?;
     let slice_raw_bytes = m * (k / blck_elems) * blck_bytes;
 
-    let w_q4 = stream_transcode_matrix_to_hypervram(gguf, info, 0)?;
-    let int4_bytes = w_q4.total_bytes();
-
     let mut x = vec![0.0f32; k];
     for (i, v) in x.iter_mut().enumerate() {
         *v = (((i * 131 + 17) % 251) as f32 - 125.0) * 0.008;
@@ -2691,7 +2884,8 @@ pub fn bench_real_gguf_tensor_opencl(
 
     if let Some(g) = gpu {
         let mut rt = OpenClLlmRuntime::new(g, m.max(k))?;
-        let lin = TieredLinearInt4::from_q4(Some(&rt), w_q4, m, k, false)?;
+        let lin = TieredLinearInt4::load_from_gguf_native(Some(&rt), gguf, info, 0, false)?;
+        let active_bytes = lin.vram_bytes();
         let _ = lin.forward_profiled(Some(&mut rt), &x, &mut y_out)?;
 
         let mut total_ns = 0u64;
@@ -2710,7 +2904,7 @@ pub fn bench_real_gguf_tensor_opencl(
             k,
             raw_gguf_bytes: slice_raw_bytes,
             fp32_equiv_bytes: m * k * 4,
-            hypervram_int4_bytes: int4_bytes,
+            hypervram_int4_bytes: active_bytes,
             device_name: g.device_name.clone(),
             kernel_ms,
             end_to_end_ms: e2e_ms,
@@ -2718,7 +2912,8 @@ pub fn bench_real_gguf_tensor_opencl(
             cosine_vs_gguf_truth: cosine_similarity(&y_out, &y_ref),
         })
     } else {
-        let lin = TieredLinearInt4::from_q4(None, w_q4, m, k, true)?;
+        let lin = TieredLinearInt4::load_from_gguf_native(None, gguf, info, 0, true)?;
+        let active_bytes = lin.cpu_ram_bytes();
         let _ = lin.forward(None, &x, &mut y_out)?;
         let t0 = Instant::now();
         for _ in 0..iterations {
@@ -2733,7 +2928,7 @@ pub fn bench_real_gguf_tensor_opencl(
             k,
             raw_gguf_bytes: slice_raw_bytes,
             fp32_equiv_bytes: m * k * 4,
-            hypervram_int4_bytes: int4_bytes,
+            hypervram_int4_bytes: active_bytes,
             device_name: "CPU AVX2+FMA3".to_string(),
             kernel_ms: ms,
             end_to_end_ms: ms,
@@ -2782,6 +2977,7 @@ struct GpuExpertSlab3 {
 enum LayerMoEStorage {
     None,
     GpuSlab3(GpuExpertSlab3),
+    GpuSub2BitSlab(GpuSub2BitMoESlab),
     CpuExperts(Vec<(TieredLinearInt4, TieredLinearInt4)>),
 }
 
@@ -3206,18 +3402,21 @@ impl OpenClMoELlm {
             None
         };
 
+        let find_req = |tname: &str| -> Result<(&GgufFile, &GgufTensorInfo), String> {
+            find_tensor_across_shards(shards, tname)
+                .ok_or_else(|| format!("Missing tensor `{tname}`"))
+        };
         let transcode_q4 =
             |tname: &str, slice: usize| -> Result<(Group32Int4Tensor, usize, usize), String> {
-                let (sh, info) = find_tensor_across_shards(shards, tname)
-                    .ok_or_else(|| format!("Missing tensor `{tname}`"))?;
+                let (sh, info) = find_req(tname)?;
                 let (m, k) = info.matrix_m_k().ok_or("Expected 2D/3D tensor")?;
                 let q4 = stream_transcode_matrix_to_hypervram(sh, info, slice)?;
                 Ok((q4, m, k))
             };
         let load_lin =
             |tname: &str, slice: usize, force_cpu: bool| -> Result<TieredLinearInt4, String> {
-                let (q4, m, k) = transcode_q4(tname, slice)?;
-                TieredLinearInt4::from_q4(rt.as_ref(), q4, m, k, force_cpu)
+                let (sh, info) = find_req(tname)?;
+                TieredLinearInt4::load_from_gguf_native(rt.as_ref(), sh, info, slice, force_cpu)
             };
 
         let (engram_acc, engram_shard_idx, ple_proj) = if let Some((sh_idx, eng_info)) = shards
@@ -3277,27 +3476,35 @@ impl OpenClMoELlm {
                 _ => None,
             };
 
-            let (wq_q4, mq, kq) = transcode_q4(&format!("blk.{l}.attn_q.weight"), 0)?;
-            let (wk_q4, mk, _) = transcode_q4(&format!("blk.{l}.attn_k.weight"), 0)?;
-            let (wv_q4, mv, _) = transcode_q4(&format!("blk.{l}.attn_v.weight"), 0)?;
+            let (q_sh, q_info) = find_req(&format!("blk.{l}.attn_q.weight"))?;
+            let (mq, _) = q_info.matrix_m_k().ok_or("Expected 2D attn_q")?;
+            let (k_sh, k_info) = find_req(&format!("blk.{l}.attn_k.weight"))?;
+            let (v_sh, v_info) = find_req(&format!("blk.{l}.attn_v.weight"))?;
 
-            let (q_gate_mode, qkv_q4, qkv_m) = if find_tensor_across_shards(
-                shards,
-                &format!("blk.{l}.attn_gate.weight"),
-            )
-            .is_some()
+            let (q_gate_mode, w_qkv) = if let Some((g_sh, g_info)) =
+                find_tensor_across_shards(shards, &format!("blk.{l}.attn_gate.weight"))
             {
-                let (wg_q4, mg, _) = transcode_q4(&format!("blk.{l}.attn_gate.weight"), 0)?;
-                let cat = Group32Int4Tensor::concat_rows(&[&wq_q4, &wg_q4, &wk_q4, &wv_q4], kq);
-                (1u32, cat, mq + mg + mk + mv)
+                let (lin, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                    rt.as_ref(),
+                    &[(q_sh, q_info, 0), (g_sh, g_info, 0), (k_sh, k_info, 0), (v_sh, v_info, 0)],
+                    false,
+                )?;
+                (1u32, lin)
             } else if mq == 2 * q_dim {
-                let cat = Group32Int4Tensor::concat_rows(&[&wq_q4, &wk_q4, &wv_q4], kq);
-                (2u32, cat, mq + mk + mv)
+                let (lin, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                    rt.as_ref(),
+                    &[(q_sh, q_info, 0), (k_sh, k_info, 0), (v_sh, v_info, 0)],
+                    false,
+                )?;
+                (2u32, lin)
             } else {
-                let cat = Group32Int4Tensor::concat_rows(&[&wq_q4, &wk_q4, &wv_q4], kq);
-                (0u32, cat, mq + mk + mv)
+                let (lin, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                    rt.as_ref(),
+                    &[(q_sh, q_info, 0), (k_sh, k_info, 0), (v_sh, v_info, 0)],
+                    false,
+                )?;
+                (0u32, lin)
             };
-            let w_qkv = TieredLinearInt4::from_q4(rt.as_ref(), qkv_q4, qkv_m, kq, false)?;
 
             let wo = load_lin(&format!("blk.{l}.attn_output.weight"), 0, false)?;
             let ffn_norm = read_f32_tensor_shards(shards, &format!("blk.{l}.ffn_norm.weight"))?;
@@ -3337,63 +3544,98 @@ impl OpenClMoELlm {
                 };
 
                 if moe_on_cpu {
+                    let (ge_sh, ge_info) = find_req(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+                    let (ue_sh, ue_info) = find_req(&format!("blk.{l}.ffn_up_exps.weight"))?;
+                    let (de_sh, de_info) = find_req(&format!("blk.{l}.ffn_down_exps.weight"))?;
                     let mut experts = Vec::with_capacity(cfg.n_experts);
                     for e in 0..cfg.n_experts {
-                        let (wg_q4, mg, kg) =
-                            transcode_q4(&format!("blk.{l}.ffn_gate_exps.weight"), e)?;
-                        let (wu_q4, mu, _) =
-                            transcode_q4(&format!("blk.{l}.ffn_up_exps.weight"), e)?;
-                        let gu_q4 = Group32Int4Tensor::concat_rows(&[&wg_q4, &wu_q4], kg);
-                        let w_gu = TieredLinearInt4::from_q4(None, gu_q4, mg + mu, kg, true)?;
-                        let (wd_q4, md, kd) =
-                            transcode_q4(&format!("blk.{l}.ffn_down_exps.weight"), e)?;
-                        let wd = TieredLinearInt4::from_q4(None, wd_q4, md, kd, true)?;
+                        let (w_gu, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                            None,
+                            &[(ge_sh, ge_info, e), (ue_sh, ue_info, e)],
+                            true,
+                        )?;
+                        let wd =
+                            TieredLinearInt4::load_from_gguf_native(None, de_sh, de_info, e, true)?;
                         experts.push((w_gu, wd));
                     }
                     (rw, d_rw, d_ig_rw, LayerMoEStorage::CpuExperts(experts))
                 } else {
-                    let mut gu_list = Vec::with_capacity(cfg.n_experts);
-                    let mut dn_list = Vec::with_capacity(cfg.n_experts);
-                    for e in 0..cfg.n_experts {
-                        let (wg_q4, _, kg) =
-                            transcode_q4(&format!("blk.{l}.ffn_gate_exps.weight"), e)?;
-                        let (wu_q4, _, _) =
-                            transcode_q4(&format!("blk.{l}.ffn_up_exps.weight"), e)?;
-                        gu_list.push(Group32Int4Tensor::concat_rows(&[&wg_q4, &wu_q4], kg));
-                        let (wd_q4, _, _) =
-                            transcode_q4(&format!("blk.{l}.ffn_down_exps.weight"), e)?;
-                        dn_list.push(wd_q4);
-                    }
+                    let (ge_sh, ge_info) = find_req(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+                    let (ue_sh, ue_info) = find_req(&format!("blk.{l}.ffn_up_exps.weight"))?;
+                    let (de_sh, de_info) = find_req(&format!("blk.{l}.ffn_down_exps.weight"))?;
                     let target_rt = if moe_on_igpu {
                         igpu_rt.as_ref().unwrap()
                     } else {
                         rt.as_ref().unwrap()
                     };
-                    let slab = build_gpu_expert_slab3(
-                        target_rt,
-                        moe_on_igpu,
-                        &gu_list,
-                        &dn_list,
-                        cfg.ffn_dim,
-                        cfg.d_model,
-                    )?;
-                    (rw, d_rw, d_ig_rw, LayerMoEStorage::GpuSlab3(slab))
+                    let ge_s2b = Sub2BitKind::from_ggml_type(ge_info.ggml_type);
+                    let use_native_s2b_slab = ge_s2b.is_some()
+                        && Sub2BitKind::from_ggml_type(ue_info.ggml_type) == ge_s2b
+                        && Sub2BitKind::from_ggml_type(de_info.ggml_type) == ge_s2b
+                        && cfg.d_model >= 128
+                        && cfg.d_model % 128 == 0
+                        && cfg.ffn_dim >= 128
+                        && cfg.ffn_dim % 128 == 0;
+
+                    if use_native_s2b_slab {
+                        let mut gu_list = Vec::with_capacity(cfg.n_experts);
+                        let mut dn_list = Vec::with_capacity(cfg.n_experts);
+                        for e in 0..cfg.n_experts {
+                            let wg = CoalescedSub2BitTensor::stream_from_gguf(ge_sh, ge_info, e)?;
+                            let wu = CoalescedSub2BitTensor::stream_from_gguf(ue_sh, ue_info, e)?;
+                            gu_list.push(CoalescedSub2BitTensor::concat_rows(&[&wg, &wu])?);
+                            dn_list.push(CoalescedSub2BitTensor::stream_from_gguf(
+                                de_sh, de_info, e,
+                            )?);
+                        }
+                        let slab = GpuSub2BitMoESlab::upload(
+                            &target_rt.ctx,
+                            moe_on_igpu,
+                            &gu_list,
+                            &dn_list,
+                            cfg.ffn_dim,
+                            cfg.d_model,
+                        )?;
+                        (rw, d_rw, d_ig_rw, LayerMoEStorage::GpuSub2BitSlab(slab))
+                    } else {
+                        let mut gu_list = Vec::with_capacity(cfg.n_experts);
+                        let mut dn_list = Vec::with_capacity(cfg.n_experts);
+                        for e in 0..cfg.n_experts {
+                            let (wg_q4, _, kg) =
+                                transcode_q4(&format!("blk.{l}.ffn_gate_exps.weight"), e)?;
+                            let (wu_q4, _, _) =
+                                transcode_q4(&format!("blk.{l}.ffn_up_exps.weight"), e)?;
+                            gu_list.push(Group32Int4Tensor::concat_rows(&[&wg_q4, &wu_q4], kg));
+                            let (wd_q4, _, _) =
+                                transcode_q4(&format!("blk.{l}.ffn_down_exps.weight"), e)?;
+                            dn_list.push(wd_q4);
+                        }
+                        let slab = build_gpu_expert_slab3(
+                            target_rt,
+                            moe_on_igpu,
+                            &gu_list,
+                            &dn_list,
+                            cfg.ffn_dim,
+                            cfg.d_model,
+                        )?;
+                        (rw, d_rw, d_ig_rw, LayerMoEStorage::GpuSlab3(slab))
+                    }
                 }
             } else {
                 (Vec::new(), None, None, LayerMoEStorage::None)
             };
 
             // Optional Shared Expert (`_shexp`) OR Dense FFN (`ffn_gate/up/down`)
-            let dense_or_shexp = if find_tensor_across_shards(
-                shards,
-                &format!("blk.{l}.ffn_gate_shexp.weight"),
-            )
-            .is_some()
+            let dense_or_shexp = if let Some((gs_sh, gs_info)) =
+                find_tensor_across_shards(shards, &format!("blk.{l}.ffn_gate_shexp.weight"))
             {
-                let (wg, mg, kg) = transcode_q4(&format!("blk.{l}.ffn_gate_shexp.weight"), 0)?;
-                let (wu, mu, _) = transcode_q4(&format!("blk.{l}.ffn_up_shexp.weight"), 0)?;
-                let gu = Group32Int4Tensor::concat_rows(&[&wg, &wu], kg);
-                let w_gate_up = TieredLinearInt4::from_q4(rt.as_ref(), gu, mg + mu, kg, false)?;
+                let (mg, _) = gs_info.matrix_m_k().ok_or("Expected 2D ffn_gate_shexp")?;
+                let (us_sh, us_info) = find_req(&format!("blk.{l}.ffn_up_shexp.weight"))?;
+                let (w_gate_up, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                    rt.as_ref(),
+                    &[(gs_sh, gs_info, 0), (us_sh, us_info, 0)],
+                    false,
+                )?;
                 let w_down = load_lin(&format!("blk.{l}.ffn_down_shexp.weight"), 0, false)?;
                 let gate_inp_w = if find_tensor_across_shards(
                     shards,
@@ -3421,12 +3663,16 @@ impl OpenClMoELlm {
                     gate_inp_w,
                     d_gate_inp_w,
                 })
-            } else if find_tensor_across_shards(shards, &format!("blk.{l}.ffn_gate.weight")).is_some()
+            } else if let Some((gf_sh, gf_info)) =
+                find_tensor_across_shards(shards, &format!("blk.{l}.ffn_gate.weight"))
             {
-                let (wg, mg, kg) = transcode_q4(&format!("blk.{l}.ffn_gate.weight"), 0)?;
-                let (wu, mu, _) = transcode_q4(&format!("blk.{l}.ffn_up.weight"), 0)?;
-                let gu = Group32Int4Tensor::concat_rows(&[&wg, &wu], kg);
-                let w_gate_up = TieredLinearInt4::from_q4(rt.as_ref(), gu, mg + mu, kg, false)?;
+                let (mg, _) = gf_info.matrix_m_k().ok_or("Expected 2D ffn_gate")?;
+                let (uf_sh, uf_info) = find_req(&format!("blk.{l}.ffn_up.weight"))?;
+                let (w_gate_up, _, _) = TieredLinearInt4::concat_gguf_slices_native(
+                    rt.as_ref(),
+                    &[(gf_sh, gf_info, 0), (uf_sh, uf_info, 0)],
+                    false,
+                )?;
                 let w_down = load_lin(&format!("blk.{l}.ffn_down.weight"), 0, false)?;
                 Some(SharedOrDenseFfn {
                     ffn_dim: mg,
@@ -3566,8 +3812,10 @@ impl OpenClMoELlm {
     pub fn gpu_expert_cl_mem_count(&self) -> usize {
         let mut cnt = 0usize;
         for b in &self.blocks {
-            if matches!(b.moe, LayerMoEStorage::GpuSlab3(_)) {
-                cnt += 3;
+            match b.moe {
+                LayerMoEStorage::GpuSlab3(_) => cnt += 3,
+                LayerMoEStorage::GpuSub2BitSlab(_) => cnt += 2,
+                _ => {}
             }
         }
         cnt
@@ -3607,6 +3855,9 @@ impl OpenClMoELlm {
             match &b.moe {
                 LayerMoEStorage::None => {}
                 LayerMoEStorage::GpuSlab3(slab) => {
+                    vram += slab.vram_bytes;
+                }
+                LayerMoEStorage::GpuSub2BitSlab(slab) => {
                     vram += slab.vram_bytes;
                 }
                 LayerMoEStorage::CpuExperts(exps) => {
@@ -3749,6 +4000,453 @@ impl OpenClMoELlm {
         }
 
         let (vram_b, cram_b) = self.memory_footprint_bytes();
+        Ok(GenerationReport {
+            device_name: self.device_label.clone(),
+            vram_weights_bytes: vram_b,
+            cpu_moe_ram_bytes: cram_b,
+            prompt_tokens: prompt_tokens.to_vec(),
+            generated_tokens: generated,
+            prefill_tok_per_sec: (prompt_tokens.len() as f64) / prefill_s,
+            decode_tok_per_sec: (gen_len.max(1) as f64) / decode_s,
+            last_logits: final_logits,
+            engram_cache_hits: total_eng_hits,
+            engram_io_syscalls: total_eng_ios,
+            speculative_accepted_drafts: 0,
+            speculative_verify_steps: gen_len,
+        })
+    }
+
+    /// Creates a 3-Tier [`RadixCowKvCache`] (`VRAM <-> VirtualRamPool Exact CoW <-> FlashStream 2 MiB LeaFTL .fls`)
+    /// matched to this model's layer and GQA KV-head geometry.
+    pub fn new_radix_cow_kv_cache(
+        &self,
+        block_tokens: usize,
+        max_vram_blocks: usize,
+    ) -> Result<RadixCowKvCache, String> {
+        let geom = KvBlockGeometry::new(
+            self.cfg.n_layers,
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+            block_tokens,
+        )?;
+        Ok(RadixCowKvCache::new(geom, max_vram_blocks))
+    }
+
+    fn extract_kv_block_into(
+        &self,
+        cache: &RadixCowKvCache,
+        block_start_pos: usize,
+        out_words: &mut [u32],
+        keep_vram_buf: bool,
+    ) -> Result<Option<ClBuffer<u32>>, String> {
+        let g = &cache.geom;
+        assert_eq!(out_words.len(), g.total_block_words);
+
+        if self.rt.is_some() && !self.deterministic_kulisch_mode {
+            let gpu_rt = self.rt.as_ref().unwrap();
+            let d_blk = cache.alloc_vram_block_buf(&gpu_rt.ctx)?;
+            let global_x = g.head_stride_words.div_ceil(128) * 128;
+            let kex = &gpu_rt.radix_kv_mover.k_extract;
+
+            for l in 0..self.cfg.n_layers {
+                let vkv = self.kv_layers[l].vram.as_ref().unwrap();
+                let kv_cap = self.kv_layers[l].cap;
+                kex.set_arg_buffer(0, &vkv.d_kq4)?;
+                kex.set_arg_buffer(1, &vkv.d_km)?;
+                kex.set_arg_buffer(2, &vkv.d_ks)?;
+                kex.set_arg_buffer(3, &vkv.d_vq4)?;
+                kex.set_arg_buffer(4, &vkv.d_vm)?;
+                kex.set_arg_buffer(5, &vkv.d_vs)?;
+                kex.set_arg_buffer(6, &d_blk)?;
+                kex.set_arg_val(7, kv_cap as u32)?;
+                kex.set_arg_val(8, block_start_pos as u32)?;
+                kex.set_arg_val(9, g.block_tokens as u32)?;
+                kex.set_arg_val(10, g.gpt as u32)?;
+                kex.set_arg_val(11, g.upt as u32)?;
+                kex.set_arg_val(12, (l * g.layer_stride_words) as u32)?;
+                gpu_rt
+                    .ctx
+                    .enqueue_2d_fast(kex, [global_x, g.n_kv_heads], [128, 1])?;
+            }
+            gpu_rt.ctx.read_buffer(&d_blk, out_words)?;
+            return Ok(if keep_vram_buf { Some(d_blk) } else { None });
+        }
+
+        let q4_w = g.q4_words_per_head;
+        let m_w = g.meta_words_per_head;
+        let sp_w = g.sp_words_per_head;
+        let hs = g.head_stride_words;
+
+        for l in 0..self.cfg.n_layers {
+            let kvl = &self.kv_layers[l];
+            let kv_cap = kvl.cap;
+            let l_base = l * g.layer_stride_words;
+            for kv_h in 0..g.n_kv_heads {
+                let tok0 = kv_h * kv_cap + block_start_pos;
+                let dst = &mut out_words[l_base + kv_h * hs..l_base + (kv_h + 1) * hs];
+                dst[..q4_w].copy_from_slice(&kvl.k_q4[tok0 * g.upt..tok0 * g.upt + q4_w]);
+                dst[q4_w..2 * q4_w]
+                    .copy_from_slice(&kvl.v_q4[tok0 * g.upt..tok0 * g.upt + q4_w]);
+                let m0 = (tok0 * g.gpt) >> 1;
+                dst[2 * q4_w..2 * q4_w + m_w].copy_from_slice(&kvl.k_meta[m0..m0 + m_w]);
+                dst[2 * q4_w + m_w..2 * q4_w + 2 * m_w]
+                    .copy_from_slice(&kvl.v_meta[m0..m0 + m_w]);
+                let ks_off = 2 * q4_w + 2 * m_w;
+                for i in 0..sp_w {
+                    dst[ks_off + i] = kvl.k_super[tok0 * 2 + i].to_bits();
+                    dst[ks_off + sp_w + i] = kvl.v_super[tok0 * 2 + i].to_bits();
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn inject_kv_block_from_cache(
+        &mut self,
+        cache: &mut RadixCowKvCache,
+        node_id: usize,
+        block_start_pos: usize,
+        scratch_words: &mut [u32],
+    ) -> Result<(), String> {
+        let g = cache.geom;
+        let needed_end = block_start_pos + g.block_tokens;
+
+        if self.rt.is_some() && !self.deterministic_kulisch_mode {
+            for l in 0..self.cfg.n_layers {
+                self.kv_layers[l].ensure_capacity(self.rt.as_ref(), block_start_pos, needed_end)?;
+            }
+            let global_x = g.head_stride_words.div_ceil(128) * 128;
+
+            if let Some(d_vram_blk) = cache.node_vram_buf(node_id) {
+                let gpu_rt = self.rt.as_ref().unwrap();
+                let kin = &gpu_rt.radix_kv_mover.k_inject;
+                for l in 0..self.cfg.n_layers {
+                    let vkv = self.kv_layers[l].vram.as_ref().unwrap();
+                    let kv_cap = self.kv_layers[l].cap;
+                    kin.set_arg_buffer(0, d_vram_blk)?;
+                    kin.set_arg_buffer(1, &vkv.d_kq4)?;
+                    kin.set_arg_buffer(2, &vkv.d_km)?;
+                    kin.set_arg_buffer(3, &vkv.d_ks)?;
+                    kin.set_arg_buffer(4, &vkv.d_vq4)?;
+                    kin.set_arg_buffer(5, &vkv.d_vm)?;
+                    kin.set_arg_buffer(6, &vkv.d_vs)?;
+                    kin.set_arg_val(7, kv_cap as u32)?;
+                    kin.set_arg_val(8, block_start_pos as u32)?;
+                    kin.set_arg_val(9, g.block_tokens as u32)?;
+                    kin.set_arg_val(10, g.gpt as u32)?;
+                    kin.set_arg_val(11, g.upt as u32)?;
+                    kin.set_arg_val(12, (l * g.layer_stride_words) as u32)?;
+                    gpu_rt
+                        .ctx
+                        .enqueue_2d_fast(kin, [global_x, g.n_kv_heads], [128, 1])?;
+                }
+                return Ok(());
+            }
+
+            let _ = cache.load_words_from_pool_or_fls(node_id, scratch_words)?;
+            let d_blk = {
+                let gpu_rt = self.rt.as_ref().unwrap();
+                let uploaded = gpu_rt.ctx.upload_slice(CL_MEM_READ_WRITE, scratch_words)?;
+                let kin = &gpu_rt.radix_kv_mover.k_inject;
+                for l in 0..self.cfg.n_layers {
+                    let vkv = self.kv_layers[l].vram.as_ref().unwrap();
+                    let kv_cap = self.kv_layers[l].cap;
+                    kin.set_arg_buffer(0, &uploaded)?;
+                    kin.set_arg_buffer(1, &vkv.d_kq4)?;
+                    kin.set_arg_buffer(2, &vkv.d_km)?;
+                    kin.set_arg_buffer(3, &vkv.d_ks)?;
+                    kin.set_arg_buffer(4, &vkv.d_vq4)?;
+                    kin.set_arg_buffer(5, &vkv.d_vm)?;
+                    kin.set_arg_buffer(6, &vkv.d_vs)?;
+                    kin.set_arg_val(7, kv_cap as u32)?;
+                    kin.set_arg_val(8, block_start_pos as u32)?;
+                    kin.set_arg_val(9, g.block_tokens as u32)?;
+                    kin.set_arg_val(10, g.gpt as u32)?;
+                    kin.set_arg_val(11, g.upt as u32)?;
+                    kin.set_arg_val(12, (l * g.layer_stride_words) as u32)?;
+                    gpu_rt
+                        .ctx
+                        .enqueue_2d_fast(kin, [global_x, g.n_kv_heads], [128, 1])?;
+                }
+                uploaded
+            };
+            if cache.max_vram_blocks > 0 {
+                cache.promote_vram_buf(node_id, d_blk);
+            }
+            return Ok(());
+        }
+
+        // CPU / Deterministic Host KV Injection
+        let _ = cache.load_words_from_pool_or_fls(node_id, scratch_words)?;
+        let q4_w = g.q4_words_per_head;
+        let m_w = g.meta_words_per_head;
+        let sp_w = g.sp_words_per_head;
+        let hs = g.head_stride_words;
+
+        for l in 0..self.cfg.n_layers {
+            {
+                let cap = self.kv_layers[l].cap;
+                let slots = self.cfg.n_kv_heads * cap;
+                let upt = self.kv_layers[l].u32_per_tok;
+                let gpt = self.kv_layers[l].groups_per_tok;
+                if self.kv_layers[l].k_q4.len() < slots * upt {
+                    self.kv_layers[l].k_q4.resize(slots * upt, 0);
+                    self.kv_layers[l].v_q4.resize(slots * upt, 0);
+                    self.kv_layers[l].k_meta.resize((slots * gpt).div_ceil(2), 0);
+                    self.kv_layers[l].v_meta.resize((slots * gpt).div_ceil(2), 0);
+                    self.kv_layers[l].k_super.resize(slots * 2, 0.0);
+                    self.kv_layers[l].v_super.resize(slots * 2, 0.0);
+                }
+            }
+            self.kv_layers[l].ensure_capacity(None, block_start_pos, needed_end)?;
+            let kvl = &mut self.kv_layers[l];
+            let kv_cap = kvl.cap;
+            let l_base = l * g.layer_stride_words;
+            for kv_h in 0..g.n_kv_heads {
+                let tok0 = kv_h * kv_cap + block_start_pos;
+                let src = &scratch_words[l_base + kv_h * hs..l_base + (kv_h + 1) * hs];
+                kvl.k_q4[tok0 * g.upt..tok0 * g.upt + q4_w].copy_from_slice(&src[..q4_w]);
+                kvl.v_q4[tok0 * g.upt..tok0 * g.upt + q4_w]
+                    .copy_from_slice(&src[q4_w..2 * q4_w]);
+                let m0 = (tok0 * g.gpt) >> 1;
+                kvl.k_meta[m0..m0 + m_w].copy_from_slice(&src[2 * q4_w..2 * q4_w + m_w]);
+                kvl.v_meta[m0..m0 + m_w]
+                    .copy_from_slice(&src[2 * q4_w + m_w..2 * q4_w + 2 * m_w]);
+                let ks_off = 2 * q4_w + 2 * m_w;
+                for i in 0..sp_w {
+                    kvl.k_super[tok0 * 2 + i] = f32::from_bits(src[ks_off + i]);
+                    kvl.v_super[tok0 * 2 + i] = f32::from_bits(src[ks_off + sp_w + i]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs Multi-Turn / Agentic / RAG greedy generation accelerated by the 3-Tier [`RadixCowKvCache`],
+    /// producing **100.000% identical greedy tokens** to uncached [`Self::generate_greedy`]!
+    pub fn generate_greedy_with_radix_cache(
+        &mut self,
+        cache: &mut RadixCowKvCache,
+        gguf: &GgufFile,
+        prompt_tokens: &[u32],
+        gen_len: usize,
+    ) -> Result<GenerationReport, String> {
+        self.generate_greedy_with_radix_cache_shards(
+            cache,
+            core::slice::from_ref(gguf),
+            prompt_tokens,
+            gen_len,
+        )
+    }
+
+    pub fn generate_greedy_with_radix_cache_shards(
+        &mut self,
+        cache: &mut RadixCowKvCache,
+        shards: &[GgufFile],
+        prompt_tokens: &[u32],
+        gen_len: usize,
+    ) -> Result<GenerationReport, String> {
+        assert!(!prompt_tokens.is_empty());
+        if cache.geom.n_layers != self.cfg.n_layers
+            || cache.geom.n_kv_heads != self.cfg.n_kv_heads
+            || cache.geom.head_dim != self.cfg.head_dim
+        {
+            return Err("RadixCowKvCache geometry does not match OpenClMoELlm".to_string());
+        }
+
+        self.reset_kv_cache();
+        let eng_gguf = self.resolve_engram_shard(shards);
+        let bt = cache.geom.block_tokens;
+        let full_blocks = prompt_tokens.len() / bt;
+
+        let mut total_eng_hits = 0usize;
+        let mut total_eng_ios = 0usize;
+
+        let t_prefill = Instant::now();
+        cache.stats.total_block_lookups += full_blocks;
+        let (mut matched_nodes, mut matched_len) = cache.match_prefix_nodes(prompt_tokens);
+
+        // Exact 100% block-aligned prompt hit with cached terminal logits (`0` forward tokens computed!)
+        if matched_len == prompt_tokens.len() {
+            if let Some(&last_nid) = matched_nodes.last() {
+                if let Some(term_logits) = cache.node_terminal_logits(last_nid).map(|s| s.to_vec())
+                {
+                    if gen_len == 0 {
+                        let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
+                        let (vram_b, cram_b) = self.memory_footprint_bytes();
+                        return Ok(GenerationReport {
+                            device_name: self.device_label.clone(),
+                            vram_weights_bytes: vram_b,
+                            cpu_moe_ram_bytes: cram_b,
+                            prompt_tokens: prompt_tokens.to_vec(),
+                            generated_tokens: Vec::new(),
+                            prefill_tok_per_sec: (prompt_tokens.len() as f64) / prefill_s,
+                            decode_tok_per_sec: 0.0,
+                            last_logits: term_logits,
+                            engram_cache_hits: 0,
+                            engram_io_syscalls: 0,
+                            speculative_accepted_drafts: 0,
+                            speculative_verify_steps: 0,
+                        });
+                    }
+
+                    let mut scratch_words = vec![0u32; cache.geom.total_block_words];
+                    for (b_idx, &nid) in matched_nodes.iter().enumerate() {
+                        self.inject_kv_block_from_cache(cache, nid, b_idx * bt, &mut scratch_words)?;
+                    }
+                    self.token_history.extend_from_slice(prompt_tokens);
+                    let mut next_tok = argmax(&term_logits) as u32;
+                    let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
+
+                    let mut generated = Vec::with_capacity(gen_len);
+                    let mut final_logits = Vec::new();
+                    let t_dec = Instant::now();
+                    for step in 0..gen_len {
+                        generated.push(next_tok);
+                        if step + 1 < gen_len {
+                            next_tok = self.forward_tokens_argmax_only(
+                                eng_gguf,
+                                core::slice::from_ref(&next_tok),
+                                None,
+                                &mut total_eng_hits,
+                                &mut total_eng_ios,
+                            )?;
+                        } else {
+                            final_logits = self.forward_tokens_batch(
+                                eng_gguf,
+                                core::slice::from_ref(&next_tok),
+                                None,
+                                false,
+                                &mut total_eng_hits,
+                                &mut total_eng_ios,
+                            )?;
+                        }
+                    }
+                    let decode_s = t_dec.elapsed().as_secs_f64().max(1e-9);
+                    let (vram_b, cram_b) = self.memory_footprint_bytes();
+                    return Ok(GenerationReport {
+                        device_name: self.device_label.clone(),
+                        vram_weights_bytes: vram_b,
+                        cpu_moe_ram_bytes: cram_b,
+                        prompt_tokens: prompt_tokens.to_vec(),
+                        generated_tokens: generated,
+                        prefill_tok_per_sec: (prompt_tokens.len() as f64) / prefill_s,
+                        decode_tok_per_sec: (gen_len.max(1) as f64) / decode_s,
+                        last_logits: final_logits,
+                        engram_cache_hits: total_eng_hits,
+                        engram_io_syscalls: total_eng_ios,
+                        speculative_accepted_drafts: 0,
+                        speculative_verify_steps: gen_len,
+                    });
+                }
+            }
+        }
+
+        // Preserve exact 4-token tiled prefill kernel alignment (`b_suffix >= 2`, `matched_len % 4 == 0`)
+        // when `rem <= 1` so GPU `flash_prefill_tiled` and CPU `gemm_batch` produce 0.00000000 ULP drift!
+        if prompt_tokens.len() - matched_len <= 1 && !matched_nodes.is_empty() {
+            matched_nodes.pop();
+            matched_len = matched_nodes.len() * bt;
+        }
+
+        let mut scratch_words = vec![0u32; cache.geom.total_block_words];
+        for (b_idx, &nid) in matched_nodes.iter().enumerate() {
+            self.inject_kv_block_from_cache(cache, nid, b_idx * bt, &mut scratch_words)?;
+        }
+        if matched_len > 0 {
+            self.token_history
+                .extend_from_slice(&prompt_tokens[..matched_len]);
+        }
+
+        let suffix = &prompt_tokens[matched_len..];
+        let need_term_logits = gen_len == 0 || (full_blocks > matched_nodes.len() && full_blocks * bt == prompt_tokens.len());
+
+        let (prefill_logits, mut next_tok) = if need_term_logits {
+            let lg = self.forward_tokens_batch(
+                eng_gguf,
+                suffix,
+                None,
+                false,
+                &mut total_eng_hits,
+                &mut total_eng_ios,
+            )?;
+            let nt = argmax(&lg) as u32;
+            (lg, nt)
+        } else {
+            let nt = self.forward_tokens_argmax_only(
+                eng_gguf,
+                suffix,
+                None,
+                &mut total_eng_hits,
+                &mut total_eng_ios,
+            )?;
+            (Vec::new(), nt)
+        };
+        let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
+
+        // Commit any newly computed full prefix blocks into the 3-tier RadixCowKvCache
+        let mut parent_nid = matched_nodes.last().copied().unwrap_or(0);
+        let keep_vram = cache.max_vram_blocks > 0;
+        for b_idx in matched_nodes.len()..full_blocks {
+            let blk_toks = &prompt_tokens[b_idx * bt..(b_idx + 1) * bt];
+            let nid = cache.get_or_create_child_node(parent_nid, blk_toks);
+            let vram_opt =
+                self.extract_kv_block_into(cache, b_idx * bt, &mut scratch_words, keep_vram)?;
+            let term_opt = if (b_idx + 1) * bt == prompt_tokens.len() && !prefill_logits.is_empty()
+            {
+                Some(prefill_logits.clone())
+            } else {
+                None
+            };
+            cache.commit_node_payload(nid, &scratch_words, vram_opt, term_opt);
+            parent_nid = nid;
+        }
+
+        if gen_len == 0 {
+            let (vram_b, cram_b) = self.memory_footprint_bytes();
+            return Ok(GenerationReport {
+                device_name: self.device_label.clone(),
+                vram_weights_bytes: vram_b,
+                cpu_moe_ram_bytes: cram_b,
+                prompt_tokens: prompt_tokens.to_vec(),
+                generated_tokens: Vec::new(),
+                prefill_tok_per_sec: (prompt_tokens.len() as f64) / prefill_s,
+                decode_tok_per_sec: 0.0,
+                last_logits: prefill_logits,
+                engram_cache_hits: total_eng_hits,
+                engram_io_syscalls: total_eng_ios,
+                speculative_accepted_drafts: 0,
+                speculative_verify_steps: 0,
+            });
+        }
+
+        let mut generated = Vec::with_capacity(gen_len);
+        let mut final_logits = Vec::new();
+        let t_dec = Instant::now();
+        for step in 0..gen_len {
+            generated.push(next_tok);
+            if step + 1 < gen_len {
+                next_tok = self.forward_tokens_argmax_only(
+                    eng_gguf,
+                    core::slice::from_ref(&next_tok),
+                    None,
+                    &mut total_eng_hits,
+                    &mut total_eng_ios,
+                )?;
+            } else {
+                final_logits = self.forward_tokens_batch(
+                    eng_gguf,
+                    core::slice::from_ref(&next_tok),
+                    None,
+                    false,
+                    &mut total_eng_hits,
+                    &mut total_eng_ios,
+                )?;
+            }
+        }
+        let decode_s = t_dec.elapsed().as_secs_f64().max(1e-9);
+        let (vram_b, cram_b) = self.memory_footprint_bytes();
+
         Ok(GenerationReport {
             device_name: self.device_label.clone(),
             vram_weights_bytes: vram_b,
@@ -4486,6 +5184,123 @@ impl OpenClMoELlm {
                         128,
                     )?;
                 }
+                LayerMoEStorage::GpuSub2BitSlab(slab) if !slab.on_igpu => {
+                    let gpu_rt = self.rt.as_ref().unwrap();
+                    let d_rw = self.blocks[l].d_router_w.as_ref().unwrap();
+                    let total_slots = b_len * n_used;
+
+                    let kr = &gpu_rt.k_moe_router_topk;
+                    kr.set_arg_buffer(0, &gpu_rt.d_norm)?;
+                    kr.set_arg_buffer(1, d_rw)?;
+                    kr.set_arg_buffer(2, &gpu_rt.d_moe_ids)?;
+                    kr.set_arg_buffer(3, &gpu_rt.d_moe_weights)?;
+                    kr.set_arg_val(4, d as u32)?;
+                    kr.set_arg_val(5, n_exp as u32)?;
+                    kr.set_arg_val(6, n_used as u32)?;
+                    gpu_rt.ctx.enqueue_1d_fast(kr, b_len * 128, 128)?;
+
+                    gpu_rt.sub2bit_exec.enqueue_moe_routed_fast(
+                        &gpu_rt.ctx,
+                        slab,
+                        &gpu_rt.d_norm,
+                        &gpu_rt.d_moe_ids,
+                        &gpu_rt.d_moe_weights,
+                        &gpu_rt.d_moe_swiglu,
+                        &gpu_rt.d_moe_down,
+                        total_slots,
+                        n_used,
+                        gate_thresh,
+                    )?;
+
+                    let kgr = &gpu_rt.k_moe_gather_reduce;
+                    kgr.set_arg_buffer(0, &gpu_rt.d_h)?;
+                    kgr.set_arg_buffer(1, &gpu_rt.d_moe_down)?;
+                    kgr.set_arg_val(2, d as u32)?;
+                    kgr.set_arg_val(3, b_len as u32)?;
+                    kgr.set_arg_val(4, n_used as u32)?;
+                    kgr.set_arg_val(5, 1u32)?;
+                    gpu_rt.ctx.enqueue_1d_fast(
+                        kgr,
+                        (b_len * d).div_ceil(128) * 128,
+                        128,
+                    )?;
+                }
+                LayerMoEStorage::GpuSub2BitSlab(slab) => {
+                    self.scratch.norm.resize(b_len * d, 0.0);
+                    self.scratch.moe_sum.resize(b_len * d, 0.0);
+                    {
+                        let gpu_rt = self.rt.as_ref().unwrap();
+                        gpu_rt
+                            .ctx
+                            .read_buffer(&gpu_rt.d_norm, &mut self.scratch.norm[..b_len * d])?;
+                    }
+                    self.last_gpu_blocking_readbacks += 1;
+                    self.last_gpu_readback_bytes += b_len * d * 4;
+
+                    {
+                        let ig_rt = self.igpu_rt.as_ref().unwrap();
+                        let d_ig_rw = self.blocks[l].d_igpu_router_w.as_ref().unwrap();
+                        let total_slots = b_len * n_used;
+
+                        ig_rt
+                            .ctx
+                            .write_buffer(&ig_rt.d_norm, &self.scratch.norm[..b_len * d])?;
+                        let kr = &ig_rt.k_moe_router_topk;
+                        kr.set_arg_buffer(0, &ig_rt.d_norm)?;
+                        kr.set_arg_buffer(1, d_ig_rw)?;
+                        kr.set_arg_buffer(2, &ig_rt.d_moe_ids)?;
+                        kr.set_arg_buffer(3, &ig_rt.d_moe_weights)?;
+                        kr.set_arg_val(4, d as u32)?;
+                        kr.set_arg_val(5, n_exp as u32)?;
+                        kr.set_arg_val(6, n_used as u32)?;
+                        ig_rt.ctx.enqueue_1d_fast(kr, b_len * 128, 128)?;
+
+                        ig_rt.sub2bit_exec.enqueue_moe_routed_fast(
+                            &ig_rt.ctx,
+                            slab,
+                            &ig_rt.d_norm,
+                            &ig_rt.d_moe_ids,
+                            &ig_rt.d_moe_weights,
+                            &ig_rt.d_moe_swiglu,
+                            &ig_rt.d_moe_down,
+                            total_slots,
+                            n_used,
+                            gate_thresh,
+                        )?;
+
+                        let kgr = &ig_rt.k_moe_gather_reduce;
+                        kgr.set_arg_buffer(0, &ig_rt.d_h)?;
+                        kgr.set_arg_buffer(1, &ig_rt.d_moe_down)?;
+                        kgr.set_arg_val(2, d as u32)?;
+                        kgr.set_arg_val(3, b_len as u32)?;
+                        kgr.set_arg_val(4, n_used as u32)?;
+                        kgr.set_arg_val(5, 0u32)?;
+                        ig_rt.ctx.enqueue_1d_fast(
+                            kgr,
+                            (b_len * d).div_ceil(128) * 128,
+                            128,
+                        )?;
+                        ig_rt
+                            .ctx
+                            .read_buffer(&ig_rt.d_h, &mut self.scratch.moe_sum[..b_len * d])?;
+                    }
+
+                    let gpu_rt = self.rt.as_ref().unwrap();
+                    gpu_rt.ctx.write_buffer(
+                        &gpu_rt.d_attn_proj,
+                        &self.scratch.moe_sum[..b_len * d],
+                    )?;
+                    gpu_rt.k_residual_add.set_arg_buffer(0, &gpu_rt.d_h)?;
+                    gpu_rt
+                        .k_residual_add
+                        .set_arg_buffer(1, &gpu_rt.d_attn_proj)?;
+                    gpu_rt.k_residual_add.set_arg_val(2, (b_len * d) as u32)?;
+                    gpu_rt.ctx.enqueue_1d_fast(
+                        &gpu_rt.k_residual_add,
+                        (b_len * d).div_ceil(128) * 128,
+                        128,
+                    )?;
+                }
                 LayerMoEStorage::CpuExperts(experts) => {
                     // `-ncmoe` Tier-2 CPU Host RAM MoE Experts (`8T AVX2+FMA3 GemvPool`)
                     self.scratch.norm.resize(b_len * d, 0.0);
@@ -4943,7 +5758,7 @@ impl OpenClMoELlm {
                 }
             }
 
-            // Routed MoE (`CpuExperts` AND `GpuSlab3` supported with 0-ULP Kulisch `i64` parity!)
+            // Routed MoE (`CpuExperts`, `GpuSlab3`, and `GpuSub2BitSlab` supported!)
             match &self.blocks[l].moe {
                 LayerMoEStorage::None => {}
                 LayerMoEStorage::CpuExperts(experts) => {
@@ -5125,6 +5940,85 @@ impl OpenClMoELlm {
                         }
                     }
 
+                    for i in 0..b_len * d {
+                        self.scratch.h[i] += self.scratch.moe_sum[i];
+                    }
+                }
+                LayerMoEStorage::GpuSub2BitSlab(slab) => {
+                    let n_used = self.cfg.n_experts_used;
+                    let total_slots = b_len * n_used;
+                    let mut host_ids = Vec::with_capacity(total_slots);
+                    let mut host_ws = Vec::with_capacity(total_slots);
+                    for bi in 0..b_len {
+                        let ffn_in = &self.scratch.norm[bi * d..(bi + 1) * d];
+                        let router_logits = cpu_gemv_fp32_reference(
+                            &self.blocks[l].router_w,
+                            ffn_in,
+                            self.cfg.n_experts,
+                            d,
+                        );
+                        for (exp_idx, weight) in topk_softmax(&router_logits, n_used) {
+                            host_ids.push(exp_idx as u32);
+                            host_ws.push(weight);
+                        }
+                    }
+
+                    self.scratch.moe_sum.resize(b_len * d, 0.0);
+                    let target_rt = if slab.on_igpu {
+                        self.igpu_rt.as_mut()
+                    } else {
+                        self.rt.as_mut()
+                    }
+                    .ok_or_else(|| {
+                        "GpuSub2BitSlab MoE layer requires active OpenClLlmRuntime".to_string()
+                    })?;
+                    target_rt.ensure_graph_batch_scratch(
+                        b_len,
+                        d,
+                        q_dim + 2 * kv_dim,
+                        q_dim,
+                        ffn_dim.max(self.cfg.shared_ffn_dim),
+                        n_used,
+                        self.cfg.vocab_size,
+                        self.cfg.n_q_heads,
+                    )?;
+                    target_rt
+                        .ctx
+                        .write_buffer(&target_rt.d_norm, &self.scratch.norm[..b_len * d])?;
+                    target_rt
+                        .ctx
+                        .write_buffer(&target_rt.d_moe_ids, &host_ids)?;
+                    target_rt
+                        .ctx
+                        .write_buffer(&target_rt.d_moe_weights, &host_ws)?;
+                    target_rt.sub2bit_exec.enqueue_moe_routed_fast(
+                        &target_rt.ctx,
+                        slab,
+                        &target_rt.d_norm,
+                        &target_rt.d_moe_ids,
+                        &target_rt.d_moe_weights,
+                        &target_rt.d_moe_swiglu,
+                        &target_rt.d_moe_down,
+                        total_slots,
+                        n_used,
+                        gate_thresh,
+                    )?;
+                    let kgr = &target_rt.k_moe_gather_reduce;
+                    kgr.set_arg_buffer(0, &target_rt.d_attn_proj)?;
+                    kgr.set_arg_buffer(1, &target_rt.d_moe_down)?;
+                    kgr.set_arg_val(2, d as u32)?;
+                    kgr.set_arg_val(3, b_len as u32)?;
+                    kgr.set_arg_val(4, n_used as u32)?;
+                    kgr.set_arg_val(5, 0u32)?;
+                    target_rt.ctx.enqueue_1d_fast(
+                        kgr,
+                        (b_len * d).div_ceil(128) * 128,
+                        128,
+                    )?;
+                    target_rt.ctx.read_buffer(
+                        &target_rt.d_attn_proj,
+                        &mut self.scratch.moe_sum[..b_len * d],
+                    )?;
                     for i in 0..b_len * d {
                         self.scratch.h[i] += self.scratch.moe_sum[i];
                     }

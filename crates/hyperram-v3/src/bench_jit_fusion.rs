@@ -11,14 +11,13 @@
 //! - **`JitFusedFilterGroupBySum`** & **`JitFusedFilterDotI8`** (`PAGE_READWRITE -> PAGE_EXECUTE_READ`)
 //! across both `1T` and `8T` (`std::thread::scope`) with live Intel RAPL `PKG & DRAM mJ`.
 
-use std::thread;
-
 use hyperram_jit_fusion::{
     scalar_filter_dot_i8, scalar_filter_groupby_sum, FusedDotResult, InterpretedFusedBaseline,
     JitFusedFilterDotI8, JitFusedFilterGroupBySum, UnfusedMaterializingBaseline,
     FORBIDDEN_PAGE_EXECUTE_READWRITE, MAX_GROUPS, PAGE_EXECUTE_READ,
 };
 use hyperram_profiler::ProfilerSession;
+use hyperram_varpfor::global_pool;
 
 use crate::common::{
     profile_window_rapl, SplitMix64, SuiteMemGuard, WindowProfile, MIB,
@@ -84,38 +83,25 @@ where
 {
     let n = filter.len();
     let nt = threads.max(1);
-    let raw_chunk = n.div_ceil(nt);
-    // Align per-thread chunk to 32-byte AVX2 vector boundary.
-    let chunk_len = ((raw_chunk + 31) & !31).max(32);
-
-    thread::scope(|s| {
-        let mut handles = Vec::with_capacity(nt);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + chunk_len).min(n);
-            let f_s = &filter[start..end];
-            let g_s = &group[start..end];
-            let v_s = &val[start..end];
-            let w_ref = &worker;
-            handles.push(s.spawn(move || {
-                let mut c = [0u64; MAX_GROUPS];
-                let mut sm = [0u64; MAX_GROUPS];
-                w_ref(f_s, g_s, v_s, &mut c, &mut sm);
-                (c, sm)
-            }));
-            start = end;
-        }
-        let mut total_c = [0u64; MAX_GROUPS];
-        let mut total_s = [0u64; MAX_GROUPS];
-        for h in handles {
-            let (c, sm) = h.join().expect("groupby worker panicked");
+    global_pool().parallel_chunks_reduce(
+        n,
+        32,
+        nt,
+        ([0u64; MAX_GROUPS], [0u64; MAX_GROUPS]),
+        |start, end| {
+            let mut c = [0u64; MAX_GROUPS];
+            let mut sm = [0u64; MAX_GROUPS];
+            worker(&filter[start..end], &group[start..end], &val[start..end], &mut c, &mut sm);
+            (c, sm)
+        },
+        |(mut ac, mut as_), (bc, bs)| {
             for g in 0..MAX_GROUPS {
-                total_c[g] += c[g];
-                total_s[g] += sm[g];
+                ac[g] += bc[g];
+                as_[g] += bs[g];
             }
-        }
-        (total_c, total_s)
-    })
+            (ac, as_)
+        },
+    )
 }
 
 fn run_dot_mt<F>(
@@ -130,29 +116,18 @@ where
 {
     let n = filter.len();
     let nt = threads.max(1);
-    let raw_chunk = n.div_ceil(nt);
-    let chunk_len = ((raw_chunk + 31) & !31).max(32);
-
-    thread::scope(|s| {
-        let mut handles = Vec::with_capacity(nt);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + chunk_len).min(n);
-            let f_s = &filter[start..end];
-            let x_s = &x[start..end];
-            let w_s = &w[start..end];
-            let w_ref = &worker;
-            handles.push(s.spawn(move || w_ref(f_s, x_s, w_s)));
-            start = end;
-        }
-        let mut total = FusedDotResult::default();
-        for h in handles {
-            let part = h.join().expect("dot worker panicked");
-            total.count += part.count;
-            total.dot += part.dot;
-        }
-        total
-    })
+    global_pool().parallel_chunks_reduce(
+        n,
+        32,
+        nt,
+        FusedDotResult::default(),
+        |start, end| worker(&filter[start..end], &x[start..end], &w[start..end]),
+        |mut a, b| {
+            a.count += b.count;
+            a.dot += b.dot;
+            a
+        },
+    )
 }
 
 pub fn run_jit_fusion_suite(
@@ -227,10 +202,10 @@ pub fn run_jit_fusion_suite(
             jit.execute(&filter_u8, &group_u8, &val_u16, &mut c_tmp, &mut s_tmp);
             assert_eq!((c_tmp, s_tmp), (ref_c, ref_s));
 
-            let mt_jit = run_groupby_mt(&filter_u8, &group_u8, &val_u16, THREADS_8T, |f, g, v, c, sm| {
-                jit.execute(f, g, v, c, sm);
-            });
-            assert_eq!(mt_jit, (ref_c, ref_s));
+            c_tmp.fill(0);
+            s_tmp.fill(0);
+            jit.execute_mt(&filter_u8, &group_u8, &val_u16, &mut c_tmp, &mut s_tmp, THREADS_8T);
+            assert_eq!((c_tmp, s_tmp), (ref_c, ref_s));
 
             let unfused_1t =
                 profile_window_rapl(session, groupby_logical_bytes, min_window_ms, 2, || {
@@ -282,14 +257,15 @@ pub fn run_jit_fusion_suite(
                 });
             let jit_8t =
                 profile_window_rapl(session, groupby_logical_bytes, min_window_ms, 2, || {
-                    let (c, sm) = run_groupby_mt(
+                    let mut c = [0u64; MAX_GROUPS];
+                    let mut sm = [0u64; MAX_GROUPS];
+                    jit.execute_mt(
                         &filter_u8,
                         &group_u8,
                         &val_u16,
+                        &mut c,
+                        &mut sm,
                         THREADS_8T,
-                        |f, g, v, c, sm| {
-                            jit.execute(f, g, v, c, sm);
-                        },
                     );
                     fold_counts_sums(&c, &sm)
                 });
@@ -353,9 +329,7 @@ pub fn run_jit_fusion_suite(
             assert_eq!(interp.execute_dot_i8(&filter_u8, &x_u8, &w_i8), truth);
             assert_eq!(jit.execute(&filter_u8, &x_u8, &w_i8), truth);
             assert_eq!(
-                run_dot_mt(&filter_u8, &x_u8, &w_i8, THREADS_8T, |f, x, w| {
-                    jit.execute(f, x, w)
-                }),
+                jit.execute_mt(&filter_u8, &x_u8, &w_i8, THREADS_8T),
                 truth
             );
 
@@ -391,9 +365,7 @@ pub fn run_jit_fusion_suite(
                 });
             let jit_8t =
                 profile_window_rapl(session, dot_logical_bytes, min_window_ms, 2, || {
-                    let r = run_dot_mt(&filter_u8, &x_u8, &w_i8, THREADS_8T, |f, x, w| {
-                        jit.execute(f, x, w)
-                    });
+                    let r = jit.execute_mt(&filter_u8, &x_u8, &w_i8, THREADS_8T);
                     r.count ^ (r.dot as u64)
                 });
 

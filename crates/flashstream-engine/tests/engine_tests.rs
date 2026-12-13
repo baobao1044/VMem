@@ -231,3 +231,39 @@ fn test_large_file_streaming_cdc_carryover_and_unpack_tamper_detection() {
     assert!(err.contains("unsafe path traversal"), "unexpected err: {err}");
     assert!(!base.join("escaped_pwn.txt").exists());
 }
+
+#[test]
+fn test_ai_tensor_checkpoints_byteshuffle_overthrow_and_sha256_roundtrip() {
+    let base = std::env::temp_dir().join(format!(
+        "flashstream_test_ai_tensors_{}",
+        std::process::id()
+    ));
+    let _guard = CleanDir(base.clone());
+    let _ = fs::remove_dir_all(&base);
+
+    let rep = flashstream_engine::run_tensor_shuffle_benchmark(&base)
+        .expect("run_tensor_shuffle_benchmark failed");
+    assert!(rep.sha256_verified);
+    assert_eq!(rep.rows.len(), 3);
+
+    for row in &rep.rows {
+        assert!(
+            row.shuffled_chunks > 0,
+            "expected ByteShuffle2/4 auto-detection on {}, got 0/{} shuffled chunks",
+            row.name,
+            row.total_chunks
+        );
+        assert!(
+            row.gain_vs_lz4 >= 1.65,
+            "expected {} ByteShuffle+LZ4+rANS4 >= 1.65x smaller than generic LZ4, got {:.2}x",
+            row.name,
+            row.gain_vs_lz4
+        );
+        assert!(
+            row.gain_vs_zstd_like >= 1.35,
+            "expected {} ByteShuffle+LZ4+rANS4 >= 1.35x smaller than unshuffled Zstd-like, got {:.2}x",
+            row.name,
+            row.gain_vs_zstd_like
+        );
+    }
+}

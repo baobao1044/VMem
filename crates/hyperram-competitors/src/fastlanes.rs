@@ -22,6 +22,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::native_narrow::hsum_u64_avx2;
 
 pub const FL_BLOCK_LEN: usize = 1024;

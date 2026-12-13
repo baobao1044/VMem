@@ -7,7 +7,6 @@
 
 #[cfg(windows)]
 use core::mem::{size_of, zeroed};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use hyperram_profiler::{query_process_os_snapshot, ProcessOsSnapshot, ProfilerSession};
@@ -116,6 +115,11 @@ pub fn query_host_mem_summary() -> Option<HostMemSummary> {
     })
 }
 
+#[cfg(not(any(windows, unix)))]
+pub fn query_host_mem_summary() -> Option<HostMemSummary> {
+    None
+}
+
 /// Tracks a sub-suite's baseline and peak process private commit delta to enforce `<= 140 MiB`.
 #[derive(Debug, Clone, Copy)]
 pub struct SuiteMemGuard {
@@ -127,6 +131,11 @@ pub struct SuiteMemGuard {
 
 impl SuiteMemGuard {
     pub fn enter(suite_name: &'static str) -> Self {
+        // Pre-warm persistent singleton Spin-Park pools once per process so one-time OS worker
+        // stack reservations are not misattributed to a sub-suite's tensor/table commit delta.
+        let _ = hyperram_varpfor::global_pool();
+        let _ = hyperram_faiss_duel::global_vector_pool();
+        let _ = hyperram_vram::GemvPool::global();
         let baseline = query_process_os_snapshot().unwrap_or_default();
         print_mem_checkpoint(&format!("{suite_name} [START]"));
         Self {
@@ -220,7 +229,7 @@ impl SplitMix64 {
     }
 }
 
-/// Executes `op(shard_idx, item)` across `num_threads` using `std::thread::scope`.
+/// Executes `op(shard_idx, item)` across `num_threads` persistent `SpinParkPool` workers (`< 80 ns` wakeup).
 pub fn parallel_map_slices<T, R, F>(items: &[T], num_threads: usize, op: F) -> Vec<R>
 where
     T: Sync,
@@ -235,26 +244,19 @@ where
     if threads == 1 {
         return items.iter().enumerate().map(|(i, x)| op(i, x)).collect();
     }
-    let chunk_size = n.div_ceil(threads);
-    thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for (t_idx, chunk) in items.chunks(chunk_size).enumerate() {
-            let base_idx = t_idx * chunk_size;
-            let op_ref = &op;
-            handles.push(s.spawn(move || {
-                chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(j, item)| op_ref(base_idx + j, item))
-                    .collect::<Vec<R>>()
-            }));
+    let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    let slots_addr = slots.as_mut_ptr() as usize;
+    hyperram_varpfor::global_pool().execute_tasks(n, threads, |idx, _| {
+        let val = op(idx, &items[idx]);
+        // SAFETY: Each `idx in 0..n` is claimed atomically by at most one worker before completion barrier.
+        unsafe {
+            *(slots_addr as *mut Option<R>).add(idx) = Some(val);
         }
-        let mut out = Vec::with_capacity(n);
-        for h in handles {
-            out.extend(h.join().expect("worker thread panicked"));
-        }
-        out
-    })
+    });
+    slots
+        .into_iter()
+        .map(|s| s.expect("SpinParkPool left unpopulated shard slot"))
+        .collect()
 }
 
 /// Per-operation latency, logical bandwidth, and live Intel RAPL energy reading.

@@ -309,21 +309,21 @@ fn run_dist_a() {
             |s| s.count_ge(230) as u64,
             |s| s.count_ge(230) as u64,
         );
-        let jit_expr = JitFusedExprU8::compile(FusedExprSpecU8 {
+        let jit_expr = JitFusedExprU8::compile_count_only(FusedExprSpecU8 {
             lo: 230,
             hi: 255,
             bit_mask: 0,
             bit_pat: 0,
         })
-        .expect("JitFusedExprU8 compile");
+        .expect("JitFusedExprU8 compile_count_only");
         bench_1t_8t(
             &mut session,
             "W^X JitFusedExprU8(>=230)",
             phys,
             &shards,
             expected_cnt_230,
-            |s| jit_expr.execute(s.as_bytes()).count,
-            |s| jit_expr.execute(s.as_bytes()).count,
+            |s| jit_expr.execute_count(s.as_bytes()),
+            |s| jit_expr.execute_count(s.as_bytes()),
         );
     }
 

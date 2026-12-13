@@ -6,7 +6,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use flashstream_engine::{pack_dir, run_all_benchmarks, sync_dir, unpack_container};
+use flashstream_engine::{
+    pack_dir, run_all_benchmarks, run_tensor_shuffle_benchmark, sync_dir, unpack_container,
+};
 
 fn print_usage() {
     eprintln!("FlashStream Engine CLI v0.1.0");
@@ -15,6 +17,7 @@ fn print_usage() {
     eprintln!("  flashstream-engine unpack <src_container.fls> <out_dir>");
     eprintln!("  flashstream-engine sync <src_dir> <existing_container.fls> <updated_container.fls>");
     eprintln!("  flashstream-engine benchmark-all");
+    eprintln!("  flashstream-engine benchmark-tensors");
 }
 
 fn find_workspace_root() -> PathBuf {
@@ -127,6 +130,13 @@ fn main() {
             let root = find_workspace_root();
             if let Err(e) = run_all_benchmarks(&root) {
                 eprintln!("Benchmark failed: {e}");
+                process::exit(1);
+            }
+        }
+        "benchmark-tensors" => {
+            let root = find_workspace_root();
+            if let Err(e) = run_tensor_shuffle_benchmark(&root) {
+                eprintln!("Tensor shuffle benchmark failed: {e}");
                 process::exit(1);
             }
         }

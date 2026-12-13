@@ -980,20 +980,22 @@ impl SuperblockStore {
 // ---------------------------------------------------------------------------
 
 /// Thread-safe positioned exact read without loading the file into RAM or mutating shared seek state.
-pub fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+pub fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        while !buf.is_empty() {
-            let n = file.seek_read(buf, offset)?;
+        let mut cur_offset = offset;
+        let mut cur_buf = buf;
+        while !cur_buf.is_empty() {
+            let n = file.seek_read(cur_buf, cur_offset)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "unexpected EOF in positioned seek_read",
                 ));
             }
-            offset += n as u64;
-            buf = &mut buf[n..];
+            cur_offset += n as u64;
+            cur_buf = &mut cur_buf[n..];
         }
         Ok(())
     }
@@ -1011,20 +1013,22 @@ pub fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Re
     }
 }
 
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+fn write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        while !buf.is_empty() {
-            let n = file.seek_write(buf, offset)?;
+        let mut cur_offset = offset;
+        let mut cur_buf = buf;
+        while !cur_buf.is_empty() {
+            let n = file.seek_write(cur_buf, cur_offset)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "positioned seek_write wrote 0 bytes",
                 ));
             }
-            offset += n as u64;
-            buf = &buf[n..];
+            cur_offset += n as u64;
+            cur_buf = &cur_buf[n..];
         }
         Ok(())
     }
@@ -1867,6 +1871,10 @@ mod win11_ioring {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code, unused_imports, unused_variables)
+)]
 mod linux_uring {
     use super::*;
     use std::os::unix::io::AsRawFd;

@@ -27,7 +27,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 pub const MAX_VECTOR_POOL_THREADS: usize = 16;
 const MAX_HELPERS: usize = MAX_VECTOR_POOL_THREADS - 1;
 const HELPER_STACK_BYTES: usize = 256 * 1024;
-const SPIN_ITERS_BEFORE_YIELD: u32 = 512;
+const SPIN_ITERS_BEFORE_YIELD: u32 = 16_384;
 const YIELD_ITERS_BEFORE_PARK: u32 = 64;
 
 #[repr(align(64))]
@@ -258,6 +258,9 @@ impl SpinParkVectorPool {
         for h in 0..active_helpers {
             self.worker_gen[h].0.store(new_gen, Ordering::Release);
         }
+        // Full Store-Load barrier (`MFENCE` / `dmb ish`) so `worker_gen` stores drain from the
+        // core store buffer BEFORE reading `parked_workers` (Dekker lost-wakeup prevention).
+        std::sync::atomic::fence(Ordering::SeqCst);
 
         // Fast-path: avoid locking `park_lock` / calling `notify_all` when workers are already warm-spinning!
         if self.parked_workers.load(Ordering::SeqCst) > 0 {

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use delta_lz::{
-    compute_sketch, reduce_chunk_with_sketch, reduce_chunk_with_sketch_cold, PayloadKind,
-    SimilarityIndex,
+    byte_shuffle_into, byte_unshuffle_into, compress_cold_archive, compress_lz, compute_sketch,
+    reduce_chunk_with_sketch, reduce_chunk_with_sketch_cold, restore_chunk, ByteShuffleMode,
+    PayloadKind, ReductionKind, SimilarityIndex,
 };
 use midas_store::{LearnedIndex, MidasClassifier, StreamTemp};
 use nand_womv::{NandConfig, QlcNandSimulator, UsbTransferSim};
@@ -414,6 +415,9 @@ pub fn run_all_benchmarks(base_dir: &Path) -> Result<(), String> {
     println!("\n[Bench 4] QLC NAND Endurance Torture — 5-Layer Synergy Ablation");
     run_bench4_ablation();
 
+    println!("\n[Bench 5] AI Tensor Checkpoints & Structured Streams — AVX2 ByteShuffle + LZ4 + 4-Way rANS vs Generic LZ4 & Zstd-Style");
+    let _ = run_tensor_shuffle_benchmark_in_dir(&bench_tmp.join("b5_tensors"))?;
+
     Ok(())
 }
 
@@ -611,4 +615,431 @@ fn run_bench4_ablation() {
             red_factor
         );
     }
+}
+
+/// Per-workload benchmark metrics comparing FlashStream `ByteShuffle2/4 + LZ4 + 4-Way rANS`
+/// against generic unshuffled `LZ4` and generic unshuffled `Zstd`-style (`LZ4 + 4-Way rANS`).
+#[derive(Debug, Clone)]
+pub struct TensorDatasetBenchRow {
+    pub name: &'static str,
+    pub raw_bytes: usize,
+    pub generic_lz4_bytes: usize,
+    pub generic_zstd_like_bytes: usize,
+    pub flashstream_shuffled_bytes: usize,
+    pub shuffled_chunks: usize,
+    pub total_chunks: usize,
+    pub ratio_vs_raw: f64,
+    pub gain_vs_lz4: f64,
+    pub gain_vs_zstd_like: f64,
+    pub comp_gb_s: f64,
+    pub decomp_gb_s: f64,
+}
+
+/// Summary report returned by [`run_tensor_shuffle_benchmark`].
+#[derive(Debug, Clone)]
+pub struct TensorShuffleBenchReport {
+    pub shuffle2_gb_s: f64,
+    pub unshuffle2_gb_s: f64,
+    pub shuffle4_gb_s: f64,
+    pub unshuffle4_gb_s: f64,
+    pub rows: Vec<TensorDatasetBenchRow>,
+    pub container_logical_bytes: u64,
+    pub container_bytes: u64,
+    pub sha256_verified: bool,
+}
+
+fn gen_bf16_kv_checkpoint(target_bytes: usize, seed: u64) -> Vec<u8> {
+    let mut st = seed;
+    let mut out = Vec::with_capacity(target_bytes);
+    let mut tok = 0usize;
+    while out.len() + 128 <= target_bytes {
+        let head_exp_base: u16 = 119 + ((tok % 3) as u16);
+        let active_tok = (tok % 8) != 7;
+        for _ in 0..64usize {
+            if !active_tok {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                let r = splitmix64(&mut st);
+                let sign = ((r >> 63) as u16) << 15;
+                let exp = head_exp_base + ((((r >> 8) % 5) == 0) as u16);
+                let mant = ((r >> 16) as u16) & 0x007C;
+                let val = sign | (exp << 7) | mant;
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        tok += 1;
+    }
+    while out.len() < target_bytes {
+        out.push(0);
+    }
+    out
+}
+
+fn gen_fp32_safetensors_checkpoint(target_bytes: usize, seed: u64) -> Vec<u8> {
+    let mut st = seed;
+    let mut out = Vec::with_capacity(target_bytes);
+    // Unaligned 131-byte safetensors-like header forcing non-zero CDC cut phases (offset % 4 != 0)
+    let hdr = br#"{"__metadata__":{"format":"pt","arch":"Llama3-FP32-Master"},"layers.0.attn.wq.weight":{"dtype":"F32","shape":[1024,1024]}}"#;
+    out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    out.extend_from_slice(hdr);
+    out.push(b'\n');
+
+    while out.len() + 4 <= target_bytes {
+        let r = splitmix64(&mut st);
+        if (r % 100) < 2 {
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+        } else {
+            let sign = ((r >> 63) as u32) << 31;
+            let bucket = (r >> 8) % 100;
+            let exp: u32 = if bucket < 45 {
+                121
+            } else if bucket < 76 {
+                120
+            } else if bucket < 91 {
+                122
+            } else {
+                119
+            };
+            let full_mant = ((r >> 16) as u32) & 0x007F_FFFF;
+            let mant = full_mant & 0x007F_0000;
+            let bits = sign | (exp << 23) | mant;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    while out.len() < target_bytes {
+        out.push(0);
+    }
+    out
+}
+
+fn gen_u32_fp32_column_stream(target_bytes: usize, seed: u64) -> Vec<u8> {
+    let mut st = seed;
+    let mut out = Vec::with_capacity(target_bytes);
+    let mut ts: u32 = 1_710_000_000;
+    let mut score: f32 = 0.0450;
+    // Alternate 64 KiB columnar blocks of u32 timestamps/IDs and smooth FP32 similarity scores
+    let mut block_idx = 0usize;
+    while out.len() < target_bytes {
+        let rem = (target_bytes - out.len()).min(65_536);
+        let elems = rem / 4;
+        if (block_idx & 1) == 0 {
+            for _ in 0..elems {
+                ts = ts.wrapping_add(1 + ((splitmix64(&mut st) % 6) as u32));
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+        } else {
+            for i in 0..elems {
+                let step = (((splitmix64(&mut st) & 0x1F) as i32) - 16) as f32 * 0.000_002;
+                score = (score + step).clamp(0.031_25, 0.062_0);
+                let v = if (i & 255) == 255 { -score } else { score };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        while out.len() % 4 != 0 && out.len() < target_bytes {
+            out.push(0);
+        }
+        if elems == 0 {
+            break;
+        }
+        block_idx += 1;
+    }
+    out.truncate(target_bytes);
+    out
+}
+
+/// Runs the AI Tensor Checkpoint & Structured Columnar Stream SOTA Overthrow benchmark
+/// (`AVX2 vpshufb ByteShuffle2/4 + LZ4 + 4-Way rANS` vs generic unshuffled `LZ4` & `Zstd`-style),
+/// including full `.fls` container `pack_dir` -> `unpack_container` SHA-256 verification.
+pub fn run_tensor_shuffle_benchmark(base_dir: &Path) -> Result<TensorShuffleBenchReport, String> {
+    let tmp = base_dir.join("bench_tensors_tmp");
+    let _guard = TempDirGuard::new(tmp.clone())?;
+    run_tensor_shuffle_benchmark_in_dir(&tmp)
+}
+
+fn run_tensor_shuffle_benchmark_in_dir(work_dir: &Path) -> Result<TensorShuffleBenchReport, String> {
+    fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+
+    // 1. Pure AVX2 `vpshufb` 2-Way & 4-Way Shuffle / Unshuffle Kernel Bandwidth (4 MiB L3-resident buffer x 16 reps = 64 MiB)
+    let kernel_len = 4 * 1024 * 1024;
+    let kernel_reps = 16usize;
+    let kernel_src = gen_csprng_bytes(kernel_len, 0xBEEF_CAFE_2026);
+    let mut shuf_buf = vec![0u8; kernel_len];
+    let mut unshuf_buf = vec![0u8; kernel_len];
+
+    byte_shuffle_into(&kernel_src, ByteShuffleMode::ByteShuffle2Bf16Exp, &mut shuf_buf);
+    byte_unshuffle_into(&shuf_buf, ByteShuffleMode::ByteShuffle2Bf16Exp, &mut unshuf_buf);
+    assert_eq!(unshuf_buf, kernel_src);
+
+    let t_s2 = Instant::now();
+    for _ in 0..kernel_reps {
+        byte_shuffle_into(
+            std::hint::black_box(&kernel_src),
+            ByteShuffleMode::ByteShuffle2Bf16Exp,
+            std::hint::black_box(&mut shuf_buf),
+        );
+    }
+    let s2_sec = t_s2.elapsed().as_secs_f64().max(1e-9);
+
+    let t_u2 = Instant::now();
+    for _ in 0..kernel_reps {
+        byte_unshuffle_into(
+            std::hint::black_box(&shuf_buf),
+            ByteShuffleMode::ByteShuffle2Bf16Exp,
+            std::hint::black_box(&mut unshuf_buf),
+        );
+    }
+    let u2_sec = t_u2.elapsed().as_secs_f64().max(1e-9);
+
+    byte_shuffle_into(&kernel_src, ByteShuffleMode::ByteShuffle4Fp32Exp, &mut shuf_buf);
+    byte_unshuffle_into(&shuf_buf, ByteShuffleMode::ByteShuffle4Fp32Exp, &mut unshuf_buf);
+    assert_eq!(unshuf_buf, kernel_src);
+
+    let t_s4 = Instant::now();
+    for _ in 0..kernel_reps {
+        byte_shuffle_into(
+            std::hint::black_box(&kernel_src),
+            ByteShuffleMode::ByteShuffle4Fp32Exp,
+            std::hint::black_box(&mut shuf_buf),
+        );
+    }
+    let s4_sec = t_s4.elapsed().as_secs_f64().max(1e-9);
+
+    let t_u4 = Instant::now();
+    for _ in 0..kernel_reps {
+        byte_unshuffle_into(
+            std::hint::black_box(&shuf_buf),
+            ByteShuffleMode::ByteShuffle4Fp32Exp,
+            std::hint::black_box(&mut unshuf_buf),
+        );
+    }
+    let u4_sec = t_u4.elapsed().as_secs_f64().max(1e-9);
+
+    let total_kernel_gb = ((kernel_len * kernel_reps) as f64) / (1024.0 * 1024.0 * 1024.0);
+    let shuffle2_gb_s = total_kernel_gb / s2_sec;
+    let unshuffle2_gb_s = total_kernel_gb / u2_sec;
+    let shuffle4_gb_s = total_kernel_gb / s4_sec;
+    let unshuffle4_gb_s = total_kernel_gb / u4_sec;
+
+    println!(
+        "  AVX2 vpshufb : ByteShuffle2 (BF16) = {:.2} GB/s shuf / {:.2} GB/s unshuf | ByteShuffle4 (FP32) = {:.2} GB/s shuf / {:.2} GB/s unshuf",
+        shuffle2_gb_s, unshuffle2_gb_s, shuffle4_gb_s, unshuffle4_gb_s
+    );
+
+    // 2. Three Realistic 4 MiB AI Tensor & Structured Columnar Streams (12 MiB total)
+    let stream_len = 4 * 1024 * 1024;
+    let datasets: Vec<(&'static str, &'static str, Vec<u8>)> = vec![
+        (
+            "BF16 LLM KV-Cache & Weights",
+            "kv_cache_bf16.safetensors",
+            gen_bf16_kv_checkpoint(stream_len, 0xBF16_0001),
+        ),
+        (
+            "FP32 Master AI Checkpoint",
+            "master_fp32.safetensors",
+            gen_fp32_safetensors_checkpoint(stream_len, 0xF320_0002),
+        ),
+        (
+            "u32/FP32 Embedding & Column Stream",
+            "embeddings_telemetry.col",
+            gen_u32_fp32_column_stream(stream_len, 0xC010_0003),
+        ),
+    ];
+
+    let src_dir = work_dir.join("src");
+    let out_dir = work_dir.join("out");
+    let fls_path = work_dir.join("tensors.fls");
+    fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+
+    let cfg = ChunkConfig::default();
+    let mut rows = Vec::with_capacity(datasets.len());
+
+    println!(
+        "  {:<34} | {:>9} | {:>9} | {:>10} | {:>9} | {:>8} | {:>15}",
+        "Workload (4 MiB CDC Stream)",
+        "Unshuf LZ",
+        "Zstd-Like",
+        "ByteShuf+R",
+        "vs LZ4",
+        "vs Zstd",
+        "Comp / Decomp"
+    );
+    println!("  {}", "-".repeat(114));
+
+    for (label, filename, data) in &datasets {
+        fs::write(src_dir.join(filename), data).map_err(|e| e.to_string())?;
+        let crefs = chunk_bytes_single_thread(data, &cfg);
+        let n = crefs.len();
+
+        // Baseline 1: Generic unshuffled LZ4 (capped at raw chunk len on incompressible chunks)
+        let lz_sizes: Vec<std::sync::Mutex<usize>> =
+            (0..n).map(|_| std::sync::Mutex::new(0)).collect();
+        execute_parallel(n, |i| {
+            let sl = &data[crefs[i].offset..crefs[i].offset + crefs[i].length];
+            let c = compress_lz(sl);
+            *lz_sizes[i].lock().unwrap() = c.len().min(sl.len());
+        });
+        let generic_lz4_bytes: usize = lz_sizes.into_iter().map(|m| m.into_inner().unwrap()).sum();
+
+        // Baseline 2: Generic unshuffled Zstd-style (LZ4 + 4-Way rANS without ByteShuffle)
+        let zstd_sizes: Vec<std::sync::Mutex<usize>> =
+            (0..n).map(|_| std::sync::Mutex::new(0)).collect();
+        execute_parallel(n, |i| {
+            let sl = &data[crefs[i].offset..crefs[i].offset + crefs[i].length];
+            let c = compress_cold_archive(sl);
+            *zstd_sizes[i].lock().unwrap() = c.len().min(sl.len());
+        });
+        let generic_zstd_like_bytes: usize =
+            zstd_sizes.into_iter().map(|m| m.into_inner().unwrap()).sum();
+
+        // FlashStream SOTA: Auto-detected ByteShuffle2/4 + Per-Plane LZ4 + 4-Way rANS
+        let workers = vector_cdc::global_worker_pool()
+            .worker_count()
+            .min(n.max(1))
+            .max(1);
+        let per_w = n.div_ceil(workers);
+        let parts_n = n.div_ceil(per_w);
+
+        // Warm up LUTs and thread pool before timing 4 MiB burst
+        if !crefs.is_empty() {
+            let w_sl = &data[crefs[0].offset..crefs[0].offset + crefs[0].length];
+            let _ = reduce_chunk_with_sketch_cold(
+                w_sl,
+                compute_sketch(w_sl),
+                None,
+                DEFAULT_ENTROPY_THRESHOLD,
+                true,
+            );
+        }
+
+        let t_comp = Instant::now();
+        let reduced_parts: Vec<
+            std::sync::Mutex<Vec<(PayloadKind, ReductionKind, Vec<u8>, usize)>>,
+        > = (0..parts_n)
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        execute_parallel(parts_n, |wid| {
+            let s_i = wid * per_w;
+            let e_i = (s_i + per_w).min(n);
+            let mut local = Vec::with_capacity(e_i - s_i);
+            for c in &crefs[s_i..e_i] {
+                let sl = &data[c.offset..c.offset + c.length];
+                let sk = compute_sketch(sl);
+                let red =
+                    reduce_chunk_with_sketch_cold(sl, sk, None, DEFAULT_ENTROPY_THRESHOLD, true);
+                let rk = red.reduction_kind();
+                local.push((red.kind, rk, red.payload, red.original_len));
+            }
+            *reduced_parts[wid].lock().unwrap() = local;
+        });
+        let comp_sec = t_comp.elapsed().as_secs_f64().max(1e-9);
+
+        let mut reduced_vec: Vec<(PayloadKind, ReductionKind, Vec<u8>, usize)> =
+            Vec::with_capacity(n);
+        for part in reduced_parts {
+            reduced_vec.extend(part.into_inner().unwrap());
+        }
+
+        let flashstream_shuffled_bytes: usize = reduced_vec.iter().map(|(_, _, p, _)| p.len()).sum();
+        let shuffled_chunks = reduced_vec
+            .iter()
+            .filter(|(_, rk, _, _)| {
+                matches!(
+                    rk,
+                    ReductionKind::ByteShuffle2LzRans4 | ReductionKind::ByteShuffle4LzRans4
+                )
+            })
+            .count();
+
+        let t_decomp = Instant::now();
+        let ok_parts: Vec<std::sync::Mutex<bool>> =
+            (0..parts_n).map(|_| std::sync::Mutex::new(false)).collect();
+        execute_parallel(parts_n, |wid| {
+            let s_i = wid * per_w;
+            let e_i = (s_i + per_w).min(n);
+            let mut all_ok = true;
+            for i in s_i..e_i {
+                let (kind, _, ref payload, orig_len) = reduced_vec[i];
+                let dec =
+                    restore_chunk(kind, payload, orig_len, None).expect("restore tensor chunk");
+                let expected = &data[crefs[i].offset..crefs[i].offset + crefs[i].length];
+                if dec.as_slice() != expected {
+                    all_ok = false;
+                    break;
+                }
+            }
+            *ok_parts[wid].lock().unwrap() = all_ok;
+        });
+        let decomp_sec = t_decomp.elapsed().as_secs_f64().max(1e-9);
+        assert!(ok_parts.into_iter().all(|m| m.into_inner().unwrap()));
+
+        let data_gb = (data.len() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let ratio_vs_raw = (data.len() as f64) / (flashstream_shuffled_bytes as f64);
+        let gain_vs_lz4 = (generic_lz4_bytes as f64) / (flashstream_shuffled_bytes as f64);
+        let gain_vs_zstd_like =
+            (generic_zstd_like_bytes as f64) / (flashstream_shuffled_bytes as f64);
+        let comp_gb_s = data_gb / comp_sec;
+        let decomp_gb_s = data_gb / decomp_sec;
+
+        println!(
+            "  {:<34} | {:>6.2} MB | {:>6.2} MB | {:>7.2} MB | {:>7.2}x | {:>7.2}x | {:>5.2}/{:>5.2} GB/s",
+            label,
+            generic_lz4_bytes as f64 / 1_000_000.0,
+            generic_zstd_like_bytes as f64 / 1_000_000.0,
+            flashstream_shuffled_bytes as f64 / 1_000_000.0,
+            gain_vs_lz4,
+            gain_vs_zstd_like,
+            comp_gb_s,
+            decomp_gb_s
+        );
+
+        rows.push(TensorDatasetBenchRow {
+            name: label,
+            raw_bytes: data.len(),
+            generic_lz4_bytes,
+            generic_zstd_like_bytes,
+            flashstream_shuffled_bytes,
+            shuffled_chunks,
+            total_chunks: n,
+            ratio_vs_raw,
+            gain_vs_lz4,
+            gain_vs_zstd_like,
+            comp_gb_s,
+            decomp_gb_s,
+        });
+    }
+
+    // 3. End-to-End 5-Layer `.fls` Container Pack + Unpack + FIPS 180-4 SHA-256 Parity Audit
+    let pack_rep = pack_dir(&src_dir, &fls_path)?;
+    let unpack_rep = unpack_container(&fls_path, &out_dir)?;
+    let expected_sha = hash_directory_sha256(&src_dir).map_err(|e| e.to_string())?;
+    let restored_sha = hash_directory_sha256(&out_dir).map_err(|e| e.to_string())?;
+    assert_eq!(
+        expected_sha, restored_sha,
+        "Bench 5 tensor container SHA-256 mismatch!"
+    );
+    assert_eq!(unpack_rep.total_bytes_restored, pack_rep.total_logical_bytes);
+
+    println!(
+        "  End-to-End .fls Container: {:.2} MB logical -> {:.2} MB payload ({:.2} MB aligned .fls, {} SBs) | SHA-256 Verified: PASS ({} chunks)",
+        pack_rep.total_logical_bytes as f64 / 1_000_000.0,
+        pack_rep.store_stats.payload_bytes as f64 / 1_000_000.0,
+        pack_rep.container_bytes as f64 / 1_000_000.0,
+        pack_rep.store_stats.superblocks_written,
+        unpack_rep.chunks_verified
+    );
+
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&out_dir);
+    let _ = fs::remove_file(&fls_path);
+
+    Ok(TensorShuffleBenchReport {
+        shuffle2_gb_s,
+        unshuffle2_gb_s,
+        shuffle4_gb_s,
+        unshuffle4_gb_s,
+        rows,
+        container_logical_bytes: pack_rep.total_logical_bytes,
+        container_bytes: pack_rep.container_bytes,
+        sha256_verified: true,
+    })
 }

@@ -123,6 +123,7 @@ mod tests {
 
         assert_eq!(u8_col.count_ge(200) as u64, expected_cnt);
         assert_eq!(jit.execute(u8_col.as_bytes()).count, expected_cnt);
+        assert_eq!(jit.execute_count(u8_col.as_bytes()), expected_cnt);
     }
 
     #[test]
