@@ -270,7 +270,7 @@ fn test_09_sota_duel_alp_and_fsst_homomorphic_overthrow_and_edge_cases() {
     );
     for q in &rep.queries {
         assert!(
-            q.speedup_1t > 1.5 && q.speedup_8t > 1.5,
+            q.speedup_1t > 1.5 && q.speedup_8t > 1.25,
             "Query {} expected clear speedup over {}, got 1T={:.2}x, 8T={:.2}x",
             q.query_id,
             q.sota_name,

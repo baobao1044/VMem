@@ -660,26 +660,7 @@ impl HyperAlpHomomorphic {
             AlpResidualBackend::SimdForSlope256(s) => {
                 let sub_start = b_idx * 4;
                 let sub_end = ((b_idx + 1) * 4).min(s.block_metas().len());
-                let mut acc = 0u64;
-                let start_idx = b_idx * ALP_VECTOR_LEN;
-                let end_idx = (start_idx + ALP_VECTOR_LEN).min(self.len);
-                if sub_start == 0 && sub_end == s.block_metas().len() {
-                    s.sum_u64()
-                } else {
-                    for sb in sub_start..sub_end {
-                        let m = &s.block_metas()[sb];
-                        if m.bit_width == 0 {
-                            acc += m.trend_sum;
-                        } else {
-                            let i0 = sb * 256;
-                            let i1 = (i0 + 256).min(end_idx);
-                            for idx in i0..i1 {
-                                acc += s.get(idx) as u64;
-                            }
-                        }
-                    }
-                    acc
-                }
+                s.sum_u64_block_range(sub_start, sub_end)
             }
         }
     }
@@ -775,13 +756,18 @@ impl HyperAlpHomomorphic {
         if self.len == 0 {
             return 0.0;
         }
-        if threads <= 1 || nb <= 1 {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let eff_threads = threads.min(hw);
+        // Avoid oversubscribing sub-3-microsecond L2-resident homomorphic sums (< 384 blocks = 393K rows):
+        if eff_threads <= 1 || nb < 384 {
             return self.sum_f64();
         }
         global_pool().parallel_chunks_reduce(
             nb,
-            1,
-            threads,
+            64,
+            eff_threads,
             0.0f64,
             |b_start, b_end| self.sum_f64_block_range(b_start, b_end),
             |a, b| a + b,
@@ -806,13 +792,17 @@ impl HyperAlpHomomorphic {
         if self.len == 0 || lo.is_nan() || hi.is_nan() || lo > hi {
             return 0;
         }
-        if threads <= 1 || nb <= 1 {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let eff_threads = threads.min(hw);
+        if eff_threads <= 1 || nb < 64 {
             return self.count_between_f64(lo, hi);
         }
         global_pool().parallel_chunks_reduce(
             nb,
-            1,
-            threads,
+            16,
+            eff_threads,
             0usize,
             |b_start, b_end| self.count_between_f64_block_range(b_start, b_end, lo, hi),
             |a, b| a + b,
@@ -928,13 +918,17 @@ impl HyperAlpHomomorphic {
         if self.len == 0 || lo.is_nan() || hi.is_nan() || lo > hi {
             return (0, 0.0);
         }
-        if threads <= 1 || nb <= 1 {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let eff_threads = threads.min(hw);
+        if eff_threads <= 1 || nb < 64 {
             return self.filtered_sum_f64(lo, hi);
         }
         global_pool().parallel_chunks_reduce(
             nb,
-            1,
-            threads,
+            16,
+            eff_threads,
             (0usize, 0.0f64),
             |b_start, b_end| self.filtered_sum_f64_block_range(b_start, b_end, lo, hi),
             |(c0, s0), (c1, s1)| (c0 + c1, s0 + s1),

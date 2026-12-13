@@ -305,16 +305,22 @@ impl SimdForSlopeArray {
 
     /// Homomorphic `sum_u64` (`O(1)` precomputed `trend_sum` + in-register AVX2 residual sum).
     pub fn sum_u64(&self) -> u64 {
-        if self.len == 0 {
+        self.sum_u64_block_range(0, self.metas.len())
+    }
+
+    /// Homomorphic `sum_u64` over 256-tuple block range `[b_start..b_end)` in AVX2 registers.
+    pub fn sum_u64_block_range(&self, b_start: usize, b_end: usize) -> u64 {
+        let end = b_end.min(self.metas.len());
+        if self.len == 0 || b_start >= end {
             return 0;
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if std::is_x86_feature_detected!("avx2") {
-                return unsafe { self.sum_u64_avx2() };
+                return unsafe { self.sum_u64_range_avx2(b_start, end) };
             }
         }
-        self.sum_u64_scalar()
+        self.sum_u64_range_scalar(b_start, end)
     }
 
     /// ZoneMap-pruned compressed-domain `count_ge(threshold)`.
@@ -359,10 +365,16 @@ impl SimdForSlopeArray {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sum_u64_scalar(&self) -> u64 {
+        self.sum_u64_range_scalar(0, self.metas.len())
+    }
+
+    pub(crate) fn sum_u64_range_scalar(&self, b_start: usize, b_end: usize) -> u64 {
         let mut total = 0u64;
         let mut buf = [0u32; BLOCK_LEN];
-        for (b_idx, meta) in self.metas.iter().enumerate() {
+        for b_idx in b_start..b_end {
+            let meta = &self.metas[b_idx];
             let blen = (self.len - b_idx * BLOCK_LEN).min(BLOCK_LEN);
             total = total.wrapping_add(meta.trend_sum);
             if meta.bit_width > 0 {
@@ -475,11 +487,11 @@ impl SimdForSlopeArray {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn sum_u64_avx2(&self) -> u64 {
+    unsafe fn sum_u64_range_avx2(&self, b_start: usize, b_end: usize) -> u64 {
         let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFF);
         let mut total = 0u64;
         let mut buf = [0u32; BLOCK_LEN];
-        for meta in &self.metas {
+        for meta in &self.metas[b_start..b_end] {
             total = total.wrapping_add(meta.trend_sum);
             if meta.bit_width == 0 {
                 continue;

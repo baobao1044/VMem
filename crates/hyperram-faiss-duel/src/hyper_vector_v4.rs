@@ -758,7 +758,11 @@ impl HyperVectorV4 {
         if num_queries == 0 {
             return Vec::new();
         }
-        if threads <= 1 || num_queries == 1 {
+        let hw_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let eff_threads = threads.min(hw_threads);
+        if eff_threads <= 1 || num_queries == 1 {
             return (0..num_queries)
                 .map(|qi| {
                     let q = &queries[qi * self.dim..(qi + 1) * self.dim];
@@ -767,15 +771,50 @@ impl HyperVectorV4 {
                 .collect();
         }
 
-        let mut results: Vec<Vec<(usize, f32)>> = (0..num_queries).map(|_| Vec::new()).collect();
+        // Pre-allocate exact `k`-capacity output vectors on the caller thread (`0` concurrent
+        // `glibc ptmalloc` heap locks inside workers) and dispatch in `8`-query (`192 B` = 3x 64B
+        // cache lines) contiguous chunks to eliminate 64-byte MESI false sharing across cores!
+        const QUERY_CHUNK: usize = 8;
+        let num_chunks = num_queries.div_ceil(QUERY_CHUNK);
+        let mut results: Vec<Vec<(usize, f32)>> =
+            (0..num_queries).map(|_| Vec::with_capacity(k)).collect();
         let out_ptr = results.as_mut_ptr() as usize;
-        global_vector_pool().for_each(num_queries, threads, |qi| {
-            let q = &queries[qi * self.dim..(qi + 1) * self.dim];
-            let res = self.search_with_params(q, k, params).0;
-            // SAFETY: Disjoint `qi` claimed atomically by at most one worker.
-            unsafe {
-                *(out_ptr as *mut Vec<(usize, f32)>).add(qi) = res;
-            }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let use_avx2_fma =
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+
+        global_vector_pool().for_each(num_chunks, eff_threads, |chunk_idx| {
+            let q_start = chunk_idx * QUERY_CHUNK;
+            let q_end = (q_start + QUERY_CHUNK).min(num_queries);
+            TLS_V4_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                for qi in q_start..q_end {
+                    let q = &queries[qi * self.dim..(qi + 1) * self.dim];
+                    let res = if k == 0 || self.num_vectors == 0 {
+                        Vec::new()
+                    } else {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        {
+                            if use_avx2_fma {
+                                unsafe { self.search_on_scratch_avx2(&mut sc, q, k, params).0 }
+                            } else {
+                                self.search_on_scratch_scalar(&mut sc, q, k, params).0
+                            }
+                        }
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                        {
+                            self.search_on_scratch_scalar(&mut sc, q, k, params).0
+                        }
+                    };
+                    // SAFETY: Disjoint `[q_start..q_end)` chunk (`>= 192 B` cache-line aligned span)
+                    // owned exclusively by this worker; copies into pre-allocated `Vec::with_capacity(k)`.
+                    unsafe {
+                        let dst = &mut *(out_ptr as *mut Vec<(usize, f32)>).add(qi);
+                        dst.clear();
+                        dst.extend_from_slice(&res);
+                    }
+                }
+            });
         });
         results
     }
