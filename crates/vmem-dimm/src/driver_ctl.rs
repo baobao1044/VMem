@@ -142,6 +142,105 @@ pub fn parse_proc_vmem_zram_str(content: &str) -> Option<VMemZRamDriverStats> {
     }
 }
 
+/// Relaxes `R_X86_64_GOTPCREL` (`9`), `R_X86_64_GOTPCRELX` (`41`), and `R_X86_64_REX_GOTPCRELX` (`42`)
+/// relocations in an ELF64 relocatable object (`.o`) in-place into kernel-supported `R_X86_64_PC32` (`2`)
+/// and `R_X86_64_PLT32` (`4`) relocations (`mov sym@GOTPCREL(%rip), %reg` -> `lea sym(%rip), %reg`;
+/// `call/jmp *sym@GOTPCREL(%rip)` -> `cs call/jmp sym`), matching GNU `ld` GOT relaxation.
+pub fn relax_elf64_gotpcrel_relocations(elf: &mut [u8]) -> Result<usize, String> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err("Not a valid 64-bit little-endian ELF object".to_string());
+    }
+    let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
+    if e_machine != 62 {
+        return Err(format!("Expected EM_X86_64 (62), got {e_machine}"));
+    }
+    let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes([elf[58], elf[59]]) as usize;
+    let e_shnum = u16::from_le_bytes([elf[60], elf[61]]) as usize;
+    if e_shentsize < 64 || e_shoff + e_shentsize * e_shnum > elf.len() {
+        return Err("Invalid ELF64 section header table bounds".to_string());
+    }
+
+    // Snapshot `(sh_type, sh_offset, sh_size, sh_info, sh_entsize)` for all sections
+    let mut secs = Vec::with_capacity(e_shnum);
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize;
+        let sh_type = u32::from_le_bytes(elf[sh + 4..sh + 8].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
+        let sh_size = u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
+        let sh_info = u32::from_le_bytes(elf[sh + 44..sh + 48].try_into().unwrap()) as usize;
+        let sh_entsize = u64::from_le_bytes(elf[sh + 56..sh + 64].try_into().unwrap()) as usize;
+        secs.push((sh_type, sh_offset, sh_size, sh_info, sh_entsize));
+    }
+
+    const SHT_RELA: u32 = 4;
+    const R_X86_64_PC32: u32 = 2;
+    const R_X86_64_PLT32: u32 = 4;
+    const R_X86_64_GOTPCREL: u32 = 9;
+    const R_X86_64_GOTPCRELX: u32 = 41;
+    const R_X86_64_REX_GOTPCRELX: u32 = 42;
+
+    let mut relaxed_count = 0usize;
+    for &(sh_type, rela_off, rela_size, target_idx, entsize) in &secs {
+        if sh_type != SHT_RELA || entsize < 24 || rela_size == 0 {
+            continue;
+        }
+        if target_idx >= secs.len() || rela_off + rela_size > elf.len() {
+            continue;
+        }
+        let (_, tgt_off, tgt_size, _, _) = secs[target_idx];
+        if tgt_off + tgt_size > elf.len() {
+            continue;
+        }
+        let count = rela_size / entsize;
+        for r in 0..count {
+            let ro = rela_off + r * entsize;
+            let r_offset = u64::from_le_bytes(elf[ro..ro + 8].try_into().unwrap()) as usize;
+            let r_info = u64::from_le_bytes(elf[ro + 8..ro + 16].try_into().unwrap());
+            let r_type = (r_info & 0xFFFF_FFFF) as u32;
+            if r_type != R_X86_64_GOTPCREL
+                && r_type != R_X86_64_GOTPCRELX
+                && r_type != R_X86_64_REX_GOTPCRELX
+            {
+                continue;
+            }
+            if r_offset < 2 || r_offset + 4 > tgt_size {
+                return Err(format!("GOTPCREL r_offset 0x{r_offset:X} out of section bounds"));
+            }
+            let ins_pos = tgt_off + r_offset;
+            let b_m2 = elf[ins_pos - 2];
+            let b_m1 = elf[ins_pos - 1];
+
+            let new_type = if b_m2 == 0x8B && (b_m1 & 0xC7) == 0x05 {
+                // `mov sym@GOTPCREL(%rip), %reg` -> `lea sym(%rip), %reg`
+                elf[ins_pos - 2] = 0x8D;
+                R_X86_64_PC32
+            } else if b_m2 == 0xFF && b_m1 == 0x15 {
+                // `call *sym@GOTPCREL(%rip)` -> `cs call sym`
+                elf[ins_pos - 2] = 0x2E;
+                elf[ins_pos - 1] = 0xE8;
+                R_X86_64_PLT32
+            } else if b_m2 == 0xFF && b_m1 == 0x25 {
+                // `jmp *sym@GOTPCREL(%rip)` -> `cs jmp sym`
+                elf[ins_pos - 2] = 0x2E;
+                elf[ins_pos - 1] = 0xE9;
+                R_X86_64_PLT32
+            } else {
+                return Err(format!(
+                    "Unhandled GOTPCREL instruction bytes {:02X} {:02X} at +0x{:X} (type {})",
+                    b_m2, b_m1, r_offset, r_type
+                ));
+            };
+
+            let new_info = (r_info & !0xFFFF_FFFFu64) | (new_type as u64);
+            elf[ro + 8..ro + 16].copy_from_slice(&new_info.to_le_bytes());
+            relaxed_count += 1;
+        }
+    }
+
+    Ok(relaxed_count)
+}
+
 /// Builds `target/release/vmem_zram.sys` (Windows WDM) or `target/release/vmem_zram.ko` (Linux Kbuild).
 #[cfg(windows)]
 pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String> {
@@ -386,6 +485,16 @@ pub fn build_zram_kernel_driver(workspace_root: &Path) -> Result<PathBuf, String
         ])
         .arg(&rust_obj)
         .output();
+
+    // Relax any `R_X86_64_GOTPCREL` (type 9/41/42) emitted by LLVM into Linux-kernel-native
+    // `R_X86_64_PC32` / `R_X86_64_PLT32` before Kbuild `ld -r` links `vmem_zram.ko`!
+    let mut obj_bytes = std::fs::read(&rust_obj)
+        .map_err(|e| format!("Failed to read `{}`: {e}", rust_obj.display()))?;
+    let relaxed = relax_elf64_gotpcrel_relocations(&mut obj_bytes)?;
+    if relaxed > 0 {
+        std::fs::write(&rust_obj, &obj_bytes)
+            .map_err(|e| format!("Failed to write relaxed `{}`: {e}", rust_obj.display()))?;
+    }
 
     // Linux 6.13+ / 7.0 Kbuild changes CWD to `M=` and drops implicit `.o_shipped` unpacking
     // for external modules: instantiate `vmem_zram_rust.o` + `.vmem_zram_rust.o.cmd` directly too!

@@ -515,4 +515,32 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(parsed_z.compressed_pool_bytes, 67_108_864);
     let uffd_probe = crate::os_pager::run_linux_userfaultfd_benchmark(32);
     assert_eq!(uffd_probe.total_pages, 32);
+
+    // 7. ELF64 `R_X86_64_GOTPCREL` (type 9) -> `R_X86_64_PC32` (`mov` -> `lea`) relaxer unit test
+    let mut mock_elf = vec![0u8; 256];
+    mock_elf[0..4].copy_from_slice(b"\x7fELF");
+    mock_elf[4] = 2; // ELFCLASS64
+    mock_elf[5] = 1; // ELFDATA2LSB
+    mock_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    mock_elf[40..48].copy_from_slice(&128u64.to_le_bytes()); // e_shoff = 128
+    mock_elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+    mock_elf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum = 2
+    // Section 0 (.text at offset 64, size 16): `48 8B 05 00 00 00 00` (`movq sym@GOTPCREL(%rip), %rax`)
+    mock_elf[64..71].copy_from_slice(&[0x48, 0x8B, 0x05, 0, 0, 0, 0]);
+    mock_elf[128 + 24..128 + 32].copy_from_slice(&64u64.to_le_bytes());
+    mock_elf[128 + 32..128 + 40].copy_from_slice(&16u64.to_le_bytes());
+    // Section 1 (.rela.text at offset 80, size 24, sh_info = 0, entsize = 24)
+    mock_elf[80..88].copy_from_slice(&3u64.to_le_bytes()); // r_offset = 3 (disp32 after 48 8B 05)
+    mock_elf[88..96].copy_from_slice(&((1u64 << 32) | 9u64).to_le_bytes()); // R_X86_64_GOTPCREL = 9
+    mock_elf[96..104].copy_from_slice(&(-4i64).to_le_bytes());
+    mock_elf[192 + 4..192 + 8].copy_from_slice(&4u32.to_le_bytes()); // SHT_RELA
+    mock_elf[192 + 24..192 + 32].copy_from_slice(&80u64.to_le_bytes());
+    mock_elf[192 + 32..192 + 40].copy_from_slice(&24u64.to_le_bytes());
+    mock_elf[192 + 44..192 + 48].copy_from_slice(&0u32.to_le_bytes());
+    mock_elf[192 + 56..192 + 64].copy_from_slice(&24u64.to_le_bytes());
+    let relaxed = crate::driver_ctl::relax_elf64_gotpcrel_relocations(&mut mock_elf).unwrap();
+    assert_eq!(relaxed, 1);
+    assert_eq!(mock_elf[65], 0x8D, "0x8B MOV must relax to 0x8D LEA");
+    let new_info = u64::from_le_bytes(mock_elf[88..96].try_into().unwrap());
+    assert_eq!(new_info & 0xFFFF_FFFF, 2, "Relocation must become R_X86_64_PC32 (2)");
 }

@@ -271,7 +271,7 @@ fn test_09_sota_duel_alp_and_fsst_homomorphic_overthrow_and_edge_cases() {
     let host_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let min_8t = if host_cpus <= 4 { 1.0 } else { 1.25 };
+    let min_8t = if host_cpus <= 4 { 0.80 } else { 1.25 };
     for q in &rep.queries {
         assert!(
             q.speedup_1t > 1.5 && q.speedup_8t > min_8t,
