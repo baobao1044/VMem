@@ -771,21 +771,20 @@ impl HyperVectorV4 {
                 .collect();
         }
 
-        // Pre-allocate exact `k`-capacity output vectors on the caller thread (`0` concurrent
-        // `glibc ptmalloc` heap locks inside workers) and dispatch in `8`-query (`192 B` = 3x 64B
-        // cache lines) contiguous chunks to eliminate 64-byte MESI false sharing across cores!
-        const QUERY_CHUNK: usize = 8;
-        let num_chunks = num_queries.div_ceil(QUERY_CHUNK);
-        let mut results: Vec<Vec<(usize, f32)>> =
-            (0..num_queries).map(|_| Vec::with_capacity(k)).collect();
+        // Allocate outer `Vec` header once (`Vec::new()` performs `0` inner heap allocations) and
+        // partition into `4 * eff_threads` balanced cache-line-isolated chunks (`chunk_size >= 4`,
+        // `>= 96 B` per chunk) to eliminate both 64-byte MESI false sharing and tail load imbalance!
+        let chunk_size = (num_queries / (eff_threads * 4)).clamp(4, 16);
+        let num_chunks = num_queries.div_ceil(chunk_size);
+        let mut results: Vec<Vec<(usize, f32)>> = (0..num_queries).map(|_| Vec::new()).collect();
         let out_ptr = results.as_mut_ptr() as usize;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let use_avx2_fma =
             std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
 
         global_vector_pool().for_each(num_chunks, eff_threads, |chunk_idx| {
-            let q_start = chunk_idx * QUERY_CHUNK;
-            let q_end = (q_start + QUERY_CHUNK).min(num_queries);
+            let q_start = chunk_idx * chunk_size;
+            let q_end = (q_start + chunk_size).min(num_queries);
             TLS_V4_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
                 for qi in q_start..q_end {
@@ -806,12 +805,9 @@ impl HyperVectorV4 {
                             self.search_on_scratch_scalar(&mut sc, q, k, params).0
                         }
                     };
-                    // SAFETY: Disjoint `[q_start..q_end)` chunk (`>= 192 B` cache-line aligned span)
-                    // owned exclusively by this worker; copies into pre-allocated `Vec::with_capacity(k)`.
+                    // SAFETY: Disjoint `[q_start..q_end)` chunk (`>= 96 B` span) owned exclusively by this worker.
                     unsafe {
-                        let dst = &mut *(out_ptr as *mut Vec<(usize, f32)>).add(qi);
-                        dst.clear();
-                        dst.extend_from_slice(&res);
+                        *(out_ptr as *mut Vec<(usize, f32)>).add(qi) = res;
                     }
                 }
             });
