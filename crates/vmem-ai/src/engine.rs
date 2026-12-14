@@ -10,10 +10,14 @@
 //! - Single-pass batched [`Exact-Tree-Spec`](crate::exact_spec_tree) verification (`100.000%` greedy parity),
 //! - Zero-hardcode real `.gguf` inspection & lossless tensor ingestion via `vmem_gguf`.
 
+use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
 
-use hyperram_vram::{f16_to_f32_soft, f32_to_f16_soft, list_opencl_gpus};
+use hyperram_vram::opencl::{CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_MEM_WRITE_ONLY};
+use hyperram_vram::{
+    f16_to_f32_soft, f32_to_f16_soft, list_opencl_gpus, ClEventGuard, GpuContext,
+};
 use vmem_gguf::{
     dequantize_gguf_bytes, find_tensor_across_shards, open_gguf_shards, read_exact_at, GgmlType,
     GgufFile,
@@ -23,7 +27,10 @@ use crate::exact_1m_attn::{ExactKvPageTree, HBB_FP16_HALF_ULP_TAU, HBB_PAGE_TOKE
 use crate::exact_spec_tree::{
     argmax_f32, verify_tree_greedy, SpecCandidateTree, SuffixTreeDrafter,
 };
-use crate::tw_df11::{f32_to_bf16_round_nearest_even, TwDf11Matrix, TwFloatKind};
+use crate::tw_df11::{
+    cosine_f32, f32_to_bf16_round_nearest_even, GpuTwDf11Matrix, TwDf11Matrix, TwFloatKind,
+    TW_DF11_OPENCL_SOURCE,
+};
 
 pub struct TransformerLayerWeights {
     pub wq: TwDf11Matrix,
@@ -560,4 +567,535 @@ pub fn run_exact_tree_spec_benchmark(steps: usize, max_tree_nodes: usize) -> Res
     let exact_match = baseline == spec_out && baseline == adv_out;
     let _ = passes;
     Ok((b1_ms, spec_ms, mean_acc, exact_match))
+}
+
+#[derive(Debug, Clone)]
+pub struct RealTensorAuditRow {
+    pub name: String,
+    pub dtype: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub raw_bytes: usize,
+    pub tw_df11_bytes: usize,
+    pub bpw: f64,
+    pub bit_exact: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RealCheckpointApexReport {
+    pub file_path: String,
+    pub format: String,
+    pub file_size_bytes: u64,
+    pub tensors_audited: Vec<RealTensorAuditRow>,
+    pub total_audited_raw_bytes: usize,
+    pub total_audited_tw_bytes: usize,
+    pub mean_bpw: f64,
+    pub gpu_gemm_results: Vec<(String, String, usize, f64, f64, f64, f64)>, // (gpu, tensor, B, raw_ms, tw_ms, gbps, cos)
+    pub gpu_pingpong_results: Vec<(String, usize, usize, usize, f64, f64, f64, f64)>, // (gpu, slabs, raw_b, tw_b, raw_ms, pp_ms, speedup, cos)
+}
+
+struct Discovered2dSlice {
+    name: String,
+    dtype_label: String,
+    kind: TwFloatKind,
+    is_raw_u16: bool,
+    ggml_type: Option<GgmlType>,
+    abs_offset: u64,
+    byte_len: usize,
+    rows: usize,
+    cols: usize,
+}
+
+fn parse_safetensors_2d_slices(file: &File, file_len: u64) -> Result<Vec<Discovered2dSlice>, String> {
+    if file_len < 16 {
+        return Err("safetensors file too small".to_string());
+    }
+    let mut hdr_len_b = [0u8; 8];
+    read_exact_at(file, 0, &mut hdr_len_b)?;
+    let hdr_len = u64::from_le_bytes(hdr_len_b) as usize;
+    if hdr_len == 0 || hdr_len > 64 * 1024 * 1024 || (8 + hdr_len as u64) > file_len {
+        return Err(format!("invalid safetensors header length {hdr_len}"));
+    }
+    let mut hdr_bytes = vec![0u8; hdr_len];
+    read_exact_at(file, 8, &mut hdr_bytes)?;
+    let hdr = String::from_utf8_lossy(&hdr_bytes);
+    let data_base = 8 + hdr_len as u64;
+
+    // Minimal zero-dependency scanner over `"tensor_name":{"dtype":"BF16","shape":[R,C],"data_offsets":[S,E]}`
+    let bytes = hdr.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let ks = i + 1;
+            let mut ke = ks;
+            while ke < bytes.len() && bytes[ke] != b'"' {
+                if bytes[ke] == b'\\' {
+                    ke += 1;
+                }
+                ke += 1;
+            }
+            if ke >= bytes.len() {
+                break;
+            }
+            let key = &hdr[ks..ke];
+            i = ke + 1;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\n' || bytes[i] == b'\r') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'{' {
+                    let obj_s = i;
+                    let mut depth = 0i32;
+                    let mut in_str = false;
+                    while i < bytes.len() {
+                        let ch = bytes[i];
+                        if ch == b'"' {
+                            in_str = !in_str;
+                        } else if !in_str {
+                            if ch == b'{' {
+                                depth += 1;
+                            } else if ch == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                        } else if ch == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    let obj = &hdr[obj_s..i];
+                    if key != "__metadata__" {
+                        if let Some(sl) = parse_one_safetensor_entry(key, obj, data_base, file_len) {
+                            out.push(sl);
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_bracket_ints(s: &str, tag: &str) -> Option<Vec<u64>> {
+    let pos = s.find(tag)?;
+    let after = &s[pos + tag.len()..];
+    let lb = after.find('[')?;
+    let rb = after[lb..].find(']')?;
+    let inner = &after[lb + 1..lb + rb];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut nums = Vec::new();
+    for p in inner.split(',') {
+        nums.push(p.trim().parse::<u64>().ok()?);
+    }
+    Some(nums)
+}
+
+fn parse_one_safetensor_entry(
+    name: &str,
+    obj: &str,
+    data_base: u64,
+    file_len: u64,
+) -> Option<Discovered2dSlice> {
+    let (kind, dtype_label, elem_bytes) = if obj.contains("\"BF16\"") {
+        (TwFloatKind::Bf16, "BF16", 2usize)
+    } else if obj.contains("\"F16\"") {
+        (TwFloatKind::Fp16, "F16", 2usize)
+    } else {
+        return None;
+    };
+    let shape = extract_bracket_ints(obj, "\"shape\"")?;
+    let offs = extract_bracket_ints(obj, "\"data_offsets\"")?;
+    if offs.len() != 2 || shape.len() < 2 {
+        return None;
+    }
+    let cols = *shape.last()? as usize;
+    let total_rows: usize = shape[..shape.len() - 1]
+        .iter()
+        .fold(1usize, |acc, &x| acc.saturating_mul(x as usize));
+    if cols < 256 || total_rows < 128 {
+        return None;
+    }
+    // Bound single tensor RAM read to <= 33,554,432 weights (~64 MiB raw) so 12 GiB Colab hosts never OOM
+    let max_rows = (33_554_432usize / cols.max(1)).max(1);
+    let rows = total_rows.min(max_rows);
+    let slice_bytes = rows * cols * elem_bytes;
+    let abs_start = data_base + offs[0];
+    let avail = (offs[1].saturating_sub(offs[0])) as usize;
+    if slice_bytes > avail || abs_start + (slice_bytes as u64) > file_len {
+        return None;
+    }
+    Some(Discovered2dSlice {
+        name: name.to_string(),
+        dtype_label: dtype_label.to_string(),
+        kind,
+        is_raw_u16: true,
+        ggml_type: None,
+        abs_offset: abs_start,
+        byte_len: slice_bytes,
+        rows,
+        cols,
+    })
+}
+
+/// Benchmarks **real untrained-free frontier LLM weights** (`.gguf` OR `.safetensors`, e.g.
+/// `Qwen4-35B-A3B` and `DeepSeek-V4.1-Flash-1214`) through `VMem ApexAI`:
+/// 1. Exhaustive bit-exact `TW-DF11` verification (`0` bits lost!) across up to `8` real weight matrices.
+/// 2. Live GPU In-SRAM `TW-DF11` GEMV/GEMM (`B = 1, 8, 16`) on authentic weights.
+/// 3. Live Out-of-VRAM Dual-Queue `Ping-Pong` (`DMA || Compute`) streaming real checkpoint matrices!
+pub fn bench_real_frontier_checkpoint(path: &Path) -> Result<RealCheckpointApexReport, String> {
+    let file = File::open(path).map_err(|e| format!("Failed opening `{}`: {e}", path.display()))?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let is_st = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("safetensors"))
+        .unwrap_or(false);
+
+    let (format_name, slices, opt_gguf): (String, Vec<Discovered2dSlice>, Option<GgufFile>) = if is_st {
+        let mut s = parse_safetensors_2d_slices(&file, file_len)?;
+        s.sort_by(|a, b| (b.rows * b.cols).cmp(&(a.rows * a.cols)));
+        ("SafeTensors (Untouched BF16/F16)".to_string(), s, None)
+    } else {
+        let g = GgufFile::open(path)?;
+        let mut s = Vec::new();
+        for t in &g.tensors {
+            if t.dims.len() >= 2 && !t.name.contains("token_embd") {
+                let cols = t.dims[0] as usize;
+                let total_rows: usize = t.dims[1..]
+                    .iter()
+                    .fold(1usize, |acc, &x| acc.saturating_mul(x as usize));
+                if cols < 256 || total_rows < 128 {
+                    continue;
+                }
+                if t.ggml_type == GgmlType::Bf16 || t.ggml_type == GgmlType::F16 {
+                    let max_rows = (33_554_432usize / cols.max(1)).max(1);
+                    let rows = total_rows.min(max_rows);
+                    let byte_len = rows * cols * 2;
+                    if byte_len as u64 <= t.byte_len {
+                        s.push(Discovered2dSlice {
+                            name: t.name.clone(),
+                            dtype_label: t.ggml_type.name().to_string(),
+                            kind: if t.ggml_type == GgmlType::Bf16 {
+                                TwFloatKind::Bf16
+                            } else {
+                                TwFloatKind::Fp16
+                            },
+                            is_raw_u16: true,
+                            ggml_type: Some(t.ggml_type),
+                            abs_offset: t.abs_offset,
+                            byte_len,
+                            rows,
+                            cols,
+                        });
+                    }
+                } else if total_rows * cols <= 16_777_216 {
+                    s.push(Discovered2dSlice {
+                        name: t.name.clone(),
+                        dtype_label: format!("{}->BF16", t.ggml_type.name()),
+                        kind: TwFloatKind::Bf16,
+                        is_raw_u16: false,
+                        ggml_type: Some(t.ggml_type),
+                        abs_offset: t.abs_offset,
+                        byte_len: t.byte_len as usize,
+                        rows: total_rows,
+                        cols,
+                    });
+                }
+            }
+        }
+        s.sort_by(|a, b| {
+            b.is_raw_u16
+                .cmp(&a.is_raw_u16)
+                .then_with(|| (b.rows * b.cols).cmp(&(a.rows * a.cols)))
+        });
+        ("GGUF v2/v3".to_string(), s, Some(g))
+    };
+
+    if slices.is_empty() {
+        return Err(format!("No >=128x256 BF16/F16/2D weight matrices found in `{}`", path.display()));
+    }
+
+    let read_file_ref = opt_gguf.as_ref().map(|g| &g.file).unwrap_or(&file);
+    let take_n = slices.len().min(8);
+    let mut audited = Vec::with_capacity(take_n);
+    let mut total_raw = 0usize;
+    let mut total_tw = 0usize;
+
+    // Keep same-shape tensors for Multi-Layer Ping-Pong Streaming + first primary tensor for GEMM!
+    let primary_shape = (slices[0].rows, slices[0].cols);
+    let mut primary_pair: Option<(String, Vec<u16>, TwDf11Matrix)> = None;
+    let mut stream_tws: Vec<(Vec<u16>, TwDf11Matrix)> = Vec::new();
+
+    for sl in slices.iter().take(take_n) {
+        let mut raw_bytes = vec![0u8; sl.byte_len];
+        read_exact_at(read_file_ref, sl.abs_offset, &mut raw_bytes)?;
+        let mut u16_vec = Vec::with_capacity(sl.rows * sl.cols);
+        if sl.is_raw_u16 {
+            for c in raw_bytes.chunks_exact(2) {
+                u16_vec.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+        } else {
+            let mut fp32 = vec![0.0f32; sl.rows * sl.cols];
+            dequantize_gguf_bytes(sl.ggml_type.unwrap(), &raw_bytes, &mut fp32)?;
+            for v in fp32 {
+                u16_vec.push(f32_to_bf16_round_nearest_even(v));
+            }
+        }
+
+        let tw = TwDf11Matrix::encode(&u16_vec, sl.rows, sl.cols, sl.kind)?;
+        let decoded = tw.decode_to_u16();
+        let bit_exact = decoded == u16_vec;
+        if !bit_exact {
+            return Err(format!("Bit-exact check FAILED on real tensor `{}`!", sl.name));
+        }
+
+        total_raw += tw.raw_bytes();
+        total_tw += tw.compressed_bytes();
+        audited.push(RealTensorAuditRow {
+            name: sl.name.clone(),
+            dtype: sl.dtype_label.clone(),
+            rows: sl.rows,
+            cols: sl.cols,
+            raw_bytes: tw.raw_bytes(),
+            tw_df11_bytes: tw.compressed_bytes(),
+            bpw: tw.bits_per_weight(),
+            bit_exact,
+        });
+
+        if primary_pair.is_none() {
+            primary_pair = Some((sl.name.clone(), u16_vec.clone(), tw.clone()));
+        }
+        if (sl.rows, sl.cols) == primary_shape && sl.kind == TwFloatKind::Bf16 && stream_tws.len() < 8 {
+            stream_tws.push((u16_vec, tw));
+        }
+    }
+
+    let mean_bpw = (total_tw as f64 * 8.0) / ((total_raw / 2).max(1) as f64);
+    let mut gpu_gemm_results = Vec::new();
+    let mut gpu_pingpong_results = Vec::new();
+
+    if let Some((tname, raw_u16, tw)) = primary_pair {
+        let rows = tw.rows;
+        let cols = tw.cols;
+        let mut x_all = vec![0.0f32; 16 * cols];
+        let mut rng: u64 = 0x1214_2026_CAFE_BEEF;
+        for x in &mut x_all {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *x = (((rng >> 48) as i16) as f32) / 32768.0;
+        }
+
+        for gpu in list_opencl_gpus() {
+            if let Ok(ctx) = GpuContext::new_profiled(&gpu) {
+                let g_tw = GpuTwDf11Matrix::upload(&ctx, &tw)?;
+                let d_raw = ctx.upload_slice(CL_MEM_READ_ONLY, &raw_u16)?;
+                for &b in &[1usize, 8, 16] {
+                    let xb = &x_all[..b * cols];
+                    let mut y_cpu = vec![0.0f32; b * rows];
+                    tw.cpu_gemm_batch(xb, b, &mut y_cpu);
+
+                    let d_x = ctx.upload_slice(CL_MEM_READ_ONLY, xb)?;
+                    let d_y_tw = ctx.alloc_buffer::<f32>(CL_MEM_WRITE_ONLY, b * rows)?;
+                    let d_y_raw = ctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, b * rows)?;
+
+                    let _ = g_tw.execute_batch(&d_x, &d_y_tw, b, true)?;
+                    let reps = 4usize;
+                    let mut tw_ns = 0u64;
+                    for _ in 0..reps {
+                        tw_ns += g_tw.execute_batch(&d_x, &d_y_tw, b, true)?;
+                    }
+                    let tw_ms = (tw_ns as f64 / reps as f64) / 1e6;
+
+                    let rk = g_tw.raw_bf16_kernel();
+                    let gws_raw = rows.div_ceil(4) * 128;
+                    let run_raw = || -> Result<u64, String> {
+                        rk.set_arg_buffer(0, &d_raw)?;
+                        rk.set_arg_buffer(1, &d_x)?;
+                        rk.set_arg_buffer(2, &d_y_raw)?;
+                        rk.set_arg_val(3, rows as u32)?;
+                        rk.set_arg_val(4, cols as u32)?;
+                        rk.set_arg_val(5, b as u32)?;
+                        rk.set_arg_val(6, 0u32)?;
+                        let ev = ctx.enqueue_1d(rk, gws_raw, 128)?;
+                        ev.hardware_elapsed_ns()
+                    };
+                    let _ = run_raw()?;
+                    let mut raw_ns = 0u64;
+                    for _ in 0..reps {
+                        raw_ns += run_raw()?;
+                    }
+                    let raw_ms = (raw_ns as f64 / reps as f64) / 1e6;
+
+                    let mut y_gpu = vec![0.0f32; b * rows];
+                    ctx.read_buffer(&d_y_tw, &mut y_gpu)?;
+                    let cos = cosine_f32(&y_gpu, &y_cpu);
+                    let gbps = ((rows * cols * 2 * b) as f64 / 1e9) / (tw_ms / 1000.0);
+                    gpu_gemm_results.push((
+                        gpu.device_name.clone(),
+                        tname.clone(),
+                        b,
+                        raw_ms,
+                        tw_ms,
+                        gbps,
+                        cos,
+                    ));
+                }
+            }
+
+            // Real multi-slab Out-of-VRAM Dual-Queue Ping-Pong over `16` passes of real checkpoint weights!
+            if !stream_tws.is_empty() {
+                if let Ok(ctx) = GpuContext::new_fast(&gpu) {
+                    let prog = ctx.build_program_cached(TW_DF11_OPENCL_SOURCE, "", None)?;
+                    let k_raw = prog.create_kernel("raw_bf16_gemm_batch_kernel")?;
+                    let k_tw = prog.create_kernel("tw_df11_gemm_batch_kernel")?;
+                    let batch = 16usize;
+                    let xb = &x_all[..batch * cols];
+                    let total_passes = 16usize;
+
+                    let packed_slabs: Vec<Vec<u32>> =
+                        stream_tws.iter().map(|(_, t)| t.to_packed_gpu_slab()).collect();
+                    let max_words = packed_slabs.iter().map(|p| p.len()).max().unwrap_or(1);
+
+                    let d_raw_slab = ctx.alloc_buffer::<u16>(CL_MEM_READ_ONLY, rows * cols)?;
+                    let d_x = ctx.upload_slice(CL_MEM_READ_ONLY, xb)?;
+                    let d_y = ctx.alloc_buffer::<f32>(CL_MEM_READ_WRITE, batch * rows)?;
+                    let gws_raw = rows.div_ceil(4) * 128;
+                    let gws_tw = rows.div_ceil(4) * 128;
+
+                    // Warmup
+                    ctx.write_buffer(&d_raw_slab, &stream_tws[0].0)?;
+                    k_raw.set_arg_buffer(0, &d_raw_slab)?;
+                    k_raw.set_arg_buffer(1, &d_x)?;
+                    k_raw.set_arg_buffer(2, &d_y)?;
+                    k_raw.set_arg_val(3, rows as u32)?;
+                    k_raw.set_arg_val(4, cols as u32)?;
+                    k_raw.set_arg_val(5, batch as u32)?;
+                    k_raw.set_arg_val(6, 0u32)?;
+                    ctx.enqueue_1d_fast(&k_raw, gws_raw, 128)?;
+                    ctx.finish()?;
+
+                    let mut raw_stream_bytes = 0usize;
+                    let mut tw_stream_bytes = 0usize;
+                    let t_raw = Instant::now();
+                    for step in 0..total_passes {
+                        let (ref rvec, ref twm) = stream_tws[step % stream_tws.len()];
+                        raw_stream_bytes += rvec.len() * 2;
+                        tw_stream_bytes += twm.compressed_bytes();
+                        ctx.write_buffer(&d_raw_slab, rvec)?;
+                        k_raw.set_arg_buffer(0, &d_raw_slab)?;
+                        k_raw.set_arg_buffer(1, &d_x)?;
+                        k_raw.set_arg_buffer(2, &d_y)?;
+                        k_raw.set_arg_val(3, rows as u32)?;
+                        k_raw.set_arg_val(4, cols as u32)?;
+                        k_raw.set_arg_val(5, batch as u32)?;
+                        k_raw.set_arg_val(6, 0u32)?;
+                        ctx.enqueue_1d_fast(&k_raw, gws_raw, 128)?;
+                        ctx.finish()?;
+                    }
+                    let raw_ms = t_raw.elapsed().as_secs_f64() * 1000.0;
+
+                    let banks = [
+                        ctx.alloc_buffer::<u32>(CL_MEM_READ_ONLY, max_words)?,
+                        ctx.alloc_buffer::<u32>(CL_MEM_READ_ONLY, max_words)?,
+                    ];
+                    let warm_ev = unsafe {
+                        ctx.enqueue_write_buffer_async(&banks[0], 0, &packed_slabs[0], &[])?
+                    };
+                    k_tw.set_arg_buffer(0, &banks[0])?;
+                    k_tw.set_arg_buffer(1, &d_x)?;
+                    k_tw.set_arg_buffer(2, &d_y)?;
+                    k_tw.set_arg_val(3, rows as u32)?;
+                    k_tw.set_arg_val(4, cols as u32)?;
+                    k_tw.set_arg_val(5, stream_tws[0].1.tiles_per_row as u32)?;
+                    k_tw.set_arg_val(6, stream_tws[0].1.kind as u32)?;
+                    k_tw.set_arg_val(7, batch as u32)?;
+                    k_tw.set_arg_val(8, 0u32)?;
+                    k_tw.set_arg_val(9, 1.0f32)?;
+                    let _ = ctx.enqueue_1d_after_events(&k_tw, gws_tw, 128, &[warm_ev.raw()])?;
+                    ctx.finish()?;
+
+                    let t_pp = Instant::now();
+                    let mut pending_dma: Option<ClEventGuard> = Some(unsafe {
+                        ctx.enqueue_write_buffer_async(&banks[0], 0, &packed_slabs[0], &[])?
+                    });
+                    let mut bank_cev: [Option<ClEventGuard>; 2] = [None, None];
+                    for step in 0..total_passes {
+                        let dma_ev = pending_dma.take().ok_or("missing real-stream DMA event")?;
+                        if step + 1 < total_passes {
+                            let ni = (step + 1) & 1;
+                            let prior = bank_cev[ni].take();
+                            let w_arr = prior.as_ref().map(|e| [e.raw()]);
+                            let waits: &[hyperram_vram::opencl::ClEvent] = match &w_arr {
+                                Some(a) => a,
+                                None => &[],
+                            };
+                            let next_slab = &packed_slabs[(step + 1) % packed_slabs.len()];
+                            pending_dma = Some(unsafe {
+                                ctx.enqueue_write_buffer_async(&banks[ni], 0, next_slab, waits)?
+                            });
+                        }
+                        let cur_tw = &stream_tws[step % stream_tws.len()].1;
+                        k_tw.set_arg_buffer(0, &banks[step & 1])?;
+                        k_tw.set_arg_buffer(1, &d_x)?;
+                        k_tw.set_arg_buffer(2, &d_y)?;
+                        k_tw.set_arg_val(3, rows as u32)?;
+                        k_tw.set_arg_val(4, cols as u32)?;
+                        k_tw.set_arg_val(5, cur_tw.tiles_per_row as u32)?;
+                        k_tw.set_arg_val(6, cur_tw.kind as u32)?;
+                        k_tw.set_arg_val(7, batch as u32)?;
+                        k_tw.set_arg_val(8, 0u32)?;
+                        k_tw.set_arg_val(9, 1.0f32)?;
+                        let wd = [dma_ev.raw()];
+                        let cev = ctx.enqueue_1d_after_events(&k_tw, gws_tw, 128, &wd)?;
+                        bank_cev[step & 1] = Some(cev);
+                    }
+                    ctx.finish_dma()?;
+                    ctx.finish()?;
+                    let pp_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut y_last_gpu = vec![0.0f32; batch * rows];
+                    ctx.read_buffer(&d_y, &mut y_last_gpu)?;
+                    let mut y_last_cpu = vec![0.0f32; batch * rows];
+                    stream_tws[(total_passes - 1) % stream_tws.len()]
+                        .1
+                        .cpu_gemm_batch(xb, batch, &mut y_last_cpu);
+                    let cos = cosine_f32(&y_last_gpu, &y_last_cpu);
+                    gpu_pingpong_results.push((
+                        gpu.device_name.clone(),
+                        total_passes,
+                        raw_stream_bytes,
+                        tw_stream_bytes,
+                        raw_ms,
+                        pp_ms,
+                        raw_ms / pp_ms.max(1e-6),
+                        cos,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(RealCheckpointApexReport {
+        file_path: path.display().to_string(),
+        format: format_name,
+        file_size_bytes: file_len,
+        tensors_audited: audited,
+        total_audited_raw_bytes: total_raw,
+        total_audited_tw_bytes: total_tw,
+        mean_bpw,
+        gpu_gemm_results,
+        gpu_pingpong_results,
+    })
 }

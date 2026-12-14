@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process;
 
 use vmem_ai::{
-    inspect_and_prepare_real_gguf, run_1m_exact_attention_benchmark, run_exact_tree_spec_benchmark,
-    run_out_of_vram_pingpong_benchmark, run_tw_df11_benchmark,
+    bench_real_frontier_checkpoint, inspect_and_prepare_real_gguf, run_1m_exact_attention_benchmark,
+    run_exact_tree_spec_benchmark, run_out_of_vram_pingpong_benchmark, run_tw_df11_benchmark,
 };
 
 fn arg_usize(args: &[String], flag: &str, default: usize) -> usize {
@@ -28,6 +28,7 @@ fn print_usage() {
     eprintln!("  vmem-ai bench-tree [--steps 48] [--nodes 16]");
     eprintln!("  vmem-ai bench-all");
     eprintln!("  vmem-ai inspect-gguf <first_shard.gguf>");
+    eprintln!("  vmem-ai bench-real <checkpoint.gguf_or_safetensors>");
 }
 
 fn run_1m_cmd(args: &[String]) {
@@ -211,6 +212,69 @@ fn main() {
                 Ok(rep) => println!("{rep:#?}"),
                 Err(e) => {
                     eprintln!("inspect-gguf failed: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "bench-real" => {
+            let Some(p) = args.get(2) else {
+                eprintln!("Usage: vmem-ai bench-real <checkpoint.gguf_or_safetensors>");
+                process::exit(2);
+            };
+            match bench_real_frontier_checkpoint(Path::new(p)) {
+                Ok(r) => {
+                    println!("========================================================================================");
+                    println!("  VMEM APEXAI — REAL FRONTIER CHECKPOINT AUDIT & GPU STREAM (`0` BITS LOST)");
+                    println!("========================================================================================");
+                    println!(
+                        "  File   : `{}` ({}, {:.2} GiB)",
+                        r.file_path,
+                        r.format,
+                        r.file_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    println!(
+                        "  Summary: Audited {} real matrices | Raw = {:.2} MiB -> TW-DF11 = {:.2} MiB ({:.2} bpw, {:.2}x denser, ALL Bit-Exact=true)",
+                        r.tensors_audited.len(),
+                        r.total_audited_raw_bytes as f64 / 1_048_576.0,
+                        r.total_audited_tw_bytes as f64 / 1_048_576.0,
+                        r.mean_bpw,
+                        r.total_audited_raw_bytes as f64 / (r.total_audited_tw_bytes.max(1) as f64)
+                    );
+                    for t in &r.tensors_audited {
+                        println!(
+                            "    - `{}` [{}] {}x{} : {:.2} -> {:.2} MiB ({:.2} bpw, bit_exact={})",
+                            t.name,
+                            t.dtype,
+                            t.rows,
+                            t.cols,
+                            t.raw_bytes as f64 / 1_048_576.0,
+                            t.tw_df11_bytes as f64 / 1_048_576.0,
+                            t.bpw,
+                            t.bit_exact
+                        );
+                    }
+                    if !r.gpu_gemm_results.is_empty() {
+                        println!("  --- Live GPU In-SRAM TW-DF11 GEMV/GEMM on Real Trained Weights ---");
+                        for (gpu, tn, b, raw_ms, tw_ms, gbps, cos) in &r.gpu_gemm_results {
+                            println!(
+                                "    [{gpu}] `{tn}` B={b:2} : Raw BF16={raw_ms:.4} ms | TW-DF11={tw_ms:.4} ms ({:.2}x) | {gbps:.2} GB/s | cos={cos:.6}",
+                                raw_ms / tw_ms.max(1e-6)
+                            );
+                        }
+                    }
+                    if !r.gpu_pingpong_results.is_empty() {
+                        println!("  --- Live Out-of-VRAM Dual-Queue Ping-Pong Streaming on Real Trained Weights ---");
+                        for (gpu, passes, rb, tb, rms, pms, sp, cos) in &r.gpu_pingpong_results {
+                            println!(
+                                "    [{gpu}] {passes} passes : Raw={:.2} MiB ({rms:.2} ms) -> TW-DF11 Async PingPong={:.2} MiB ({pms:.2} ms) | {sp:.2}x faster | cos={cos:.6}",
+                                *rb as f64 / 1_048_576.0,
+                                *tb as f64 / 1_048_576.0
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bench-real failed: {e}");
                     process::exit(1);
                 }
             }

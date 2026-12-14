@@ -18,8 +18,8 @@ pub mod multi_tier_stream;
 pub mod tw_df11;
 
 pub use engine::{
-    inspect_and_prepare_real_gguf, run_exact_tree_spec_benchmark, RealGgufInspectReport,
-    UntouchedLlm,
+    bench_real_frontier_checkpoint, inspect_and_prepare_real_gguf, run_exact_tree_spec_benchmark,
+    RealCheckpointApexReport, RealGgufInspectReport, RealTensorAuditRow, UntouchedLlm,
 };
 pub use exact_1m_attn::{
     run_1m_exact_attention_benchmark, Exact1MContextBenchReport, ExactKvPagePayload,

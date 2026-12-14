@@ -511,9 +511,9 @@ __kernel void hbb_score_pages_kernel(
     const uint lane = lid & 31u;
     const uint p = (uint)get_group_id(0) * 4u + warp_id;
 
-    __local float l_q[256];
+    __local float l_q[512];
     __local float l_red[4][32];
-    for (uint d = lid; d < head_dim && d < 256u; d += 128u) {
+    for (uint d = lid; d < head_dim && d < 512u; d += 128u) {
         l_q[d] = q_vec[d];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -552,11 +552,11 @@ __kernel void hbb_flash_decode_active_pages_kernel(
     const uint lid = (uint)get_local_id(0);
     const uint lsz = (uint)get_local_size(0); // 128 threads
 
-    __local float l_q[256];
+    __local float l_q[512];
     __local float l_score[128];
     __local float l_z;
 
-    for (uint d = lid; d < head_dim && d < 256u; d += lsz) {
+    for (uint d = lid; d < head_dim && d < 512u; d += lsz) {
         l_q[d] = q_vec[d];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -582,7 +582,10 @@ __kernel void hbb_flash_decode_active_pages_kernel(
     }
 
     float z_sum = 0.0f;
-    float o_dim = 0.0f;
+    float o_dim0 = 0.0f;
+    float o_dim1 = 0.0f;
+    float o_dim2 = 0.0f;
+    float o_dim3 = 0.0f;
     for (uint t0 = 0u; t0 < total_active_tokens; t0 += 128u) {
         const uint count = min(128u, total_active_tokens - t0);
         const uint t = t0 + lid;
@@ -600,8 +603,18 @@ __kernel void hbb_flash_decode_active_pages_kernel(
         for (uint i = 0u; i < count; ++i) {
             const float wi = l_score[i];
             if (lid == 0u) z_sum += wi;
+            const uint vbase = (t0 + i) * head_dim;
             if (lid < head_dim) {
-                o_dim = mad(wi, hbb_f16_to_f32((uint)active_v_fp16[(t0 + i) * head_dim + lid]), o_dim);
+                o_dim0 = mad(wi, hbb_f16_to_f32((uint)active_v_fp16[vbase + lid]), o_dim0);
+            }
+            if (lid + 128u < head_dim) {
+                o_dim1 = mad(wi, hbb_f16_to_f32((uint)active_v_fp16[vbase + lid + 128u]), o_dim1);
+            }
+            if (lid + 256u < head_dim) {
+                o_dim2 = mad(wi, hbb_f16_to_f32((uint)active_v_fp16[vbase + lid + 256u]), o_dim2);
+            }
+            if (lid + 384u < head_dim) {
+                o_dim3 = mad(wi, hbb_f16_to_f32((uint)active_v_fp16[vbase + lid + 384u]), o_dim3);
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -609,9 +622,10 @@ __kernel void hbb_flash_decode_active_pages_kernel(
     if (lid == 0u) l_z = z_sum;
     barrier(CLK_LOCAL_MEM_FENCE);
     const float inv_z = (l_z > 0.0f) ? (1.0f / l_z) : 0.0f;
-    if (lid < head_dim) {
-        out_vec[lid] = o_dim * inv_z;
-    }
+    if (lid < head_dim) out_vec[lid] = o_dim0 * inv_z;
+    if (lid + 128u < head_dim) out_vec[lid + 128u] = o_dim1 * inv_z;
+    if (lid + 256u < head_dim) out_vec[lid + 256u] = o_dim2 * inv_z;
+    if (lid + 384u < head_dim) out_vec[lid + 384u] = o_dim3 * inv_z;
 }
 "#;
 
@@ -643,7 +657,7 @@ pub fn run_1m_exact_attention_benchmark(
     head_dim: usize,
     needle_token_pos: usize,
 ) -> Result<Exact1MContextBenchReport, String> {
-    let head_dim = head_dim.clamp(32, 128);
+    let head_dim = head_dim.clamp(32, 512);
     let num_pages = context_tokens.div_ceil(HBB_PAGE_TOKENS);
     let mut tree = ExactKvPageTree::new(head_dim);
 
