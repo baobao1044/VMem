@@ -186,6 +186,11 @@ mod win_kernel_nt {
             prev: *mut TokenPrivileges,
             ret_len: *mut u32,
         ) -> i32;
+        fn CheckTokenMembership(
+            token_handle: Handle,
+            sid_to_check: *const u8,
+            is_member: *mut i32,
+        ) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -206,7 +211,22 @@ mod win_kernel_nt {
     }
 
     pub fn is_current_process_elevated() -> bool {
+        // S-1-5-32-544 (BUILTIN\Administrators): matches Windows IsInRole(Administrator), accurately
+        // returning `false` even on SAFER / `runas /trustlevel:0x20000` restricted Ring-3 tokens!
+        #[repr(C, align(4))]
+        struct AdminSid([u8; 16]);
+        let admin_sid = AdminSid([
+            1, 2, 0, 0, 0, 0, 0, 5, // Revision 1, SubAuthCount 2, SECURITY_NT_AUTHORITY (5)
+            32, 0, 0, 0,            // SECURITY_BUILTIN_DOMAIN_RID (32)
+            0x20, 0x02, 0, 0,       // DOMAIN_ALIAS_RID_ADMINS (544 = 0x220)
+        ]);
         unsafe {
+            let mut is_member: i32 = 0;
+            if CheckTokenMembership(null_mut(), admin_sid.0.as_ptr(), &mut is_member) != 0
+                && is_member == 0
+            {
+                return false;
+            }
             let mut tok: Handle = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
                 return false;
