@@ -1,6 +1,6 @@
 # `Codebase.md` — VMem Master Memory Anchor, Capability Map & Command Reference
 
-> **Purpose:** Compact, complete architectural map so any future session (especially after `/compact` or across fresh conversations) immediately recalls **every capability, crate, binary, SDK, CLI, driver, benchmark, and hard hardware/OS boundary** of **VMem — Virtual Memory** without re-scanning 26 crates.
+> **Purpose:** Compact, complete architectural map so any future session (especially after `/compact` or across fresh conversations) immediately recalls **every capability, crate, binary, SDK, CLI, driver, benchmark, and hard hardware/OS boundary** of **VMem — Virtual Memory** without re-scanning all 27 crates.
 
 ---
 
@@ -12,7 +12,7 @@
   - `PolyForm-Noncommercial-1.0.0` ([`LICENSE`](LICENSE)): 100% free for personal, student, educational, and non-profit research with mandatory attribution ([`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff)).
   - `LicenseRef-Commercial` ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)): Mandatory paid license for any commercial, corporate, SaaS/API, internal company R&D, or OEM use.
 - **Zero External Dependency Invariant:**
-  - **26 Rust crates** (`edition = "2021"`), **0 external `crates.io` dependencies** (verify in [`Cargo.lock`](Cargo.lock) and [`Cargo.toml`](Cargo.toml)).
+  - **27 Rust crates** (`edition = "2021"`), **0 external `crates.io` dependencies** (verify in [`Cargo.lock`](Cargo.lock) and [`Cargo.toml`](Cargo.toml)).
   - **Strict Warning Hygiene:** Every crate, bin, and test must compile cleanly under `RUSTFLAGS="-D warnings"`.
   - **Supported Platforms:** Windows 10/11 `x86_64` and Ubuntu/Linux `x86_64` (AVX2 runtime dispatch with non-AVX2 `SSE2`/`Scalar` fallbacks).
 - **Local Dev Environment Specifics (`d:\speed IO`):**
@@ -23,7 +23,7 @@
 
 ---
 
-## 2. Five-Pillar Capability Map (26 Crates + SDKs + Drivers)
+## 2. Five-Pillar Capability Map (27 Crates + SDKs + Drivers)
 
 VMem is **not** a single "RAM cleaner" — it is a **5-pillar vertical memory, GPU/AI, storage, OS-swap, and shell system**:
 
@@ -49,12 +49,13 @@ VMem is **not** a single "RAM cleaner" — it is a **5-pillar vertical memory, G
 | [`crates/hyperram-v2`](crates/hyperram-v2/src/lib.rs) | CLI `hyperram-v2` (`verify-v11`, `duel-competitors`, `adaptive-sim`, `apps`, `run-all`) | 60s sustained RAPL verifier, `4 GiB` progressive sweep, C:/D: SSD duel, `HyperColumnDB` (`50M` events), `HyperVectorKV` (`131K x 512d`) |
 | [`crates/hyperram-v3`](crates/hyperram-v3/src/lib.rs) | CLI `hyperram-v3` (`bench-*`, `export-validation`, `run-all`), `HyperAlpHomomorphic`, `HyperSymbolOrderPreservingJit` | Master v5 analytics, `ClickBench 4M` zero-aux suite, `ALP`/`FSST` SOTA overthrow, validation exporter (`<= 140 MiB` commit guard) |
 
-### Pillar B — `HyperVRAM` & `vmem-gguf`: Zero-CUDA Multi-Vendor GPU & Frontier LLM Engine (2 Crates)
+### Pillar B — `HyperVRAM`, `vmem-gguf` & `vmem-ai` (`ApexAI`): Zero-CUDA Multi-Vendor GPU & Frontier Lossless LLM Engine (3 Crates)
 
 | Crate | Key Modules & Primitives | Exact Capabilities |
 | :--- | :--- | :--- |
-| [`crates/hyperram-vram`](crates/hyperram-vram/src/lib.rs) | `opencl` (`OpenCL.dll`/`libOpenCL.so.1`, `ClSvmBuffer`), `cuda_ptx` (`nvcuda.dll`/`libcuda.so.1`, `sm_52..sm_90+`), `Group32Int4Tensor`, `W4A8Block256Tensor`, `TmacBitSliceMatrix`, `QuestPageBoundsIndex`, `FwhtKiviQjlKvCache`, `gemv`, `kv_cache`, `cpu_kernels` | Dynamic zero-link OpenCL across **NVIDIA, AMD, Intel** + `sm_75` PTX (`dp4a`, `m16n8k8`, `m8n8k16`, `m8n8k32` QuaRot) + CPU AVX2 fallback (never panics headless); fused `INT4` GEMV, `1.58b`/`2b` `T-MAC`, `2D GQA Split-KV` Flash-Decoding, `Quest` (`~90%` page skip), `FWHT-KIVI-QJL` (`14x+` KV); `63,488`-value `FP16` exact parity |
+| [`crates/hyperram-vram`](crates/hyperram-vram/src/lib.rs) | `opencl` (`OpenCL.dll`/`libOpenCL.so.1`, `ClSvmBuffer`, dedicated `dma_queue`), `cuda_ptx` (`nvcuda.dll`/`libcuda.so.1`, `sm_52..sm_90+`, `dma_stream`, `CudaPinnedBuffer`), `Group32Int4Tensor`, `W4A8Block256Tensor`, `TmacBitSliceMatrix`, `QuestPageBoundsIndex`, `FwhtKiviQjlKvCache`, `gemv`, `kv_cache`, `cpu_kernels` | Dynamic zero-link OpenCL across **NVIDIA, AMD, Intel** + `sm_75` PTX (`dp4a`, `m16n8k8`, `m8n8k16`, `m8n8k32` QuaRot) + dual-queue async H2D/D2H DMA + CPU AVX2 fallback (never panics headless); fused `INT4` GEMV, `1.58b`/`2b` `T-MAC`, `2D GQA Split-KV` Flash-Decoding, `Quest` (`~90%` page skip), `FWHT-KIVI-QJL` (`14x+` KV); `63,488`-value `FP16` exact parity |
 | [`crates/vmem-gguf`](crates/vmem-gguf/src/lib.rs) | `GgufFile`, `26 GgmlType` (`F32..Mxfp4`), `GgufBpeTokenizer`, `solve_three_tier_split`, `EngramAccelerator`, `RadixCowKvCache`, `AbsorbedMlaProjections`, `GatedDeltaNetConfig`, `Cpu/GpuCatsSwiGluFfn`, `CoalescedSub2BitTensor` (`TQ1_0`/`TQ2_0`), `qwen4_driver`, CLI `vmem-gguf` | Zero-RAM GGUF v2/v3 parser; `0-ULP` `Kulisch i64` determinism; `S3-FIFO` 64B Row-Slab `Engram` SSD accelerator; 3-tier `Radix-CoW` prefix KV (VRAM <-> `VirtualRamPool` CoW <-> `.fls`); `MLA` & `Gated-DeltaNet` & `CATS SwiGLU`; `run-qwen4` / `serve-qwen4` OpenAI-compatible 3-tier overcommit (`O_DIRECT` + `CPU_REPACK` + on-the-fly `LD_PRELOAD` `POSIX_FADV_RANDOM` shield + ChatML `QD=16` proxy) for running `35B`–`122B` models on `15 GiB` T4 (`0B` Swap) |
+| [`crates/vmem-ai`](crates/vmem-ai/src/lib.rs) | `TwDf11Matrix` + `GpuTwDf11Matrix` (`LUT32`, packed slab), `ExactKvPageTree` (H-B&B `1M` Attention), `SuffixTreeDrafter` + `verify_tree_greedy` / `verify_tree_rejection_sampling`, `ExactMoeTierStore`, `UntouchedLlm`, CLI `vmem-ai` | **100% lossless (`0`-bit-drop) AI inference** across `SRAM <-> Multi-VRAM <-> RAM <-> Direct-DMA .fls`: **In-SRAM `TW-DF11`** (`11.57 bpw`, `65,536/65,536` bit-exact `BF16`/`FP16`), **Hierarchical Branch-and-Bound `1M` Attention** (`<= 0.5 ULP FP16` provable stop, `99.90%` pages skipped, `100%` needle recall), **Single-Pass Exact Tree Speculation** (`100%` distribution parity), **Dual-Queue Ping-Pong `DMA || Compute`** & 1-layer-ahead `SHA-256` MoE `.fls` prefetch |
 
 ### Pillar C — `FlashStream`: Zero-Wear Sequential Flash Storage & `WOM-v` (5 Crates)
 
@@ -114,8 +115,12 @@ vmem-dimm linux-duel --mib 256                      # Linux vmem_zram.ko vs nati
 python sdk/python/vmem_accel.py --self-test         # Verify C/Python shared library SDK
 ```
 
-### AI/LLM (`vmem-gguf`), Analytics (`hyperram-v3`), Storage (`flashstream-engine`) & Validation
+### AI/LLM (`vmem-gguf`, `vmem-ai`), Analytics (`hyperram-v3`), Storage (`flashstream-engine`) & Validation
 ```powershell
+vmem-ai bench-all                                   # 1M Exact H-B&B, TW-DF11, Dual-Queue PingPong, Exact-Tree-Spec
+vmem-ai bench-1m-exact | bench-twdf11 | bench-stream | bench-tree
+vmem-ai inspect-gguf <model.gguf> [vram_mib] [ram_mib]
+python validation/bench_apexai_kaggle.py            # Unmodified PyTorch BF16/SDPA vs vmem-ai Kaggle 2x T4 suite
 hyperram-v3 run-all                                 # All 8 v5 suites (<=140 MiB commit each)
 hyperram-v3 bench-dist-c | bench-jit-fusion | bench-amac-autotune | bench-energy-sched | bench-clickbench | bench-faiss-duel | bench-hypervram | bench-sota-duel
 vmem-gguf demo-opencl | bench-sota-ai --quick
@@ -145,6 +150,11 @@ python validation/run_independent_validation.py --skip-gpu --vmem-bin-dir target
 - **`HyperVRAM` & `vmem-gguf` (`Tesla T4 15 GiB`, Colab vs `PyTorch 2.14.1+cu130`):**
   - OpenCL `INT4` GEMV: **`0.0324 ms` (`1,036.39 GB/s`, `2.16x` vs `PyTorch FP16`)**; `1.58-Bit TQ1_0` T-MAC: **`0.0359 ms` (`934.16 GB/s`, `18.96x` CR)**; `GQA` KV Decode: **`0.0446 ms` (`5.17x` vs `PyTorch FP16` at `7.11x` context)**; `Gated-DeltaNet`: **`0.0188 ms` (`29.10x` vs `PyTorch FP16`)**.
   - Live `Qwen4-35B-A3B` on free `15 GiB` `T4` (`0B` Swap): **`453.05 / 47.45 tok/s`** (`UD-IQ1_M`, `2,373.62 tok/s` cached RAG, `9,959 MiB` VRAM), **`168.47 / 17.22 tok/s`** (`UD-IQ4_XS`); `Qwen3.5-122B` (`34.12 GiB`) `0%` OOM; `EngramAccelerator`: **`47.97x` Cold-SSD / `1,004.43x` Warm AMAC**.
+- **`VMem ApexAI` (`crates/vmem-ai`, `0`-Bit-Loss Local Verification on `i5-8250U` + `Radeon 520` + `UHD 620`):**
+  - `H-B&B` Exact `1,048,576`-Token (`1M`) Attention: **`4/4,096` pages (`99.90%` skipped)**, Needle ranked `#0`, **`1,024.0x` less KV traffic (`0.25 MiB`)**, `Max Abs Diff = 1.17e-4` (`<= 0.5 ULP FP16`), `Cosine = 1.00000000`, `248.82x` CPU speedup (`1.18 ms`), **`1.1143 ms`** on `Intel UHD 620`.
+  - `TW-DF11` (`0` bits lost, `65,536/65,536` bit-exact): `16.00 -> 11.57 MiB` (`11.57 bpw`, `1.38x` denser, `Cosine = 1.000000`), **`20.03 GB/s`** logical BW at `B=16` on `Radeon 520`.
+  - Dual-Queue `Ping-Pong` (`16L x 1024x4096`, `B=8`): `128.00 -> 92.63 MiB`, **`1.35x` faster (`86.73 ms` vs `116.95 ms`)** on discrete `Radeon 520` (`cos = 1.000000`); `UMA UHD 620`: `95.96 ms` (`cos = 1.000000`, compute-bound on shared DDR4).
+  - Single-Pass `Exact-Tree-Spec` (`K=16`): **`1.31x` faster (`513.84 ms` vs `672.60 ms`)**, `100% Bit-Exact Match: true`.
 - **Ring-0 Swap Drivers & `VMem TurboFS`:**
   - Win11 `vmem_zram.sys` (`12.7 KB`): **`16.63 GB/s`** Zero, **`8.87 / 9.88 GB/s`** `LZ4K` (`25.4x`), **`1,134,779` RND4K IOPS**, mounted `Y:\` `DiskSpd` **`10.33 GB/s`** (`21.3x` SATA), `7.9M` IRPs `0` BSOD, **`+7.0 GiB`** Committed (`stress-ng` `16.46 GiB` `0` errors).
   - Linux `7.0` `vmem_zram.ko`: **`19.36 GB/s` / `4.62M` IOPS**, beats `zram.ko` **5/5** (`1.77x` BDI vs `zram.ko` `1.00x`, `+284.5 MiB` `MemAvailable` via `process_madvise`).

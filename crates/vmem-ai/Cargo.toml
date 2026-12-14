@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-Commercial
+# VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
+# Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
+
+[package]
+name = "vmem-ai"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "VMem ApexAI: 100% Lossless Hierarchical 1M-Context Branch-and-Bound Attention, In-SRAM Tiled-Warp DFloat11, Exact Batched Tree Speculation, and 4-Tier Async Multi-GPU Streaming"
+
+[lib]
+name = "vmem_ai"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vmem-ai"
+path = "src/main.rs"
+
+[dependencies]
+hyperram_vram = { path = "../hyperram-vram" }
+hyperram_varpfor = { path = "../hyperram-varpfor" }
+vmem-gguf = { path = "../vmem-gguf" }
+midas_store = { path = "../midas-store" }
+vector_cdc = { path = "../vector-cdc" }
+
+[lints]
+workspace = true

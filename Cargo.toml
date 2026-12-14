@@ -31,6 +31,7 @@ members = [
     "crates/vmem-gguf",
     "crates/vmem-dimm",
     "crates/vmem-zram",
+    "crates/vmem-ai",
 ]
 
 [workspace.package]

@@ -155,6 +155,17 @@ name = "vector_cdc"
 version = "0.1.0"
 
 [[package]]
+name = "vmem-ai"
+version = "0.1.0"
+dependencies = [
+ "hyperram_varpfor",
+ "hyperram_vram",
+ "midas_store",
+ "vector_cdc",
+ "vmem-gguf",
+]
+
+[[package]]
 name = "vmem-dimm"
 version = "5.3.1"
 dependencies = [

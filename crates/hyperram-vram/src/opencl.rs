@@ -943,6 +943,7 @@ pub struct GpuContext {
     device: ClDeviceId,
     context: ClContext,
     fast_queue: ClCommandQueue,
+    dma_queue: ClCommandQueue,
     profile_queue: Mutex<Option<ClCommandQueue>>,
     using_profile_queue: AtomicBool,
 }
@@ -1000,6 +1001,23 @@ impl GpuContext {
                 ));
             }
 
+            let mut dma_err: i32 = 0;
+            let dma_queue = (api.create_command_queue)(
+                context,
+                device,
+                CL_QUEUE_FAST_PRODUCTION,
+                &mut dma_err,
+            );
+            if dma_queue.is_null() || dma_err != CL_SUCCESS {
+                let _ = (api.release_command_queue)(fast_queue);
+                let _ = (api.release_context)(context);
+                return Err(format!(
+                    "clCreateCommandQueue(dma_queue) failed on `{}`: {} ({dma_err})",
+                    gpu.device_name,
+                    cl_error_name(dma_err)
+                ));
+            }
+
             let init_prof = if eager_profile_queue {
                 let mut p_err: i32 = 0;
                 let pq = (api.create_command_queue)(
@@ -1009,6 +1027,7 @@ impl GpuContext {
                     &mut p_err,
                 );
                 if pq.is_null() || p_err != CL_SUCCESS {
+                    let _ = (api.release_command_queue)(dma_queue);
                     let _ = (api.release_command_queue)(fast_queue);
                     let _ = (api.release_context)(context);
                     return Err(format!(
@@ -1028,6 +1047,7 @@ impl GpuContext {
                 device,
                 context,
                 fast_queue,
+                dma_queue,
                 profile_queue: Mutex::new(init_prof),
                 using_profile_queue: AtomicBool::new(false),
             })
@@ -1038,6 +1058,26 @@ impl GpuContext {
     #[inline]
     pub fn fast_queue_raw(&self) -> ClCommandQueue {
         self.fast_queue
+    }
+
+    /// Raw handle to the dedicated async PCIe DMA `cl_command_queue` (`DMA || Compute` overlap).
+    #[inline]
+    pub fn dma_queue_raw(&self) -> ClCommandQueue {
+        self.dma_queue
+    }
+
+    /// Blocks until all queued operations on the dedicated DMA command queue finish.
+    #[inline]
+    pub fn finish_dma(&self) -> Result<(), String> {
+        let st = unsafe { (self.api.finish)(self.dma_queue) };
+        check_cl(st, "clFinish(dma_queue)")
+    }
+
+    /// Flushes queued async commands on the dedicated DMA command queue without blocking.
+    #[inline]
+    pub fn flush_dma(&self) -> Result<(), String> {
+        let st = unsafe { (self.api.flush)(self.dma_queue) };
+        check_cl(st, "clFlush(dma_queue)")
     }
 
     /// Returns `true` if the most recent dispatch used the hardware-profiled benchmark queue.
@@ -1869,11 +1909,169 @@ impl GpuContext {
         }
         check_cl(st, "clEnqueueWriteBuffer(async)")
     }
+
+    /// Non-blocking (`CL_FALSE`) host-to-VRAM write queued on the **dedicated DMA command queue**,
+    /// optionally gated on `wait_events` and emitting a completion [`ClEventGuard`].
+    ///
+    /// # Safety
+    /// Caller must ensure `data` stays valid and unmodified until the returned [`ClEventGuard`] completes.
+    pub unsafe fn enqueue_write_buffer_async<T: Copy>(
+        &self,
+        buf: &ClBuffer<T>,
+        elem_offset: usize,
+        data: &[T],
+        wait_events: &[ClEvent],
+    ) -> Result<ClEventGuard, String> {
+        if elem_offset.saturating_add(data.len()) > buf.len {
+            return Err(format!(
+                "enqueue_write_buffer_async range {}..{} exceeds buffer capacity {}",
+                elem_offset,
+                elem_offset + data.len(),
+                buf.len
+            ));
+        }
+        let bytes = data.len() * size_of::<T>();
+        if bytes == 0 {
+            return Err("enqueue_write_buffer_async requires non-empty slice".to_string());
+        }
+        let wait_ptr = if wait_events.is_empty() {
+            null()
+        } else {
+            wait_events.as_ptr()
+        };
+        let mut ev: ClEvent = null_mut();
+        let st = (self.api.enqueue_write_buffer)(
+            self.dma_queue,
+            buf.raw,
+            CL_FALSE,
+            elem_offset * size_of::<T>(),
+            bytes,
+            data.as_ptr() as *const c_void,
+            wait_events.len() as u32,
+            wait_ptr,
+            &mut ev,
+        );
+        check_cl(st, "clEnqueueWriteBuffer(dma_queue async)")?;
+        let _ = (self.api.flush)(self.dma_queue);
+        if ev.is_null() {
+            return Err("clEnqueueWriteBuffer(dma_queue) returned null event".to_string());
+        }
+        Ok(ClEventGuard {
+            api: self.api,
+            raw: ev,
+        })
+    }
+
+    /// Non-blocking (`CL_FALSE`) VRAM-to-host readback queued on the **dedicated DMA command queue**,
+    /// optionally gated on `wait_events` and emitting a completion [`ClEventGuard`].
+    ///
+    /// # Safety
+    /// Caller must ensure `out` remains uniquely borrowed/valid until the returned [`ClEventGuard`] completes.
+    pub unsafe fn enqueue_read_buffer_async<T: Copy>(
+        &self,
+        buf: &ClBuffer<T>,
+        elem_offset: usize,
+        out: &mut [T],
+        wait_events: &[ClEvent],
+    ) -> Result<ClEventGuard, String> {
+        if elem_offset.saturating_add(out.len()) > buf.len {
+            return Err(format!(
+                "enqueue_read_buffer_async range {}..{} exceeds buffer capacity {}",
+                elem_offset,
+                elem_offset + out.len(),
+                buf.len
+            ));
+        }
+        let bytes = out.len() * size_of::<T>();
+        if bytes == 0 {
+            return Err("enqueue_read_buffer_async requires non-empty slice".to_string());
+        }
+        let wait_ptr = if wait_events.is_empty() {
+            null()
+        } else {
+            wait_events.as_ptr()
+        };
+        let mut ev: ClEvent = null_mut();
+        let st = (self.api.enqueue_read_buffer)(
+            self.dma_queue,
+            buf.raw,
+            CL_FALSE,
+            elem_offset * size_of::<T>(),
+            bytes,
+            out.as_mut_ptr() as *mut c_void,
+            wait_events.len() as u32,
+            wait_ptr,
+            &mut ev,
+        );
+        check_cl(st, "clEnqueueReadBuffer(dma_queue async)")?;
+        let _ = (self.api.flush)(self.dma_queue);
+        if ev.is_null() {
+            return Err("clEnqueueReadBuffer(dma_queue) returned null event".to_string());
+        }
+        Ok(ClEventGuard {
+            api: self.api,
+            raw: ev,
+        })
+    }
+
+    /// Enqueues a 1D NDRange kernel on the fast production compute queue (`properties = 0`),
+    /// waiting on `wait_events` from `dma_queue` and returning a completion [`ClEventGuard`].
+    pub fn enqueue_1d_after_events(
+        &self,
+        kernel: &ClKernelGuard,
+        global_work_size: usize,
+        local_work_size: usize,
+        wait_events: &[ClEvent],
+    ) -> Result<ClEventGuard, String> {
+        let q = self.route_fast_queue()?;
+        let wait_ptr = if wait_events.is_empty() {
+            null()
+        } else {
+            wait_events.as_ptr()
+        };
+        let mut raw_event: ClEvent = null_mut();
+        let st = unsafe {
+            (self.api.enqueue_nd_range_kernel)(
+                q,
+                kernel.raw,
+                1,
+                null(),
+                &global_work_size,
+                &local_work_size,
+                wait_events.len() as u32,
+                wait_ptr,
+                &mut raw_event,
+            )
+        };
+        check_cl(st, "clEnqueueNDRangeKernel(after_events)")?;
+        let _ = unsafe { (self.api.flush)(q) };
+        if raw_event.is_null() {
+            return Err("clEnqueueNDRangeKernel(after_events) returned null event".to_string());
+        }
+        Ok(ClEventGuard {
+            api: self.api,
+            raw: raw_event,
+        })
+    }
+
+    /// Waits for an arbitrary slice of OpenCL event handles on the host CPU.
+    pub fn wait_events(&self, events: &[ClEvent]) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let st = unsafe { (self.api.wait_for_events)(events.len() as u32, events.as_ptr()) };
+        check_cl(st, "clWaitForEvents(slice)")
+    }
 }
 
 impl Drop for GpuContext {
     fn drop(&mut self) {
         unsafe {
+            if !self.dma_queue.is_null() {
+                let _ = (self.api.finish)(self.dma_queue);
+                let _ = (self.api.release_command_queue)(self.dma_queue);
+                self.dma_queue = null_mut();
+            }
             if !self.fast_queue.is_null() {
                 let _ = (self.api.finish)(self.fast_queue);
                 let _ = (self.api.release_command_queue)(self.fast_queue);
@@ -2272,6 +2470,12 @@ pub struct ClEventGuard {
 }
 
 impl ClEventGuard {
+    /// Raw underlying `cl_event` handle for passing in `wait_events` slices.
+    #[inline]
+    pub fn raw(&self) -> ClEvent {
+        self.raw
+    }
+
     #[inline]
     pub fn wait(&self) -> Result<(), String> {
         let st = unsafe { (self.api.wait_for_events)(1, &self.raw) };

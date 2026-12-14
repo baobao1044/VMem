@@ -122,6 +122,9 @@ type FnCuEventDestroy = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventRecord = unsafe extern "system" fn(CuEvent, CuStream) -> CuResult;
 type FnCuEventSynchronize = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventElapsedTime = unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
+type FnCuStreamWaitEvent = unsafe extern "system" fn(CuStream, CuEvent, u32) -> CuResult;
+type FnCuMemAllocHost = unsafe extern "system" fn(*mut *mut c_void, usize) -> CuResult;
+type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 
 /// Dynamically resolved CUDA Driver API v2 dispatch table from `nvcuda.dll` / `libcuda.so.1`.
 pub struct CudaDriverApi {
@@ -139,8 +142,11 @@ pub struct CudaDriverApi {
     pub stream_create: FnCuStreamCreate,
     pub stream_destroy: FnCuStreamDestroy,
     pub stream_synchronize: FnCuStreamSynchronize,
+    pub stream_wait_event: Option<FnCuStreamWaitEvent>,
     pub mem_alloc: FnCuMemAlloc,
     pub mem_free: FnCuMemFree,
+    pub mem_alloc_host: Option<FnCuMemAllocHost>,
+    pub mem_free_host: Option<FnCuMemFreeHost>,
     pub memcpy_htod: FnCuMemcpyHtoD,
     pub memcpy_dtoh: FnCuMemcpyDtoH,
     pub memcpy_htod_async: FnCuMemcpyHtoDAsync,
@@ -154,6 +160,20 @@ pub struct CudaDriverApi {
     pub event_record: FnCuEventRecord,
     pub event_synchronize: FnCuEventSynchronize,
     pub event_elapsed_time: FnCuEventElapsedTime,
+}
+
+#[cfg(any(windows, unix))]
+unsafe fn load_cu_sym_opt<T: Copy>(module: HModule, names: &[&[u8]]) -> Option<T> {
+    for name in names {
+        #[cfg(windows)]
+        let sym = unsafe { GetProcAddress(module, name.as_ptr()) };
+        #[cfg(unix)]
+        let sym = unsafe { dlsym(module, name.as_ptr()) };
+        if !sym.is_null() {
+            return Some(unsafe { transmute_copy(&sym) });
+        }
+    }
+    None
 }
 
 #[cfg(any(windows, unix))]
@@ -192,8 +212,11 @@ unsafe fn resolve_cuda_dispatch(module: HModule) -> Result<CudaDriverApi, String
             stream_create: load_cu_sym(module, &[b"cuStreamCreate\0"])?,
             stream_destroy: load_cu_sym(module, &[b"cuStreamDestroy_v2\0", b"cuStreamDestroy\0"])?,
             stream_synchronize: load_cu_sym(module, &[b"cuStreamSynchronize\0"])?,
+            stream_wait_event: load_cu_sym_opt(module, &[b"cuStreamWaitEvent\0"]),
             mem_alloc: load_cu_sym(module, &[b"cuMemAlloc_v2\0", b"cuMemAlloc\0"])?,
             mem_free: load_cu_sym(module, &[b"cuMemFree_v2\0", b"cuMemFree\0"])?,
+            mem_alloc_host: load_cu_sym_opt(module, &[b"cuMemAllocHost_v2\0", b"cuMemAllocHost\0"]),
+            mem_free_host: load_cu_sym_opt(module, &[b"cuMemFreeHost\0"]),
             memcpy_htod: load_cu_sym(module, &[b"cuMemcpyHtoD_v2\0", b"cuMemcpyHtoD\0"])?,
             memcpy_dtoh: load_cu_sym(module, &[b"cuMemcpyDtoH_v2\0", b"cuMemcpyDtoH\0"])?,
             memcpy_htod_async: load_cu_sym(
@@ -1287,12 +1310,13 @@ pub fn emit_ptx_mma_w4a4_quarot_tc(caps: CudaSmCapabilities) -> (PtxKernelTier, 
     }
 }
 
-/// Safe RAII wrapper for a CUDA Driver primary/explicit context and non-blocking execution stream.
+/// Safe RAII wrapper for a CUDA Driver primary/explicit context and dual compute + DMA streams.
 pub struct CudaContext {
     api: &'static CudaDriverApi,
     pub info: CudaGpuInfo,
     ctx: CuContext,
     stream: CuStream,
+    dma_stream: CuStream,
 }
 
 impl CudaContext {
@@ -1305,13 +1329,21 @@ impl CudaContext {
             let st = (api.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
             if st != CUDA_SUCCESS {
                 let _ = (api.ctx_destroy)(ctx);
-                return Err(format!("cuStreamCreate failed: CUresult={st}"));
+                return Err(format!("cuStreamCreate(compute) failed: CUresult={st}"));
+            }
+            let mut dma_stream: CuStream = null_mut();
+            let st_dma = (api.stream_create)(&mut dma_stream, CU_STREAM_NON_BLOCKING);
+            if st_dma != CUDA_SUCCESS {
+                let _ = (api.stream_destroy)(stream);
+                let _ = (api.ctx_destroy)(ctx);
+                return Err(format!("cuStreamCreate(dma) failed: CUresult={st_dma}"));
             }
             Ok(Self {
                 api,
                 info: gpu.clone(),
                 ctx,
                 stream,
+                dma_stream,
             })
         }
     }
@@ -1321,6 +1353,99 @@ impl CudaContext {
         unsafe {
             check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
             check_cu((self.api.stream_synchronize)(self.stream), "cuStreamSynchronize")
+        }
+    }
+
+    #[inline]
+    pub fn synchronize_dma(&self) -> Result<(), String> {
+        unsafe {
+            check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
+            check_cu(
+                (self.api.stream_synchronize)(self.dma_stream),
+                "cuStreamSynchronize(dma)",
+            )
+        }
+    }
+
+    /// Allocates page-locked pinned host RAM (`cuMemAllocHost_v2`) for full-duplex async PCIe DMA.
+    pub fn alloc_pinned_host<T: Copy>(&self, len: usize) -> Result<CudaPinnedBuffer<T>, String> {
+        let alloc_fn = self
+            .api
+            .mem_alloc_host
+            .ok_or_else(|| "CUDA driver missing cuMemAllocHost".to_string())?;
+        let byte_len = len
+            .checked_mul(size_of::<T>())
+            .map(|b| b.max(4))
+            .ok_or_else(|| "Pinned host buffer byte size overflow".to_string())?;
+        unsafe {
+            check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
+            let mut ptr: *mut c_void = null_mut();
+            check_cu(alloc_fn(&mut ptr, byte_len), "cuMemAllocHost")?;
+            core::ptr::write_bytes(ptr as *mut u8, 0, byte_len);
+            Ok(CudaPinnedBuffer {
+                api: self.api,
+                ctx: self.ctx,
+                ptr: ptr as *mut T,
+                len,
+            })
+        }
+    }
+
+    /// Streams pinned host data onto GPU VRAM asynchronously on the dedicated `dma_stream`.
+    pub fn enqueue_htod_pinned_async<T: Copy>(
+        &self,
+        dst: &CudaDeviceBuffer<T>,
+        dst_elem_offset: usize,
+        src: &CudaPinnedBuffer<T>,
+        count: usize,
+        done_event: Option<&CudaEvent>,
+    ) -> Result<(), String> {
+        if dst_elem_offset.saturating_add(count) > dst.len || count > src.len {
+            return Err("enqueue_htod_pinned_async bounds exceeded".to_string());
+        }
+        let bytes = count * size_of::<T>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
+            check_cu(
+                (self.api.memcpy_htod_async)(
+                    dst.dptr + (dst_elem_offset * size_of::<T>()) as u64,
+                    src.ptr as *const c_void,
+                    bytes,
+                    self.dma_stream,
+                ),
+                "cuMemcpyHtoDAsync(dma_stream)",
+            )?;
+            if let Some(ev) = done_event {
+                check_cu((self.api.event_record)(ev.raw, self.dma_stream), "cuEventRecord(dma)")?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Makes the compute stream wait asynchronously on an event recorded on `dma_stream`.
+    pub fn wait_event_on_compute(&self, ev: &CudaEvent) -> Result<(), String> {
+        let wait_fn = self
+            .api
+            .stream_wait_event
+            .ok_or_else(|| "CUDA driver missing cuStreamWaitEvent".to_string())?;
+        unsafe {
+            check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
+            check_cu(wait_fn(self.stream, ev.raw, 0), "cuStreamWaitEvent(compute)")
+        }
+    }
+
+    /// Makes the DMA stream wait asynchronously on an event recorded on the compute stream.
+    pub fn wait_event_on_dma(&self, ev: &CudaEvent) -> Result<(), String> {
+        let wait_fn = self
+            .api
+            .stream_wait_event
+            .ok_or_else(|| "CUDA driver missing cuStreamWaitEvent".to_string())?;
+        unsafe {
+            check_cu((self.api.ctx_set_current)(self.ctx), "cuCtxSetCurrent")?;
+            check_cu(wait_fn(self.dma_stream, ev.raw, 0), "cuStreamWaitEvent(dma)")
         }
     }
 
@@ -1461,6 +1586,11 @@ impl Drop for CudaContext {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.api.ctx_set_current)(self.ctx);
+            if !self.dma_stream.is_null() {
+                let _ = (self.api.stream_synchronize)(self.dma_stream);
+                let _ = (self.api.stream_destroy)(self.dma_stream);
+                self.dma_stream = null_mut();
+            }
             if !self.stream.is_null() {
                 let _ = (self.api.stream_synchronize)(self.stream);
                 let _ = (self.api.stream_destroy)(self.stream);
@@ -1469,6 +1599,58 @@ impl Drop for CudaContext {
             if !self.ctx.is_null() {
                 let _ = (self.api.ctx_destroy)(self.ctx);
                 self.ctx = null_mut();
+            }
+        }
+    }
+}
+
+/// Safe RAII wrapper for page-locked pinned host RAM (`cuMemAllocHost` / `cuMemFreeHost`).
+pub struct CudaPinnedBuffer<T: Copy> {
+    api: &'static CudaDriverApi,
+    ctx: CuContext,
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: Copy> CudaPinnedBuffer<T> {
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        if self.len == 0 || self.ptr.is_null() {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.len == 0 || self.ptr.is_null() {
+            &mut []
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<T: Copy> Drop for CudaPinnedBuffer<T> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ptr.is_null() {
+                let _ = (self.api.ctx_set_current)(self.ctx);
+                if let Some(free_fn) = self.api.mem_free_host {
+                    let _ = free_fn(self.ptr as *mut c_void);
+                }
+                self.ptr = null_mut();
             }
         }
     }

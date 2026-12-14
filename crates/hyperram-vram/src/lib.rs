@@ -35,7 +35,7 @@ pub use cuda_ptx::{
     cuda_driver_api, emit_ptx_gemv_q4_q8, emit_ptx_mma_w4a16_tc, emit_ptx_mma_w4a4_quarot_tc,
     emit_ptx_mma_w4a8_tc, extract_s4_lane, list_cuda_gpus, u4_word_to_s4_compensated,
     verify_s4_compensated_group32_dot, CudaContext, CudaDeviceBuffer, CudaEvent, CudaFunction,
-    CudaGpuInfo, CudaModule, CudaSmCapabilities, PtxKernelTier, U4_TO_S4_XOR_MASK,
+    CudaGpuInfo, CudaModule, CudaPinnedBuffer, CudaSmCapabilities, PtxKernelTier, U4_TO_S4_XOR_MASK,
 };
 pub use gemv::{
     choose_gpu_gemv_plan, cpu_gemm_int4_batch_avx2, cpu_gemm_int4_batch_scalar,
