@@ -1698,8 +1698,10 @@ unsafe impl Sync for AttachedPidHandle {}
 pub struct HyperShiftCoordinator {
     #[cfg(windows)]
     attached: HashMap<u32, AttachedPidHandle>,
+    #[cfg(windows)]
     attempted_pids: HashSet<u32>,
     pub latest_summary: HyperShiftSystemSummary,
+    #[cfg(windows)]
     last_scan_at: Option<Instant>,
 }
 
@@ -1714,8 +1716,10 @@ impl HyperShiftCoordinator {
         Self {
             #[cfg(windows)]
             attached: HashMap::new(),
+            #[cfg(windows)]
             attempted_pids: HashSet::new(),
             latest_summary: HyperShiftSystemSummary::default(),
+            #[cfg(windows)]
             last_scan_at: None,
         }
     }
