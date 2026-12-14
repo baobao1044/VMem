@@ -75,6 +75,14 @@ mod tests {
             "Expected < 12.2 bpw lossless TW-DF11 on LLM weights, got {:.2}",
             tw_llm.bits_per_weight()
         );
+        // Fine-grained MoE narrow-column (`cols = 512`) adaptive warp tile test:
+        let tw_512 = TwDf11Matrix::encode(&llm_bf16, 512, 512, TwFloatKind::Bf16).unwrap();
+        assert_eq!(tw_512.decode_to_u16(), llm_bf16);
+        assert!(
+            tw_512.bits_per_weight() < 12.4,
+            "Expected < 12.4 bpw on cols=512 fine-grained MoE, got {:.2}",
+            tw_512.bits_per_weight()
+        );
     }
 
     #[test]

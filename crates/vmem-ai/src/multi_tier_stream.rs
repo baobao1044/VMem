@@ -550,8 +550,9 @@ pub fn deserialize_tw_df11(bytes: &[u8]) -> Result<TwDf11Matrix, String> {
     let off_len = u32::from_le_bytes([bytes[25], bytes[26], bytes[27], bytes[28]]) as usize;
     let lane_len = u32::from_le_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]) as usize;
 
-    let tiles_per_row = cols.div_ceil(crate::tw_df11::TW_TILE_COLS);
-    let padded_cols = tiles_per_row * crate::tw_df11::TW_TILE_COLS;
+    let tile_cols = crate::tw_df11::choose_tile_cols(cols);
+    let tiles_per_row = cols.div_ceil(tile_cols);
+    let padded_cols = tiles_per_row * tile_cols;
     let sm_len = rows * padded_cols;
     let need = 33 + sm_len + exp_len * 4 + off_len * 4 + lane_len * 2;
     if bytes.len() != need {

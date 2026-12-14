@@ -766,7 +766,11 @@ pub fn bench_real_frontier_checkpoint(path: &Path) -> Result<RealCheckpointApexR
 
     let (format_name, slices, opt_gguf): (String, Vec<Discovered2dSlice>, Option<GgufFile>) = if is_st {
         let mut s = parse_safetensors_2d_slices(&file, file_len)?;
-        s.sort_by(|a, b| (b.rows * b.cols).cmp(&(a.rows * a.cols)));
+        s.sort_by(|a, b| {
+            (b.cols >= 1024)
+                .cmp(&(a.cols >= 1024))
+                .then_with(|| (b.rows * b.cols).cmp(&(a.rows * a.cols)))
+        });
         ("SafeTensors (Untouched BF16/F16)".to_string(), s, None)
     } else {
         let g = GgufFile::open(path)?;
@@ -819,6 +823,7 @@ pub fn bench_real_frontier_checkpoint(path: &Path) -> Result<RealCheckpointApexR
         s.sort_by(|a, b| {
             b.is_raw_u16
                 .cmp(&a.is_raw_u16)
+                .then_with(|| (b.cols >= 1024).cmp(&(a.cols >= 1024)))
                 .then_with(|| (b.rows * b.cols).cmp(&(a.rows * a.cols)))
         });
         ("GGUF v2/v3".to_string(), s, Some(g))

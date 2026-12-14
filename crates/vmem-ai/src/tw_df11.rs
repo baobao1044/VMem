@@ -109,7 +109,28 @@ pub struct TwDf11Matrix {
     pub lane_rel_bit_off: Vec<u16>,
 }
 
+#[inline]
+pub fn choose_tile_cols(cols: usize) -> usize {
+    if cols >= 1024 && (cols % 1024 == 0 || (1024 - (cols % 1024)) * 16 <= cols) {
+        1024
+    } else if cols >= 512 && (cols % 512 == 0 || (512 - (cols % 512)) * 16 <= cols) {
+        512
+    } else {
+        256
+    }
+}
+
 impl TwDf11Matrix {
+    #[inline]
+    pub fn tile_cols(&self) -> usize {
+        choose_tile_cols(self.cols)
+    }
+
+    #[inline]
+    pub fn lane_steps(&self) -> usize {
+        self.tile_cols() / TW_WARP_LANES
+    }
+
     /// Losslessly encodes a row-major `[rows x cols]` slice of `BF16` or `FP16` `u16` bits.
     pub fn encode(data: &[u16], rows: usize, cols: usize, kind: TwFloatKind) -> Result<Self, String> {
         if rows == 0 || cols == 0 || data.len() != rows * cols {
@@ -121,8 +142,10 @@ impl TwDf11Matrix {
             ));
         }
 
-        let tiles_per_row = cols.div_ceil(TW_TILE_COLS);
-        let padded_cols = tiles_per_row * TW_TILE_COLS;
+        let tile_cols = choose_tile_cols(cols);
+        let lane_steps = tile_cols / TW_WARP_LANES;
+        let tiles_per_row = cols.div_ceil(tile_cols);
+        let padded_cols = tiles_per_row * tile_cols;
         let total_tiles = rows * tiles_per_row;
 
         // 1. Histogram exponent/high byte across valid weights + zero padding
@@ -147,19 +170,19 @@ impl TwDf11Matrix {
             lut_rank[top7_padded[r] as usize] = r as u8;
         }
 
-        let mut sm_plane = vec![0u8; total_tiles * TW_TILE_COLS];
-        let mut exp_words = Vec::with_capacity(total_tiles * 112);
+        let mut sm_plane = vec![0u8; total_tiles * tile_cols];
+        let mut exp_words = Vec::with_capacity(total_tiles * (lane_steps * 4));
         let mut tile_word_offsets = Vec::with_capacity(total_tiles + 1);
         let mut lane_rel_bit_off = Vec::with_capacity(total_tiles * TW_WARP_LANES);
 
-        // 2. Encode each 1024-weight warp tile (`32` independent lanes x `32` coalesced steps)
+        // 2. Encode each warp tile (`32` independent lanes x `lane_steps` coalesced steps)
         for r in 0..rows {
             let row_slice = &data[r * cols..(r + 1) * cols];
             for tr in 0..tiles_per_row {
                 let tile_id = r * tiles_per_row + tr;
                 let tile_word_base = exp_words.len() as u32;
                 tile_word_offsets.push(tile_word_base);
-                let sm_base = tile_id * TW_TILE_COLS;
+                let sm_base = tile_id * tile_cols;
 
                 let mut bit_acc: u64 = 0;
                 let mut bit_cnt: u32 = 0;
@@ -167,8 +190,8 @@ impl TwDf11Matrix {
 
                 for lane in 0..TW_WARP_LANES {
                     lane_rel_bit_off.push(tile_bit_pos);
-                    for step in 0..TW_LANE_STEPS {
-                        let col = tr * TW_TILE_COLS + step * TW_WARP_LANES + lane;
+                    for step in 0..lane_steps {
+                        let col = tr * tile_cols + step * TW_WARP_LANES + lane;
                         let w = if col < cols { row_slice[col] } else { 0u16 };
                         let (hi, rem) = split_elem_bytes(w, kind);
                         sm_plane[sm_base + step * TW_WARP_LANES + lane] = rem;
@@ -260,13 +283,15 @@ impl TwDf11Matrix {
     /// `exp_words`, `tile_word_offsets`, and `u32`-paired `lane_rel_bit` into **one contiguous
     /// GPU DMA slab** (`1` upload & `1` OpenCL event instead of `5`).
     pub fn to_packed_gpu_slab(&self) -> Vec<u32> {
+        let tile_cols = self.tile_cols();
+        let sm_groups = tile_cols / 128; // 2, 4, or 8
         let total_tiles = self.rows * self.tiles_per_row;
-        let sm_word_len = total_tiles * 256;
+        let sm_word_len = total_tiles * (sm_groups * 32);
         let exp_len = self.exp_words.len();
         let off_len = self.tile_word_offsets.len();
         let lane_pair_len = total_tiles * 16;
 
-        let off_sm: u32 = 36;
+        let off_sm: u32 = 37;
         let off_exp: u32 = off_sm + sm_word_len as u32;
         let off_tile: u32 = off_exp + exp_len as u32;
         let off_lane: u32 = off_tile + off_len as u32;
@@ -278,10 +303,11 @@ impl TwDf11Matrix {
         slab.push(off_exp);
         slab.push(off_tile);
         slab.push(off_lane);
+        slab.push(sm_groups as u32);
 
         for tile_id in 0..total_tiles {
-            let sm_base = tile_id * TW_TILE_COLS;
-            for g in 0..8 {
+            let sm_base = tile_id * tile_cols;
+            for g in 0..sm_groups {
                 let s0 = sm_base + (g * 4) * TW_WARP_LANES;
                 let s1 = sm_base + (g * 4 + 1) * TW_WARP_LANES;
                 let s2 = sm_base + (g * 4 + 2) * TW_WARP_LANES;
@@ -307,6 +333,8 @@ impl TwDf11Matrix {
 
     /// Bit-exact lossless decompression back into `rows * cols` `u16` elements (`0` ULP loss).
     pub fn decode_to_u16(&self) -> Vec<u16> {
+        let tile_cols = self.tile_cols();
+        let lane_steps = self.lane_steps();
         let lut32 = self.build_lut32();
         let mut out = vec![0u16; self.rows * self.cols];
         for r in 0..self.rows {
@@ -315,7 +343,7 @@ impl TwDf11Matrix {
                 let word_start = self.tile_word_offsets[tile_id] as usize;
                 let word_end = self.tile_word_offsets[tile_id + 1] as usize;
                 let tile_words = &self.exp_words[word_start..word_end];
-                let sm_base = tile_id * TW_TILE_COLS;
+                let sm_base = tile_id * tile_cols;
 
                 for lane in 0..TW_WARP_LANES {
                     let rel_bit = self.lane_rel_bit_off[tile_id * TW_WARP_LANES + lane] as usize;
@@ -328,8 +356,8 @@ impl TwDf11Matrix {
                         0
                     };
 
-                    for step in 0..TW_LANE_STEPS {
-                        let col = tr * TW_TILE_COLS + step * TW_WARP_LANES + lane;
+                    for step in 0..lane_steps {
+                        let col = tr * tile_cols + step * TW_WARP_LANES + lane;
                         let win = ((next as u64) << 32) | (cur as u64);
                         let bits = (win >> b_off) as u32;
                         let e = lut32[(bits & 31) as usize];
@@ -390,6 +418,8 @@ impl TwDf11Matrix {
                 return;
             }
             let re = (rs + chunk).min(rows);
+            let tile_cols = self.tile_cols();
+            let lane_steps = self.lane_steps();
             let mut decoded_row_tile = [0.0f32; TW_TILE_COLS];
             let mut acc_buf = vec![0.0f32; batch];
             let is_bf16 = matches!(self.kind, TwFloatKind::Bf16);
@@ -401,7 +431,7 @@ impl TwDf11Matrix {
                     let word_start = self.tile_word_offsets[tile_id] as usize;
                     let word_end = self.tile_word_offsets[tile_id + 1] as usize;
                     let tile_words = &self.exp_words[word_start..word_end];
-                    let sm_base = tile_id * TW_TILE_COLS;
+                    let sm_base = tile_id * tile_cols;
 
                     for lane in 0..TW_WARP_LANES {
                         let rel_bit = self.lane_rel_bit_off[tile_id * TW_WARP_LANES + lane] as usize;
@@ -414,7 +444,7 @@ impl TwDf11Matrix {
                             0
                         };
 
-                        for step in 0..TW_LANE_STEPS {
+                        for step in 0..lane_steps {
                             let win = ((next as u64) << 32) | (cur as u64);
                             let bits = (win >> b_off) as u32;
                             let e = lut32[(bits & 31) as usize];
@@ -443,8 +473,8 @@ impl TwDf11Matrix {
                         }
                     }
 
-                    let col_base = tr * TW_TILE_COLS;
-                    let valid = (cols - col_base).min(TW_TILE_COLS);
+                    let col_base = tr * tile_cols;
+                    let valid = (cols - col_base).min(tile_cols);
                     let w_tile = &decoded_row_tile[..valid];
                     dot_tile_multi_fast(w_tile, x_batch, cols, col_base, &mut acc_buf, use_avx2);
                 }
@@ -741,6 +771,9 @@ __kernel void tw_df11_gemm_batch_kernel(
     const uint off_exp = slab[33];
     const uint off_tile = slab[34];
     const uint off_lane = slab[35];
+    const uint sm_groups = slab[36];
+    const uint tile_cols = sm_groups * 128u;
+    const uint sm_words_per_tile = sm_groups * 32u;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float acc[16];
@@ -761,12 +794,12 @@ __kernel void tw_df11_gemm_batch_kernel(
             uint cur = slab[off_exp + w_base + w_idx];
             uint next = (w_idx + 1u < w_len) ? slab[off_exp + w_base + w_idx + 1u] : 0u;
 
-            const uint sm_wbase = off_sm + tile_id * 256u;
-            const uint col_tile = tr * 1024u;
-            const uint valid_end = min(K, col_tile + 1024u);
-            const uint full_tile = (col_tile + 1024u <= K) ? 1u : 0u;
+            const uint sm_wbase = off_sm + tile_id * sm_words_per_tile;
+            const uint col_tile = tr * tile_cols;
+            const uint valid_end = min(K, col_tile + tile_cols);
+            const uint full_tile = (col_tile + tile_cols <= K) ? 1u : 0u;
 
-            for (uint g = 0u; g < 8u; ++g) {
+            for (uint g = 0u; g < sm_groups; ++g) {
                 const uint rem4 = slab[sm_wbase + g * 32u + lane];
                 const uint col_g = col_tile + g * 128u + lane;
                 for (uint s = 0u; s < 4u; ++s) {
