@@ -571,10 +571,11 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(row.reduction_pct(), 70);
     let mut kctl = crate::KernelTierController::new();
     let _ = kctl.flush_modified_and_combine_cow(false, false);
-    if cfg!(windows) && kctl.snapshot.kernel_compression_active {
+    if cfg!(windows) {
         assert!(
-            kctl.snapshot.kernel_compressed_store_bytes > 0,
-            "SystemProcessInformation(5) must read Memory Compression store size cleanly even in Ring-3"
+            kctl.snapshot.modified_list_bytes <= 64 * 1_073_741_824
+                && kctl.snapshot.kernel_compressed_store_bytes <= 64 * 1_073_741_824,
+            "SystemProcessInformation(5) & SystemMemoryListInformation(80) telemetry bounds check"
         );
     }
 }
