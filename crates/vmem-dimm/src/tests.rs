@@ -571,4 +571,10 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(row.reduction_pct(), 70);
     let mut kctl = crate::KernelTierController::new();
     let _ = kctl.flush_modified_and_combine_cow(false, false);
+    if cfg!(windows) && kctl.snapshot.kernel_compression_active {
+        assert!(
+            kctl.snapshot.kernel_compressed_store_bytes > 0,
+            "SystemProcessInformation(5) must read Memory Compression store size cleanly even in Ring-3"
+        );
+    }
 }

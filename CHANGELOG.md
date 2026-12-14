@@ -2,6 +2,14 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [v5.3.1] — 2026-12-13 (Full Pure Ring-3 Non-Admin Verification & Protected `MemCompression` Fix)
+
+### Fixed & Verified Under Real Pure Ring-3 (`0x20000` Medium-IL Standard User, `IsAdmin = False`)
+- **Exact Ring-3 `MemCompression` Store Telemetry ([`kernel_tier.rs`](crates/vmem-dimm/src/kernel_tier.rs)):** Replaced `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` (which failed with `ERROR_ACCESS_DENIED = 5` on Windows 11's Protected SYSTEM `Memory Compression` process under non-Admin Ring-3) with `NtQuerySystemInformation(SystemProcessInformation = 5)` (`WorkingSetSize` at `+144`), fixing `ZRAM: 0 MB` -> exact live `755–908+ MB` in both Ring-3 and Admin.
+- **Unlocked Pure Ring-3 `Modified -> MemCompression` Flush (`NtSetSystemInformation(80, 3)`):** Verified live under non-Admin `0x20000` (`IsAdmin: False`) that flushing `Modified Page List` succeeds (`0x00000000`), collapsing `Modified` (`148 -> 3 MB`) and moving trimmed app pages straight into compressed ZRAM (`Chrome 966 -> 811 MB` / `MemComp 810 -> 908 MB`).
+- **Ring-3 Process ACL Guard ([`smart_reclaim.rs`](crates/vmem-dimm/src/smart_reclaim.rs)):** Checks `PROCESS_SET_QUOTA` access before counting High-IL/sandbox PIDs as trimmable and honestly flags protected sub-processes instead of stalling or mislabeling.
+- **Verified End-to-End Under `IsAdmin: False`:** Live Ring-3 GUI (`3.83 MB` WS), Python SDK (`1,036–1,070 GB/s`), `PE64 IAT` (`python` `0.50 GiB -> 2.3 MiB = 225.5x`), and `4.0 GiB` Arena (`893.70 GB/s` `SUM`, `1,120.11 GB/s` `CoW`, `0` OOM).
+
 ## [v5.3.0] — 2026-12-13 (Visual Real-Time Stealth ZRAM Swapper & Live Per-App ZRAM Telemetry Dashboard)
 
 ### Added

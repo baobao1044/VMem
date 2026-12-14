@@ -1,4 +1,4 @@
-# VMem v5.3.0 — Production Quickstart (Visual Stealth ZRAM & Zero-Admin Slot-2 Accelerator)
+# VMem v5.3.1 — Production Quickstart (Visual Stealth ZRAM & Zero-Admin Slot-2 Accelerator)
 
 **Author & Copyright Holder:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
 **License:** Free for personal, student & non-profit academic research with mandatory attribution ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff)). Commercial/corporate use requires a paid license ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)).
@@ -9,7 +9,7 @@
 
 **No Administrator / UAC prompt. No kernel driver installation. UEFI Secure Boot stays ON. 100% safe alongside Riot Vanguard / EasyAntiCheat / BattlEye.**
 
-1. Download **`vmem-v5.3.0-x86_64-windows.zip`** from [**GitHub Releases**](https://github.com/baobao1044/VMem/releases/tag/v5.3.0) and extract it to any folder (keep `vmem-dimm.exe` and `vmem_dimm.dll` together).
+1. Download **`vmem-v5.3.1-x86_64-windows.zip`** from [**GitHub Releases**](https://github.com/baobao1044/VMem/releases/tag/v5.3.1) and extract it to any folder (keep `vmem-dimm.exe` and `vmem_dimm.dll` together).
 2. Double-click **`vmem-dimm.exe`**:
    - **Real-Time Visual Stealth ZRAM Swapper (For Everyday Running Apps):** Continuously detects idle/cold sub-processes (`Chrome`, `Edge`, `VS Code`, `language_server`, `Discord`, etc.) with live before/after ZRAM progress bars (`-37%` to `-96%`) and silently pushes cold pages into Windows In-RAM ZRAM (`MemCompression`, plus 1-click **Turbo Flush / Ring-0 `VMemZRam0`** when desired), keeping Task Manager RAM light with `0%` SSD wear and `~3.7 MB` footprint.
    - **Slot-2 Logical RAM & Logical Bandwidth Engine (`+24.0 GB` Logical Space · `800–1,860+ GB/s` SIMD):**

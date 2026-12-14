@@ -156,7 +156,7 @@ version = "0.1.0"
 
 [[package]]
 name = "vmem-dimm"
-version = "5.2.0"
+version = "5.3.1"
 dependencies = [
  "delta_lz",
  "hyperram_pool",
@@ -177,4 +177,4 @@ dependencies = [
 
 [[package]]
 name = "vmem-zram"
-version = "5.2.0"
+version = "5.3.1"

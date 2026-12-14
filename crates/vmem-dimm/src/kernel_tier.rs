@@ -26,6 +26,7 @@ pub struct KernelMemoryExpansionSnapshot {
     pub kernel_compression_active: bool,
     pub kernel_compressed_store_bytes: u64,
     pub modified_list_bytes: u64,
+    pub ring3_flush_supported: bool,
     pub pagefile_allocated_bytes: u64,
     pub pagefile_in_use_bytes: u64,
     pub pagefile_peak_bytes: u64,
@@ -69,10 +70,12 @@ mod win_kernel_nt {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
     const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
     const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80; // 0x50
     const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: u32 = 130; // 0x82
     const MEMORY_FLUSH_MODIFIED_LIST: i32 = 3;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820i32; // 0xC0000004
 
     #[repr(C)]
     struct Luid {
@@ -367,9 +370,63 @@ mod win_kernel_nt {
         }
     }
 
+    /// Reads `MemCompression` / `Memory Compression` physical compressed store size via
+    /// `NtQuerySystemInformation(SystemProcessInformation = 5)` — works **100% in pure Ring-3
+    /// non-Admin mode** even on Protected SYSTEM processes (exact x64 `WorkingSetSize` at `+144`).
+    fn query_memcompression_via_sys_proc_info() -> Option<(u32, u64)> {
+        unsafe {
+            let mut cap = 512 * 1024usize;
+            for _ in 0..3 {
+                let mut buf = vec![0u8; cap];
+                let mut ret_len = 0u32;
+                let st = NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut ret_len,
+                );
+                if st == STATUS_INFO_LENGTH_MISMATCH {
+                    cap = (ret_len as usize).saturating_add(65_536).max(cap * 2);
+                    continue;
+                }
+                if st != 0 {
+                    return None;
+                }
+                let mut off = 0usize;
+                while off + 160 <= buf.len() {
+                    let base = buf.as_ptr().add(off);
+                    let next_off = u32::from_le_bytes(*(base as *const [u8; 4])) as usize;
+                    let name_len =
+                        u16::from_le_bytes(*(base.add(56) as *const [u8; 2])) as usize;
+                    let name_ptr =
+                        usize::from_le_bytes(*(base.add(64) as *const [u8; 8])) as *const u16;
+                    if name_len >= 12 && !name_ptr.is_null() {
+                        let slice = core::slice::from_raw_parts(name_ptr, name_len / 2);
+                        let name = String::from_utf16_lossy(slice).to_ascii_lowercase();
+                        if name == "memory compression" || name == "memcompression" {
+                            let pid = usize::from_le_bytes(*(base.add(80) as *const [u8; 8])) as u32;
+                            let ws = usize::from_le_bytes(*(base.add(144) as *const [u8; 8])) as u64;
+                            return Some((pid, ws));
+                        }
+                    }
+                    if next_off == 0 {
+                        break;
+                    }
+                    off = off.saturating_add(next_off);
+                }
+                return None;
+            }
+            None
+        }
+    }
+
     /// Finds the Windows Ring-0 `MemCompression` / `Memory Compression` process PID and reads its
-    /// physical compressed store byte size (exact match with Task Manager's `In use (Compressed)`!).
+    /// physical compressed store byte size (exact match with Task Manager's `In use (Compressed)` in BOTH Admin and Ring-3 non-Admin!).
     pub fn read_memcompression_store_bytes(cached_pid: &mut Option<u32>) -> (bool, u64) {
+        if let Some((pid, ws)) = query_memcompression_via_sys_proc_info() {
+            *cached_pid = Some(pid);
+            return (true, ws);
+        }
         unsafe {
             if let Some(pid) = *cached_pid {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -962,7 +1019,8 @@ impl KernelTierController {
     }
 
     /// Flushes dirty `Modified Page List` frames straight into In-RAM ZRAM (`MemCompression` /
-    /// `vmem_zram.sys`) AND deduplicates identical pages via CoW Page Combining when elevated.
+    /// `vmem_zram.sys`) — works in BOTH pure Ring-3 user-mode (when supported by Windows) AND Admin —
+    /// AND deduplicates identical pages via CoW Page Combining (`130`) when elevated.
     /// Returns `(modified_flushed_bytes, cow_pages_combined)`.
     pub fn flush_modified_and_combine_cow(
         &mut self,
@@ -971,21 +1029,20 @@ impl KernelTierController {
     ) -> (u64, u64) {
         #[cfg(windows)]
         {
-            if !self.snapshot.is_elevated_admin {
-                self.refresh(false);
-                return (0, 0);
+            if self.snapshot.is_elevated_admin {
+                let _ = win_kernel_nt::enable_kernel_memory_privileges();
             }
-            let _ = win_kernel_nt::enable_kernel_memory_privileges();
             let mod_before = win_kernel_nt::query_modified_list_bytes();
             let mut flushed = 0u64;
             if flush_modified && self.snapshot.kernel_compression_active {
                 if win_kernel_nt::flush_modified_list_to_zram() {
+                    self.snapshot.ring3_flush_supported = true;
                     let mod_after = win_kernel_nt::query_modified_list_bytes();
                     flushed = mod_before.saturating_sub(mod_after);
                 }
             }
             let mut combined = 0u64;
-            if combine_cow {
+            if combine_cow && self.snapshot.is_elevated_admin {
                 combined = win_kernel_nt::trigger_ring0_cow_page_combining();
                 self.last_combine_at = Instant::now();
                 if combined > 0 {

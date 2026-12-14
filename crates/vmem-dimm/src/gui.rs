@@ -1030,12 +1030,8 @@ mod win32_tray_daemon {
 
         let status_line = if drv_busy {
             "Đang nạp vmem_zram.sys (+8 GB) vào Ring-0...".to_string()
-        } else if ks.zram_driver_service_running {
-            let ratio = if view.zram_driver_pool_mb > 0.1 {
-                view.zram_driver_active_mb / view.zram_driver_pool_mb
-            } else {
-                1.0
-            };
+        } else if ks.zram_driver_service_running && view.zram_driver_pool_mb > 0.05 {
+            let ratio = view.zram_driver_active_mb / view.zram_driver_pool_mb;
             format!(
                 "● Ring-0 ZRAM: MemComp {:.0}M + VMemZRam0 ({:.0}->{:.0}M, {:.1}x)",
                 ks.kernel_compressed_store_bytes as f64 / 1_048_576.0,
@@ -1043,19 +1039,32 @@ mod win32_tray_daemon {
                 view.zram_driver_pool_mb,
                 ratio
             )
+        } else if ks.zram_driver_service_running {
+            format!(
+                "● ZRAM + VMemZRam0 Active • MemComp: {:.0} MB • 0% SSD",
+                ks.kernel_compressed_store_bytes as f64 / 1_048_576.0
+            )
         } else if ks.is_elevated_admin {
             format!(
                 "● Turbo ZRAM Active • CoW gộp {} trang • 0% SSD",
                 ks.cumulative_cow_pages_combined
             )
+        } else if ks.ring3_flush_supported {
+            format!(
+                "● Ring-3 ZRAM Active (MemComp: {:.0} MB • 0% UAC)",
+                ks.kernel_compressed_store_bytes as f64 / 1_048_576.0
+            )
         } else {
-            "● Zero-Admin Active • Giữ Secure Boot • 0% SSD".to_string()
+            format!(
+                "● Ring-3 Zero-Admin (MemComp: {:.0} MB • Bảo vệ Secure Boot)",
+                ks.kernel_compressed_store_bytes as f64 / 1_048_576.0
+            )
         };
 
         text_rc(
             hdc,
             ctx.font_small,
-            if ks.zram_driver_service_running || ks.is_elevated_admin {
+            if ks.zram_driver_service_running || ks.is_elevated_admin || ks.ring3_flush_supported {
                 COL_GREEN
             } else {
                 COL_TEXT
@@ -1080,8 +1089,8 @@ mod win32_tray_daemon {
                     right: eng_rc.right - 6,
                     bottom: eng_rc.bottom - 6,
                 },
-                "Bật Turbo ZRAM (Admin)",
-                COL_AMBER,
+                "+ Mở rộng Admin",
+                COL_SUBTEXT,
                 false,
                 UiAction::ElevateForTurboZRam,
             );
@@ -1893,12 +1902,13 @@ mod win32_tray_daemon {
                         self.governor.config.profile == RuntimeProfile::CapacityPriority,
                         false,
                     );
-                } else if self.zram_view.kernel_snap.is_elevated_admin
-                    && self.zram_view.kernel_snap.modified_list_bytes >= 32 * 1_048_576
+                } else if self.zram_view.kernel_snap.modified_list_bytes >= 32 * 1_048_576
+                    && (self.zram_view.kernel_snap.is_elevated_admin
+                        || self.zram_view.kernel_snap.ring3_flush_supported)
                     && self.governor.config.governor_enabled
                     && self.ssd_safe
                 {
-                    // Drain any accumulated dirty Modified Page List frames silently into ZRAM!
+                    // Drain any accumulated dirty Modified Page List frames silently into ZRAM (works in Ring-3 too!)
                     self.spawn_zram_sweep(false, false);
                 }
 

@@ -98,6 +98,7 @@ struct PidTrackState {
     ws_after_last_trim: u64,
     refault_shield_until: Option<Instant>,
     lowered_mem_priority: bool,
+    access_denied: bool,
 }
 
 fn friendly_name(exe_key: &str) -> String {
@@ -281,6 +282,23 @@ mod win_os_ops {
         }
     }
 
+    /// Quick non-mutating Ring-3 ACL check (`PROCESS_SET_QUOTA`) so Ring-3 doesn't falsely
+    /// count High-IL / Protected sandbox PIDs as trimmable capacity.
+    pub fn can_trim_pid_quota(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                false
+            } else {
+                let _ = CloseHandle(h);
+                true
+            }
+        }
+    }
+
     /// Lowers memory priority to `MEMORY_PRIORITY_LOW` AND purges cold pages from `pid`'s working set.
     pub fn eco_trim_sleeping_pid(pid: u32) -> bool {
         if pid == 0 {
@@ -316,6 +334,9 @@ mod win_os_ops {
     }
     pub fn set_pid_memory_priority(_pid: u32, _priority: u32) -> bool {
         false
+    }
+    pub fn can_trim_pid_quota(_pid: u32) -> bool {
+        true
     }
     pub fn eco_trim_sleeping_pid(_pid: u32) -> bool {
         false
@@ -430,8 +451,8 @@ impl SmartMemoryReclaimer {
         }
 
         let mut seen_pids = HashSet::with_capacity(procs.len());
-        // Group: `exe_key -> (total_ws, total_priv_commit, total_pids, sleeping_pids, sleeping_ws, has_fg)`
-        let mut grouped: BTreeMap<String, (u64, u64, usize, usize, u64, bool)> = BTreeMap::new();
+        // Group: `exe_key -> (total_ws, total_priv_commit, total_pids, trimmable_sleep_pids, denied_sleep_pids, has_fg)`
+        let mut grouped: BTreeMap<String, (u64, u64, usize, usize, usize, bool)> = BTreeMap::new();
         let mut sleeping_bytes_sum = 0u64;
         let mut sleeping_pids_sum = 0usize;
 
@@ -446,7 +467,7 @@ impl SmartMemoryReclaimer {
             seen_pids.insert(p.pid);
 
             let cpu_ticks = win_os_ops::query_pid_cpu_100ns(p.pid).unwrap_or(0);
-            let st = self.pid_states.entry(p.pid).or_insert(PidTrackState {
+            let st = self.pid_states.entry(p.pid).or_insert_with(|| PidTrackState {
                 last_cpu_100ns: cpu_ticks,
                 last_sample_at: now,
                 cpu_single_core_pct: 0.0,
@@ -456,6 +477,7 @@ impl SmartMemoryReclaimer {
                 ws_after_last_trim: p.working_set_bytes,
                 refault_shield_until: None,
                 lowered_mem_priority: false,
+                access_denied: !win_os_ops::can_trim_pid_quota(p.pid),
             });
 
             let dt_secs = now.duration_since(st.last_sample_at).as_secs_f64();
@@ -504,6 +526,7 @@ impl SmartMemoryReclaimer {
             let locked = self.locked_apps.contains(&key);
             let is_sleeping_candidate = !is_hot
                 && !locked
+                && !st.access_denied
                 && st.refault_shield_until.is_none()
                 && p.working_set_bytes >= 6 * 1_048_576;
 
@@ -520,8 +543,11 @@ impl SmartMemoryReclaimer {
             g.1 = g.1.saturating_add(p.private_commit_bytes);
             g.2 += 1;
             if !is_hot {
-                g.3 += 1;
-                g.4 = g.4.saturating_add(p.working_set_bytes);
+                if st.access_denied {
+                    g.4 += 1;
+                } else {
+                    g.3 += 1;
+                }
             }
             g.5 |= p.is_foreground;
         }
@@ -533,7 +559,7 @@ impl SmartMemoryReclaimer {
         let mut rows = Vec::with_capacity(grouped.len());
         let mut all_logical_sum = 0u64;
         let mut all_ws_sum = 0u64;
-        for (exe_key, (cur_ws, priv_commit, total_pids, sleep_pids, _sleep_ws, has_fg)) in grouped {
+        for (exe_key, (cur_ws, priv_commit, total_pids, sleep_pids, denied_pids, has_fg)) in grouped {
             // Record initial (or high-water pre-trim) baseline per app so `Trước -> Hiện tại` is 100% genuine!
             let base_entry = self.app_baselines.entry(exe_key.clone()).or_insert(cur_ws);
             if cur_ws > *base_entry {
@@ -548,6 +574,8 @@ impl SmartMemoryReclaimer {
             let offloaded_mb = logical_ref.saturating_sub(cur_ws) as f64 / 1_048_576.0;
             let status_text = if locked {
                 "Đã khóa bảo vệ (Giữ 100% RAM gốc)".to_string()
+            } else if sleep_pids == 0 && denied_pids > 0 && offloaded_mb < 20.0 {
+                "Chạy quyền cao/Sandbox (Bấm Mở rộng Admin để nén)".to_string()
             } else if has_fg && total_pids > 1 && sleep_pids > 0 {
                 if offloaded_mb >= 20.0 {
                     format!("Bảo vệ chính • ZRAM đang nén {sleep_pids} tt rảnh")
@@ -557,7 +585,11 @@ impl SmartMemoryReclaimer {
             } else if has_fg {
                 "Đang dùng tiền cảnh (Ưu tiên 100% mượt)".to_string()
             } else if offloaded_mb >= 20.0 {
-                format!("ZRAM đã nén {sleep_pids} tt rảnh (Siêu nhẹ)")
+                if sleep_pids > 0 {
+                    format!("ZRAM đã nén {sleep_pids} tt rảnh (Siêu nhẹ)")
+                } else {
+                    format!("ZRAM đang giữ {offloaded_mb:.0} MB nhẹ RAM")
+                }
             } else if sleep_pids > 0 {
                 format!("Đang chờ đẩy ZRAM ({sleep_pids} tt rảnh)")
             } else {
@@ -644,6 +676,9 @@ impl SmartMemoryReclaimer {
                 continue;
             }
             if let Some(st) = self.pid_states.get(&p.pid) {
+                if st.access_denied {
+                    continue;
+                }
                 if !manual_deep && st.refault_shield_until.is_some() {
                     continue;
                 }
@@ -666,6 +701,8 @@ impl SmartMemoryReclaimer {
                     st.last_trimmed_at = Some(now);
                     st.lowered_mem_priority = true;
                 }
+            } else if let Some(st) = self.pid_states.get_mut(&pid) {
+                st.access_denied = !win_os_ops::can_trim_pid_quota(pid);
             }
         }
 
