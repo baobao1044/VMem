@@ -3,7 +3,7 @@
 **Bùi Gia Bảo (`Bui Gia Bao` / `@baobao1044`)**  
 *Nghiên cứu Độc lập về Hệ thống Máy tính & Vi kiến trúc*  
 GitHub: [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem) | Liên hệ: `baobgg1@gmail.com` (`@baobao1044`)  
-*Phiên bản 5.2.0 — Tháng 12 năm 2026*  
+*Phiên bản 5.4.0 — Tháng 12 năm 2026*  
 *Bản Tiếng Anh Quốc tế (Flagship English Edition): [`PAPER.md`](PAPER.md)*
 
 ---
@@ -27,7 +27,7 @@ Cuối cùng, Mục §7 mổ xẻ không khoan nhượng toàn bộ các kết q
 > - **Kiểm chứng Ngoài L3 & Băng thông Vật lý Thực (Không ăn gian Warm-Cache)**: Tập dữ liệu `128–512 MiB` (`21.3x–85.3x` L3) + tra tấn **60.60 giây Intel RAPL liên tục** (**§6.1**); lưu lượng GDDR6 vật lý trên T4 đạt `97.91 GB/s < 320 GB/s` đo bằng phần cứng `CL_PROFILING_COMMAND_START..END` (**§6.5, §6.8**).
 > - **Đối thủ AVX2 & SOTA Học thuật Công bằng**: Cài đặt AVX2 tối ưu cho `ALP` (SIGMOD '24), `FSST` (PVLDB '20), `FastLanes-1024` (PVLDB '23), `BitWeaving-V`, `VortexCascade` (**§6.2, §6.9**, `crates/hyperram-competitors`), `FAISS IVF-SQ8 / PQ-ADC` (**§6.4, §6.9**, `crates/hyperram-faiss-duel`) và `llama.cpp b13171` CUDA + `1.58-Bit` `T-MAC` / `MLA` / `Gated-DeltaNet` / `CATS` (**§6.8, §6.9**, `crates/vmem-gguf`).
 > - **Kiểm Chứng Cạnh Tranh Độc Lập Với Phần Mềm Thượng Nguồn (`#49068955928` + Colab `Tesla T4`)**: Đối đầu tự động bảo toàn `SHA-256` & parity `100%` với gói PyPI nguyên bản **`DuckDB 1.3.2 / 2.0.1`**, **`PyArrow 23 / 26 Parquet-ZSTD`**, **`Meta FAISS 1.16.1`**, **`liblz4`**, **`libzstd -9`**, **`C-Blosc2 4.17.0`** và **`PyTorch 2.14.1+cu130` (`cuBLAS`/`SDPA`)** (**§6.10**, [`validation/RESULTS_REPORT.md`](validation/RESULTS_REPORT.md)).
-> - **Bảo toàn Dữ liệu, An toàn Bộ nhớ & `0` Phụ thuộc Ngoài (`24` Crate thuần `std`)**: Băm `SHA-256` qua nhiều thế hệ spill & mở-lưu lại `.fls` (`0 B` shadow RAM), kiểm thử vét cạn toàn bộ **`63,488` giá trị hữu hạn IEEE-754 `FP16`** (gồm cả `2,046` subnormal), bộ giải prefix-sum đuôi xấu nhất chống OOM, chế độ **`0-ULP` `Kulisch i64`** tất định xuyên hãng GPU/CPU, và JIT `W^X` `RW (0x04) -> RX (0x20)` / `r-xp` AVX2/EVEX kèm canary hợp ngữ kiểm tra `0`-bit sai lệch trên cả 18 thanh ghi Win64 (**§5.1–§5.3, §6.9**).
+> - **Bảo toàn Dữ liệu, An toàn Bộ nhớ & `0` Phụ thuộc Ngoài (`26` Crate thuần `std` / `#![no_std]`)**: Băm `SHA-256` qua nhiều thế hệ spill & mở-lưu lại `.fls` (`0 B` shadow RAM), kiểm thử vét cạn toàn bộ **`63,488` giá trị hữu hạn IEEE-754 `FP16`** (gồm cả `2,046` subnormal), bộ giải prefix-sum đuôi xấu nhất chống OOM, chế độ **`0-ULP` `Kulisch i64`** tất định xuyên hãng GPU/CPU, và JIT `W^X` `RW (0x04) -> RX (0x20)` / `r-xp` AVX2/EVEX kèm canary hợp ngữ kiểm tra `0`-bit sai lệch trên cả 18 thanh ghi Win64 (**§5.1–§5.3, §6.9, §6.12**).
 > - **Báo cáo Trung thực Mọi Điểm Hòa & Thua (Negative Results)**: **§7** (8 chế độ biên được kiểm toán định lượng).
 
 ---
@@ -526,6 +526,14 @@ Trong ngân sách `2.00 GiB` GDDR5 của `AMD Radeon 520`, `HyperVRAM` mở rộ
    - **Cộng Trực Tiếp `+7.0 GiB` Vào `Committed` & `7.9 Triệu` IRP Nhân**: `ntdll!NtCreatePagingFile` kích hoạt tức thì `Y:\pagefile.sys` (`4,096 MiB` ban đầu chỉ chiếm `0.5 MiB` RAM thật = nén `58.5x`, tự giãn lên `7,168 MiB`) song hành cùng dịch vụ khay hệ thống `~6 MB` điều phối Tầng 1 (`MemCompression`) + Tầng 2 (`NtSetSystemInformation(130)` gộp `56,521–114,810` trang `4 KiB` = `220.8–448.5 MiB` với `0%` khựng). Trên tập `1.00 GiB` (`170x` L3, 8 luồng song song), `vmem_zram.sys` đạt **`16,627.9 MB/s` (`16.63 GB/s`) Ghi** (`TAG_ZERO`), **`8,874.0 MB/s` Ghi / `9,880.7 MB/s` Đọc** (`TAG_LZ4K`, nén `25.4x`), **`8,463.2 MB/s` Ghi / `8,646.2 MB/s` Đọc** (Swap hỗn hợp, nén `6.2x`), và **`1,134,779 IOPS` (`4,648.1 MB/s` = `153.4x` ổ SSD SATA `30.3 MB/s`) đọc ngẫu nhiên `4 KiB`** (`681,939 IOPS` ghi; đọc không đệm qua `ntfs.sys` đạt `10,334.2 MB/s`). Trước bài tra tấn C độc lập `stress-ng --vm` (`+7.50 GiB` = `1,966,080` trang bẩn đẩy tổng Commit lên `16.46 / 16.95 GiB` ở `96%` RAM vật lý), nhân Windows đẩy trực tiếp `344 MB` qua `Y:\pagefile.sys` với **`0 / 1,966,080` trang sai lệch (`100%` toàn vẹn bit, `0` OOM, `0` BSOD)**.
 2. **Thanh RAM Thứ 2 Phân Trang Phần Cứng `HyperDIMM`, Hook PE64 IAT & Hỗ Trợ Máy Không Có AVX2 (`128-bit SSE2 + Scalar`)**: Không gian con trỏ 64-bit hợp nhất (`VEH` trên Windows + `SIGSEGV` chuỗi trên Linux) duy trì **`12.00 GiB` trong `457.5 MiB` RAM thật (`26.9x`, `0 B` SSD)** với **`1,090.71 GB/s` `SUM(u32)` (`90.9x` McCalpin `STREAM Copy`)**, **`652.62 GB/s` `Filter`**, **`1,441.34 GB/s` `O(1)` CoW Fork**, nghiền **`10.0 GiB` (`894.8M` dòng log) trong `7.48 ms` (`956.9 GB/s`)**, tiêm bộ cấp phát PE64 IAT vào tiến trình thực (`python.exe` `8.0 GiB`) và hỗ trợ trọn vẹn CPU đời cũ qua `128-bit SSE2` & `Scalar`.
 
+### 6.12 `VMem v5.4`: `HyperDIMM v2` 64-Stripe Ring-3, `VMem HyperShift` Chuyển Hóa Tiến Trình Sống Không ZRAM & `VMem TurboFS`
+
+Nhằm loại bỏ cả rào cản driver Ring-0 (`TestSigning` / xung đột `SecureBoot`) lẫn hao mòn ghi SSD do hàng đợi ZRAM trong triển khai phổ thông không quyền Admin, `VMem v5.4` gỡ bỏ hoàn toàn pipeline flush ZRAM khỏi `vmem-dimm` và bổ sung ba phân hệ Ring-3 mới (bảng chi tiết tại [`docs/VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md)):
+
+1. **Động cơ Slot-2 64-Stripe Đa Phương Thức `HyperDIMM v2` (`codec.rs`, `dimm.rs`, C/Python SDK)**: Nén trực tiếp vùng nhớ qua 8 biến thể `CompressedGranule` (`Zero`, `RepeatU64`, `ForSlopeU32`, `VarPforU32`, `ByteShuffleLz` `BF16`/`FP32`, `Bdi16` + 4K `SubPage4K` qua `EntropyGate`, `SpilledDeltaLz`, `Tier4FlashSpill`), chạy trên 64 stripe khóa lỗi trang, loại bỏ `CLOCK`, khử trùng lặp 16-shard `Auto-CoW Dedup`, tràn Tier-4 `.fls` `2 MiB` kiểm chứng `SHA-256`, và `dimm_memcpy` 3 đường DMA không phát sinh lỗi trang. Trên `i5-8250U` (`128 MiB`), `HyperDIMM v2` co còn **`9.83 MiB` (`13.02x`)**, đạt **`1,831.07 GB/s` `memset`**, **`655.60 GB/s` `memcpy` (`109.3x`)**, **`650.91 GB/s` `SUM` (`38.38x`)**, **`96.05 GB/s` `Filter >= T` (`5.69x`)**, và duy trì **`4.00 GiB` trong `152.5 MiB` (`26.9x`, `0.00 MiB` pagefile SSD)** ở **`610.61 GB/s` `SUM`** nơi `VirtualAlloc(4 GiB)` gốc gặp OOM (`Win32 Err 1455`).
+2. **`VMem HyperShift` Chuyển Hóa VMA Tiến Trình Sống Không ZRAM (`hypershift.rs`, `injector.rs`, `os_pager.rs`)**: Sau bộ lọc an toàn (`is_denylisted_for_live_attach`, tự tránh `WoW64`, `ACG`, tiến trình hệ thống/anti-cheat có chữ ký số và trình duyệt đang mở), `HyperShift` chụp và nén các vùng `VirtualAlloc` đang cam kết vào `HyperDIMM v2`, giải cam kết trang đuôi (giữ lại granule đầu `0`), rồi phục hồi tức thì khi chạm con trỏ qua `VEH` (`PARASITIC_FAULT_CB`) kèm hook di trú sống `HeapReAlloc`. Thử nghiệm trực tiếp trên tiến trình con `192 MiB` không hook trước (`PID 13152`): Working Set vật lý giảm **`199.67 -> 60.82 MiB` (`-69.5%`)**, Windows Commit giảm **`193.87 -> 54.91 MiB` (`-71.7%`, `0 B` ZRAM)**, và **`3,071` lượt phục hồi VEH khớp `100%` Bit-Exact PASS**.
+3. **`VMem TurboFS` + Tích Hợp Menu Chuột Phải Explorer Không Quyền Admin (`turbo_fs.rs`, `shell_ext.rs`, `vmem-shell.exe`)**: Đăng ký động từ theo người dùng `HKCU` (`0` tiêm DLL vào `explorer.exe`). Đo thực tế trên `1,501` tệp (`87.4 MiB`, SSD SATA `C:\`, toàn vẹn bit PASS): **`TurboScan` `3.4 ms` (`12.55x`)**, **`TurboCopy` `303 MiB/s` (`3.17x`)**, **`Instant O(1) Clone` `599 MiB/s` (`6.3x`)**, **`TurboPack .vpk` `413 MiB/s` (`4.31x`, nén `167.42x`)**, **`Smart WOF` `-90.5%` dung lượng đĩa (`0%` phình khi đọc)**, và **`TurboDelete` (`NtSetInformationFile(64)`) `8,509 files/s` (`1.38x`)**.
+
 ---
 
 ## 7. Kết quả Âm, Điều kiện Biên & Các Đe dọa Tính Hợp lệ (Negative Results & Boundary Conditions)
@@ -564,12 +572,14 @@ Xuyên suốt CPU DRAM, VRAM Đa Hãng GPU và bộ nhớ QLC NAND Flash, nén d
 Toàn bộ mã nguồn 26 crate, chứng minh toán học chi tiết ([`docs/`](docs/)), chuyên khảo Ring-0 & `HyperDIMM` ([`docs/VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md)), báo cáo thực nghiệm từng giai đoạn ([`HYPERRAM_V3_REPORT_VI.md`](HYPERRAM_V3_REPORT_VI.md), [`HYPERRAM_V2_REPORT_VI.md`](HYPERRAM_V2_REPORT_VI.md), [`HYPERRAM_REPORT_VI.md`](HYPERRAM_REPORT_VI.md), [`RESEARCH_REPORT_VI.md`](RESEARCH_REPORT_VI.md)) và bộ lệnh kiểm chứng phần cứng tự động được công bố tại [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem):
 
 ```powershell
-# Kiểm thử toàn bộ 24 crate trong workspace (170 bài test trên 55 suites, 0 crate ngoài, 0 cảnh báo):
+# Kiểm thử toàn bộ 26 crate trong workspace (0 crate ngoài, 0 cảnh báo):
 cargo test --workspace --release -j 2 -- --test-threads=1
 
-# Chạy trọn bộ 8 hạng mục HyperRAM v5 + Đấu SOTA ALP/FSST + Đa Hãng GPU OpenCL HyperVRAM & SOTA AI Overthrow:
+# Chạy trọn bộ 8 hạng mục HyperRAM v5 + Đấu SOTA ALP/FSST + HyperDIMM v2 / HyperShift / TurboFS + HyperVRAM:
 cargo run --release -j 2 -p hyperram-v3 -- run-all
 cargo run --release -j 2 -p hyperram-v3 -- bench-sota-duel
+cargo run --release -j 2 -p vmem-dimm -- hypershift-test --mib 192
+cargo run --release -j 2 -p vmem-dimm -- explorer-bench --files 1500 --large-mib 64
 cargo run --release -j 2 -p vmem-gguf -- bench-sota-ai
 cargo run --release -j 2 -p vmem-gguf -- demo-opencl
 

@@ -432,9 +432,22 @@ impl SmartMemoryReclaimer {
         k
     }
 
+    #[inline]
+    pub fn locked_apps_set(&self) -> &HashSet<String> {
+        &self.locked_apps
+    }
+
     /// Samples all up to `256` user processes, updates per-PID CPU% activity, restores normal
     /// priority to any woken-up PIDs, and builds the live `Trước -> Hiện tại` application table.
     pub fn refresh_telemetry(&mut self) {
+        self.refresh_telemetry_with_hypershift(&HashMap::new());
+    }
+
+    /// Refreshes live process telemetry enriched with per-app `HyperShift` (`HyperDIMM v2`) assimilation counts.
+    pub fn refresh_telemetry_with_hypershift(
+        &mut self,
+        hs_apps: &HashMap<String, (u64, u64, usize)>,
+    ) {
         let now = Instant::now();
         let own_pid = win_os_ops::current_pid();
         let procs = top_ram_processes(256);
@@ -572,26 +585,39 @@ impl SmartMemoryReclaimer {
             let locked = self.locked_apps.contains(&exe_key);
 
             let offloaded_mb = logical_ref.saturating_sub(cur_ws) as f64 / 1_048_576.0;
+            let assimilated_info = hs_apps.get(&exe_key).copied();
             let status_text = if locked {
                 "Đã khóa bảo vệ (Giữ 100% RAM gốc)".to_string()
+            } else if let Some((mig_log, mig_phys, hs_pids)) = assimilated_info.filter(|x| x.2 > 0)
+            {
+                if mig_log >= 1_048_576 {
+                    format!(
+                        "● HyperDIMM v2 đồng hóa {} tt ({:.0}->{:.0} MB • 8-Codec, 0% ZRAM)",
+                        hs_pids,
+                        mig_log as f64 / 1_048_576.0,
+                        mig_phys as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!("● HyperDIMM v2 đã đồng hóa trực tiếp ({hs_pids} tt • 0% ZRAM)")
+                }
             } else if sleep_pids == 0 && denied_pids > 0 && offloaded_mb < 20.0 {
-                "Chạy quyền cao/Sandbox (Bấm Mở rộng Admin để nén)".to_string()
+                "Sandbox / Anti-Cheat bảo vệ (0% tiêm DLL • 0% ZRAM)".to_string()
             } else if has_fg && total_pids > 1 && sleep_pids > 0 {
                 if offloaded_mb >= 20.0 {
-                    format!("Bảo vệ chính • ZRAM đang nén {sleep_pids} tt rảnh")
+                    format!("Bảo vệ chính • HyperShift đã rút {sleep_pids} tt ngủ lạnh")
                 } else {
-                    format!("Đang dùng chính ({sleep_pids}/{total_pids} tt chờ ZRAM)")
+                    format!("Đang dùng chính ({sleep_pids}/{total_pids} tt chờ HyperShift)")
                 }
             } else if has_fg {
                 "Đang dùng tiền cảnh (Ưu tiên 100% mượt)".to_string()
             } else if offloaded_mb >= 20.0 {
                 if sleep_pids > 0 {
-                    format!("ZRAM đã nén {sleep_pids} tt rảnh (Siêu nhẹ)")
+                    format!("HyperShift đã chuyển {sleep_pids} tt ngủ lạnh (0% ZRAM)")
                 } else {
-                    format!("ZRAM đang giữ {offloaded_mb:.0} MB nhẹ RAM")
+                    format!("HyperShift đang giữ {offloaded_mb:.0} MB nhẹ RAM (0% ZRAM)")
                 }
             } else if sleep_pids > 0 {
-                format!("Đang chờ đẩy ZRAM ({sleep_pids} tt rảnh)")
+                format!("Đang chờ HyperShift chuyển đổi ({sleep_pids} tt rảnh)")
             } else {
                 "Đang chạy tác vụ nền".to_string()
             };

@@ -2,6 +2,23 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [v5.4.0] — 2026-12-14 (`HyperDIMM v2`, `VMem HyperShift` Zero-ZRAM Live Transmutation & `VMem TurboFS`)
+
+### Added
+- **`VMem HyperShift` Zero-ZRAM Live Process Transmutation (`crates/vmem-dimm/src/hypershift.rs`, `injector.rs`, `os_pager.rs`)**:
+  - Replaces legacy ZRAM swap pipelines (`zram.rs` / `zram_driver` paths removed from live runtime) with silent Ring-3 VMA transmutation directly into 64-stripe `HyperDIMM v2`.
+  - Reads existing unhooked `VirtualAlloc` (`MEM_COMMIT`) regions, mirrors them into 8-variant compressed `HyperDIMM v2` granules, issues `VirtualAlloc(..., MEM_RESET)` / `MEM_DECOMMIT` while preserving the header granule, and transparently hydrates pages on access via `VectoredExceptionHandler` (`PARASITIC_FAULT_CB`).
+  - Live `HeapReAlloc`/`realloc` hook migration + `notify_virtual_free_release`, WoW64/ACG/Code-Integrity safety gates, and anti-cheat/core-OS/browser denylist (`is_denylisted_for_live_attach`).
+  - Observed unhooked `192 MiB` live process proof (`vmem-dimm hypershift-test --mib 192`): Physical Working Set `199.67 MiB -> 60.82 MiB` (**`-69.5%`**), Windows Commit Charge `193.87 MiB -> 54.91 MiB` (**`-71.7%`**, `0 B ZRAM`), `HyperDIMM v2` pool `191.81 MiB -> 48.13 MiB` (`3.99x`), `3,071` VEH restores **100% Bit-Exact PASS**.
+- **`HyperDIMM v2` 64-Stripe Multi-Modal Ring-3 Engine (`crates/vmem-dimm/src/codec.rs`, `dimm.rs`, `ffi_alloc.rs`, `include/vmem_dimm.h`, `sdk/python/vmem_accel.py`)**:
+  - Added 8-variant `CompressedGranule` (`Zero`, `RepeatU64`, `ForSlopeU32`, `VarPforU32`, `ByteShuffleLz` for `BF16`/`FP32`, `Bdi16` + 4K `SubPage4K` entropy-gated `Lz4`/`Raw`, `SpilledDeltaLz`, `Tier4FlashSpill`).
+  - `64`-stripe sharded fault engine (`NUM_DIMM_STRIPES = 64`), `CLOCK` eviction, stride fault-ahead, 16-shard Auto-CoW Dedup (`content_hash64`), Tier-4 `2 MiB` `.fls` `FlashSpillStore` (`SHA-256` verified via `midas_store`), 3-way zero-fault DMA `dimm_memcpy`, and fused `dimm_filter_sum_u32`.
+  - Extended C-ABI (`vmem_dimm_write_bytes`, `vmem_dimm_read_bytes`, `vmem_dimm_filter_sum_u32`, `vmem_dimm_spill_flash`, extended `VMemDimmCStats`) and Python SDK (`VMemU32Array.filter_sum`, `VMemArena.spill_flash`).
+- **`VMem TurboFS` + Native Windows Explorer Context Menu (`crates/vmem-dimm/src/turbo_fs.rs`, `shell_ext.rs`, `bin/vmem_shell.rs`)**:
+  - Ring-3 accelerated filesystem engine: `TurboScan` (`FindFirstFileExW` `64 KiB` batches), `TurboDelete` (`NtSetInformationFile(64)` POSIX unlink), `TurboCopy` (ReFS block clone / hardlink clone / double-buffered pipelined preallocation / NCQ saturation), `Smart WOF` (`EntropyGate` + `FSCTL_SET_EXTERNAL_BACKING`), and `TurboPack` (`.vpk` parallel LZ4 container).
+  - Non-admin `HKCU` Windows Explorer right-click shell integration via `vmem-shell.exe` (`0` DLL injection into `explorer.exe`).
+  - Observed `1,501`-file (`87.4 MiB`) SATA SSD benchmark (`vmem-dimm explorer-bench`): `TurboScan` `3.4 ms` (`12.55x`), `TurboCopy` `303 MiB/s` (`3.17x`), `Instant Clone` `599 MiB/s` (`6.3x`), `TurboPack .vpk` `413 MiB/s` (`4.31x`, `167.42x` CR), `Smart WOF` `-90.5%` disk (`0%` read bloat), `TurboDelete` `8,509 files/s` (`1.38x`).
+
 ## [v5.3.1] — 2026-12-13 (Full Pure Ring-3 Non-Admin Verification & Protected `MemCompression` Fix)
 
 ### Fixed & Verified Under Real Pure Ring-3 (`0x20000` Medium-IL Standard User, `IsAdmin = False`)

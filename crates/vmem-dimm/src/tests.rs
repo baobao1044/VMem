@@ -579,3 +579,336 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
         );
     }
 }
+
+#[test]
+fn test_turbo_fs_explorer_engine_and_safety() {
+    use crate::turbo_fs::{
+        list_drives, scan_directory, smart_wof_compress, turbo_copy, turbo_delete, turbo_move,
+        turbo_pack_vpk, turbo_search_tree, turbo_unpack_vpk, validate_safe_delete_target, CopyMode,
+        SortBy, WofAlgo,
+    };
+
+    // 1. Safety guard MUST refuse OS roots & protected system directories
+    assert!(validate_safe_delete_target(std::path::Path::new("C:\\")).is_err());
+    assert!(validate_safe_delete_target(std::path::Path::new("C:\\Windows")).is_err());
+    assert!(validate_safe_delete_target(std::path::Path::new("C:\\Program Files")).is_err());
+    assert!(validate_safe_delete_target(std::path::Path::new("/")).is_err());
+    assert!(!list_drives().is_empty());
+
+    // 2. Sandbox tree setup with nested folders, compressible file, incompressible file, and read-only file
+    let root = std::env::temp_dir().join(format!(
+        "vmem_turbo_fs_ut_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(42)
+    ));
+    let src = root.join("src_tree");
+    let sub = src.join("sub_a/sub_b");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let comp_data: Vec<u8> = b"VMem TurboFS compressible payload line 0123456789\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(128 * 1024)
+        .collect();
+    let f1 = sub.join("report.log");
+    std::fs::write(&f1, &comp_data).unwrap();
+
+    // Pseudo-random high-entropy file (should be skipped by EntropyGate!)
+    let mut rnd = vec![0u8; 32 * 1024];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for b in &mut rnd {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x >> 24) as u8;
+    }
+    let f2 = src.join("media_random.bin");
+    std::fs::write(&f2, &rnd).unwrap();
+
+    // Read-only file to verify NT POSIX IGNORE_READONLY_ATTRIBUTE delete
+    let f_ro = sub.join("locked_ro.txt");
+    std::fs::write(&f_ro, b"readonly test payload").unwrap();
+    let mut perms = std::fs::metadata(&f_ro).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&f_ro, perms).unwrap();
+
+    // 3. TurboScan + Tree Search
+    let listed = scan_directory(&src, SortBy::Name, true, "").unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].is_dir);
+    let (hits, _) = turbo_search_tree(&src, "report.log", 20);
+    assert_eq!(hits.len(), 1);
+
+    // 4. TurboCopy Independent + Instant O(1) Clone bit-exact check
+    let dst_copy = root.join("dst_copy");
+    let rep_cp = turbo_copy(&src, &dst_copy, CopyMode::Independent, None).unwrap();
+    assert_eq!(rep_cp.errors, 0);
+    assert_eq!(rep_cp.files_processed, 3);
+    assert_eq!(std::fs::read(dst_copy.join("sub_a/sub_b/report.log")).unwrap(), comp_data);
+    assert_eq!(std::fs::read(dst_copy.join("media_random.bin")).unwrap(), rnd);
+
+    let dst_clone = root.join("dst_clone");
+    let rep_cl = turbo_copy(&src, &dst_clone, CopyMode::InstantClone, None).unwrap();
+    assert_eq!(rep_cl.errors, 0);
+    assert_eq!(rep_cl.files_processed, 3);
+    assert!(rep_cl.instant_clones >= 3);
+    assert_eq!(std::fs::read(dst_clone.join("sub_a/sub_b/report.log")).unwrap(), comp_data);
+
+    // 5. Smart WOF transparent compression (EntropyGate skips high-entropy media_random.bin!)
+    let rep_wof = smart_wof_compress(&dst_copy, WofAlgo::Xpress8K, false, None).unwrap();
+    assert_eq!(rep_wof.errors, 0);
+    assert!(rep_wof.skipped_files >= 1, "EntropyGate must skip high-entropy file");
+    #[cfg(windows)]
+    assert!(
+        rep_wof.physical_bytes < rep_wof.logical_bytes,
+        "NTFS wof.sys must physically shrink compressible report.log on disk (got {} vs {})",
+        rep_wof.physical_bytes,
+        rep_wof.logical_bytes
+    );
+    assert_eq!(std::fs::read(dst_copy.join("sub_a/sub_b/report.log")).unwrap(), comp_data);
+    let rep_unwof = smart_wof_compress(&dst_copy, WofAlgo::Xpress8K, true, None).unwrap();
+    assert_eq!(rep_unwof.errors, 0);
+    assert_eq!(std::fs::read(dst_copy.join("sub_a/sub_b/report.log")).unwrap(), comp_data);
+
+    // 6. TurboPack (.vpk) + TurboUnpack bit-exact round-trip
+    let vpk_file = root.join("bundle.vpk");
+    let rep_pk = turbo_pack_vpk(&src, &vpk_file).unwrap();
+    assert_eq!(rep_pk.errors, 0);
+    assert_eq!(rep_pk.files_processed, 3);
+    assert!(rep_pk.physical_bytes < rep_pk.logical_bytes);
+
+    let unpacked_dir = root.join("unpacked");
+    let rep_up = turbo_unpack_vpk(&vpk_file, &unpacked_dir).unwrap();
+    assert_eq!(rep_up.errors, 0);
+    assert_eq!(rep_up.files_processed, 3);
+    assert_eq!(
+        std::fs::read(unpacked_dir.join("src_tree/sub_a/sub_b/report.log")).unwrap(),
+        comp_data
+    );
+    assert_eq!(
+        std::fs::read(unpacked_dir.join("src_tree/media_random.bin")).unwrap(),
+        rnd
+    );
+
+    // 7. TurboMove atomic rename
+    let moved = root.join("moved_tree");
+    let rep_mv = turbo_move(&dst_clone, &moved, None).unwrap();
+    assert_eq!(rep_mv.errors, 0);
+    assert!(!dst_clone.exists());
+    assert!(moved.join("media_random.bin").exists());
+
+    // 8. TurboDelete (NT POSIX unlink, including read-only files!)
+    let rep_del = turbo_delete(&root, None).unwrap();
+    assert_eq!(rep_del.errors, 0);
+    assert!(!root.exists(), "Sandbox root must be cleanly deleted including read-only files");
+}
+
+#[test]
+fn test_hyperdimm_v2_multimodal_codecs_auto_dedup_3way_dma_and_tier4_flash_spill() {
+    use crate::dimm::dimm_filter_sum_u32;
+
+    // 24-granule Hot Window (>= 16 granules) so Sequential Stride Fault-Ahead engages on sequential reads!
+    let dimm = Arc::new(
+        HyperDimm::with_capacity(64 * 1024 * 1024, 24 * GRANULE_BYTES)
+            .expect("HyperDimm v2 creation must succeed"),
+    );
+
+    // 1. `ForSlopeU32` piecewise-sloped 256-tuple time-series compression + fused `dimm_filter_sum_u32`
+    let slope_words = 4 * (GRANULE_BYTES / 4); // 4 granules (256 KiB)
+    let slope_ptr = dimm.alloc(slope_words * 4).unwrap();
+    let slope_vec: Vec<u32> = (0..slope_words)
+        .map(|i| {
+            let seg = (i >> 8) as u32;
+            let within = (i & 255) as u32;
+            let rate = [6u32, 95, 14, 210][(seg & 3) as usize];
+            100_000u32 + seg * 500 + within * rate + ((i & 3) as u32)
+        })
+        .collect();
+    dimm.write_u32_fast(slope_ptr as *mut u32, &slope_vec)
+        .unwrap();
+    let st_slope = dimm.stats();
+    assert!(
+        st_slope.forslope_granules >= 4,
+        "Expected ForSlopeU32 to compress monotonic timestamp series, got {} forslope granules",
+        st_slope.forslope_granules
+    );
+    let lo_t = slope_vec[10_000];
+    let hi_t = slope_vec[42_000];
+    let exp_cnt = slope_vec
+        .iter()
+        .filter(|&&v| v >= lo_t && v <= hi_t)
+        .count();
+    let exp_sum: u64 = slope_vec
+        .iter()
+        .filter(|&&v| v >= lo_t && v <= hi_t)
+        .map(|&v| v as u64)
+        .sum();
+    unsafe {
+        let (got_cnt, got_sum) =
+            dimm_filter_sum_u32(slope_ptr as *const u32, slope_words, lo_t, hi_t);
+        assert_eq!(got_cnt, exp_cnt);
+        assert_eq!(got_sum, exp_sum);
+    }
+
+    // 2. `ByteShuffleLz` on IEEE-754 `FP32` AI tensor weights (full 23-bit mantissa + concentrated exponent)
+    //    + `SubPage4K::Lz4` on UTF-8 JSON!
+    let fp32_count = GRANULE_BYTES / 4; // 1 granule of FP32 neural weights
+    let mut fp32_bytes = vec![0u8; GRANULE_BYTES];
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..fp32_count {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let sign = ((rng >> 63) as u32) << 31;
+        let exp = (123u32 + (((rng >> 40) as u32) & 3)) << 23; // exponents in [-4, -1]
+        let mant = (rng as u32) & 0x007F_FFFF; // full 23-bit pseudo-random mantissa
+        let bits = sign | exp | mant;
+        fp32_bytes[i * 4..(i + 1) * 4].copy_from_slice(&bits.to_le_bytes());
+    }
+    let fp_ptr = dimm.alloc(GRANULE_BYTES).unwrap();
+    dimm.write_bytes_fast(fp_ptr, &fp32_bytes).unwrap();
+    let st_fp = dimm.stats();
+    assert!(
+        st_fp.byteshuffle_granules >= 1,
+        "Expected ByteShuffleLz to engage on IEEE-754 FP32 tensor granule"
+    );
+
+    let json_sample = br#"{"service":"vmem-dimm-v2","slot":2,"status":"OK","latency_ns":84,"codec":"EntropyGated-LZ4"}"#;
+    let json_bytes: Vec<u8> = json_sample
+        .iter()
+        .copied()
+        .cycle()
+        .take(2 * GRANULE_BYTES)
+        .collect();
+    let json_ptr = dimm.alloc(2 * GRANULE_BYTES).unwrap();
+    dimm.write_bytes_fast(json_ptr, &json_bytes).unwrap();
+
+    // 3. Automatic Content-Addressed Cross-Granule CoW Deduplication across unrelated pointers!
+    let phys_before_dup = dimm.stats().total_physical_bytes;
+    let dup_ptr = dimm.alloc(2 * GRANULE_BYTES).unwrap();
+    dimm.write_bytes_fast(dup_ptr, &json_bytes).unwrap();
+    let st_dup = dimm.stats();
+    assert!(
+        st_dup.auto_dedup_hits >= 2,
+        "Expected >=2 Auto-CoW Dedup hits across identical JSON granules, got {}",
+        st_dup.auto_dedup_hits
+    );
+    assert_eq!(
+        st_dup.total_physical_bytes, phys_before_dup,
+        "Auto-CoW deduplicated allocation must add 0 duplicate physical bytes!"
+    );
+    // Raw pointer mutation on `dup_ptr` must isolate ONLY the touched granule while `json_ptr` stays intact
+    unsafe {
+        *dup_ptr = b'[';
+        assert_eq!(*dup_ptr, b'[');
+        assert_eq!(*json_ptr, b'{');
+    }
+    dimm.flush_and_squeeze(true);
+
+    // 4. 3-Way Zero-Fault `dimm_memcpy` (`Slot-1 -> Slot-2` and `Slot-2 -> Slot-1`) + `read_bytes_fast`!
+    let dma_bytes = 4 * GRANULE_BYTES;
+    let slot1_src: Vec<u8> = (0..dma_bytes)
+        .map(|i| b"VMem3WayZeroFaultParallelDMA_"[i % 29].wrapping_add(((i >> 16) & 7) as u8))
+        .collect();
+    let dma_slot2 = dimm.alloc(dma_bytes).unwrap();
+    let faults_before = {
+        let s = dimm.stats();
+        s.hot_read_faults + s.hot_write_faults
+    };
+    unsafe {
+        // Slot-1 -> Slot-2 (aligned interior granules -> 0 hardware page faults!)
+        dimm_memcpy(dma_slot2, slot1_src.as_ptr(), dma_bytes);
+        let mut slot1_dst = vec![0u8; dma_bytes];
+        // Slot-2 -> Slot-1 (aligned interior granules -> 0 hardware page faults!)
+        dimm_memcpy(slot1_dst.as_mut_ptr(), dma_slot2, dma_bytes);
+        assert_eq!(slot1_dst, slot1_src);
+    }
+    let faults_after = {
+        let s = dimm.stats();
+        s.hot_read_faults + s.hot_write_faults
+    };
+    assert_eq!(
+        faults_after, faults_before,
+        "Aligned Slot-1 <-> Slot-2 dimm_memcpy must execute with 0 hardware page faults!"
+    );
+    let mut fast_read_out = vec![0u8; dma_bytes];
+    dimm.read_bytes_fast(dma_slot2, &mut fast_read_out).unwrap();
+    assert_eq!(fast_read_out, slot1_src);
+
+    // 5. Tier-4 `.fls` Sequential `FlashStream` Spill (`0 B` in-RAM payload + `SHA-256` demand-paged restore!)
+    let spilled_t4 = dimm.spill_coldest_to_tier4_flash(8);
+    assert!(spilled_t4 > 0, "Expected Tier-4 FlashStream to spill cold granules");
+    let st_t4 = dimm.stats();
+    assert!(st_t4.tier4_flash_granules > 0 && st_t4.tier4_flash_bytes > 0);
+
+    // Sequential raw pointer read across `slope_ptr`, `fp_ptr`, `json_ptr`, `dma_slot2` verifies both
+    // Tier-4 SHA-256 demand-paged fault restoration AND Sequential Stride Fault-Ahead (`prefetch_faults`)!
+    unsafe {
+        let fp_read = slice::from_raw_parts(fp_ptr, GRANULE_BYTES);
+        assert_eq!(fp_read, &fp32_bytes[..]);
+        let json_read = slice::from_raw_parts(json_ptr, 2 * GRANULE_BYTES);
+        assert_eq!(json_read, &json_bytes[..]);
+        let dma_read = slice::from_raw_parts(dma_slot2, dma_bytes);
+        assert_eq!(dma_read, &slot1_src[..]);
+        let slope_read = slice::from_raw_parts(slope_ptr as *const u32, slope_words);
+        for k in (0..slope_words).step_by(4096) {
+            assert_eq!(slope_read[k], slope_vec[k]);
+        }
+    }
+    let st_restored = dimm.stats();
+    assert!(
+        st_restored.tier4_flash_restores > 0,
+        "Expected Tier-4 FlashStream SHA-256 demand-paged restores"
+    );
+    assert!(
+        st_restored.prefetch_faults >= 1,
+        "Expected Sequential Stride Fault-Ahead to pre-fault >=1 sequential granule"
+    );
+
+    // 6. 8-Thread Concurrent 64-Stripe Demand-Paging Stress
+    let stress_granules = 32usize;
+    let stress_ptr_addr = dimm.alloc(stress_granules * GRANULE_BYTES).unwrap() as usize;
+    let mut threads = Vec::new();
+    for tid in 0..8usize {
+        let d = Arc::clone(&dimm);
+        threads.push(thread::spawn(move || {
+            let _keep = &d;
+            for g in (tid..stress_granules).step_by(8) {
+                let p = (stress_ptr_addr + g * GRANULE_BYTES) as *mut u32;
+                unsafe {
+                    let s = slice::from_raw_parts_mut(p, GRANULE_BYTES / 4);
+                    for (i, w) in s.iter_mut().enumerate() {
+                        *w = ((g as u32) << 20) | (i as u32);
+                    }
+                    for (i, &w) in s.iter().enumerate().step_by(257) {
+                        assert_eq!(w, ((g as u32) << 20) | (i as u32));
+                    }
+                }
+            }
+        }));
+    }
+    for th in threads {
+        th.join().unwrap();
+    }
+
+    assert!(dimm.free(slope_ptr));
+    assert!(dimm.free(fp_ptr));
+    assert!(dimm.free(json_ptr));
+    assert!(dimm.free(dup_ptr));
+    assert!(dimm.free(dma_slot2));
+    assert!(dimm.free(stress_ptr_addr as *mut u8));
+
+    // 7. HyperShift safety shield & coordinator invariants (anti-cheat, OS core, ACG guard)
+    assert!(crate::hypershift::is_denylisted_for_live_attach("robloxplayerbeta.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("valorant.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("system"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("chrome.exe"));
+    assert!(!crate::hypershift::is_denylisted_for_live_attach("python.exe"));
+    let mut coord = crate::HyperShiftCoordinator::new();
+    let empty_locks = std::collections::HashSet::new();
+    let summary = coord.poll_and_assimilate(false, &empty_locks, false);
+    assert_eq!(summary.effective_ratio(), 1.0);
+}

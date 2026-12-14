@@ -839,20 +839,24 @@ mod win_injector {
         let Some(hs) = HOOK_STATE.get() else {
             return 0;
         };
-        if !lp_address.is_null() && hs.dimm.owns_ptr(lp_address as *const u8) {
-            if let Some(_g) = HookReentrancyGuard::try_enter() {
-                if (dw_free_type & MEM_RELEASE) != 0 {
-                    let ok = hs.dimm.free(lp_address as *mut u8);
-                    if ok {
-                        hs.record_free();
+        if !lp_address.is_null() {
+            if hs.dimm.owns_ptr(lp_address as *const u8) {
+                if let Some(_g) = HookReentrancyGuard::try_enter() {
+                    if (dw_free_type & MEM_RELEASE) != 0 {
+                        let ok = hs.dimm.free(lp_address as *mut u8);
+                        if ok {
+                            hs.record_free();
+                            return 1;
+                        }
+                    } else if (dw_free_type & MEM_DECOMMIT) != 0 {
+                        if dw_size > 0 {
+                            dimm_memset(lp_address as *mut u8, 0, dw_size);
+                        }
                         return 1;
                     }
-                } else if (dw_free_type & MEM_DECOMMIT) != 0 {
-                    if dw_size > 0 {
-                        dimm_memset(lp_address as *mut u8, 0, dw_size);
-                    }
-                    return 1;
                 }
+            } else if (dw_free_type & MEM_RELEASE) != 0 {
+                crate::hypershift::notify_virtual_free_release(lp_address as usize);
             }
         }
         (hs.orig.virtual_free)(lp_address, dw_size, dw_free_type)
@@ -962,6 +966,28 @@ mod win_injector {
                 let _ = hs.dimm.free(lp_mem as *mut u8);
                 hs.record_alloc();
                 return dst as *mut c_void;
+            }
+        } else if HOOK_READY.load(Ordering::Acquire)
+            && dw_bytes >= hs.min_alloc_bytes
+            && (dw_flags & (HEAP_REALLOC_IN_PLACE_ONLY | HEAP_GENERATE_EXCEPTIONS)) == 0
+        {
+            if let Some(_g) = HookReentrancyGuard::try_enter() {
+                let old_sz = (hs.orig.heap_size)(h_heap, 0, lp_mem);
+                if old_sz != usize::MAX {
+                    if let Some(dst) = hs.dimm.alloc(dw_bytes) {
+                        if (dw_flags & HEAP_ZERO_MEMORY) == 0 && old_sz < dw_bytes {
+                            // `HyperDimm::alloc` is already zero-initialized (`CompressedGranule::Zero`)!
+                        }
+                        let copy_n = old_sz.min(dw_bytes);
+                        if copy_n > 0 {
+                            dimm_memcpy(dst, lp_mem as *const u8, copy_n);
+                        }
+                        let _ = (hs.orig.heap_free)(h_heap, 0, lp_mem);
+                        crate::hypershift::record_realloc_migration();
+                        hs.record_alloc();
+                        return dst as *mut c_void;
+                    }
+                }
             }
         }
         (hs.orig.heap_realloc)(h_heap, dw_flags, lp_mem, dw_bytes)
@@ -1083,9 +1109,10 @@ mod win_injector {
                         let old_sz = msz_fn(ptr);
                         let copy_n = old_sz.min(new_size);
                         if copy_n > 0 && copy_n <= new_size {
-                            core::ptr::copy_nonoverlapping(ptr as *const u8, dst, copy_n);
+                            dimm_memcpy(dst, ptr as *const u8, copy_n);
                         }
                         free_fn(ptr);
+                        crate::hypershift::record_realloc_migration();
                         hs.record_alloc();
                         return dst as *mut c_void;
                     }
@@ -1350,6 +1377,139 @@ mod win_injector {
         }
     }
 
+    unsafe fn write_hypershift_shm_snapshot(
+        hs: &HookState,
+        shm_ptr: *mut crate::hypershift::HyperShiftPidShm,
+    ) {
+        if shm_ptr.is_null() {
+            return;
+        }
+        let dst = hs.dimm.stats();
+        let pst = crate::hypershift::query_parasitic_stats();
+        let cur = core::ptr::read_volatile(shm_ptr);
+        let slot2_saved = (dst.allocated_logical_bytes as u64)
+            .saturating_sub(dst.total_physical_bytes as u64);
+        let vma_saved = pst
+            .logical_bytes
+            .saturating_sub(pst.compressed_physical_bytes);
+        let out = crate::hypershift::HyperShiftPidShm {
+            magic: crate::hypershift::HYPERSHIFT_SHM_MAGIC,
+            target_pid: hs.pid,
+            status: 1,
+            cfg_slot2_gib: cur.cfg_slot2_gib,
+            cfg_hot_mib: cur.cfg_hot_mib,
+            cfg_min_alloc_kb: cur.cfg_min_alloc_kb,
+            cfg_enable_vma_transmute: cur.cfg_enable_vma_transmute,
+            hooked_alloc_calls: hs.hooked_alloc_calls.load(Ordering::Relaxed),
+            hooked_realloc_migrations: crate::hypershift::realloc_migrations_count(),
+            slot2_logical_bytes: dst.allocated_logical_bytes as u64,
+            slot2_physical_bytes: dst.total_physical_bytes as u64,
+            transmuted_vma_count: pst.region_count,
+            transmuted_logical_bytes: pst.logical_bytes,
+            transmuted_physical_bytes: pst.compressed_physical_bytes,
+            transmuted_hot_bytes: pst.hot_bytes,
+            commit_saved_bytes: slot2_saved.saturating_add(vma_saved),
+            auto_dedup_hits: dst.auto_dedup_hits + pst.auto_dedup_hits,
+            forslope_granules: (dst.forslope_granules as u64) + pst.forslope_granules,
+            varpfor_granules: (dst.varpfor_granules as u64) + pst.varpfor_granules,
+            byteshuffle_granules: (dst.byteshuffle_granules as u64) + pst.byteshuffle_granules,
+            bdi_lz4_granules: ((dst.bdi_granules + dst.spilled_granules) as u64)
+                + pst.bdi_lz4_granules,
+            tier4_flash_bytes: dst.tier4_flash_bytes as u64,
+            faults_served: dst.hot_read_faults
+                + dst.hot_write_faults
+                + dst.write_upgrade_faults
+                + pst.faults_served,
+            exe_name_utf8: hs.exe_name_utf8,
+        };
+        core::ptr::write_volatile(shm_ptr, out);
+    }
+
+    /// Silent live-process `HyperShift` attach entry point:
+    /// 1. Reads per-PID configuration from `Local\VMemHyperShift_Pid_<PID>`.
+    /// 2. Hooks PE64 IAT allocators & `HeapReAlloc`/`realloc` (`>= 64 KiB`) into `HyperDIMM v2`.
+    /// 3. Transmutes pre-existing standalone `>= 1 MiB` `MEM_PRIVATE` VMAs into `HyperDIMM v2`
+    ///    via `MEM_DECOMMIT` (`0 B` in ZRAM, releasing both Physical RAM and Windows Commit!).
+    /// 4. Spawns a background elastic maintenance thread inside the assimilated process.
+    pub unsafe fn attach_hypershift_current_process() -> u32 {
+        static HYPERSHIFT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+        let pid = GetCurrentProcessId();
+        let Some((_h_shm, shm_ptr)) =
+            crate::hypershift::win_hypershift::create_or_open_pid_shm(pid)
+        else {
+            return 0;
+        };
+        crate::hypershift::register_live_pid_shm_ptr(shm_ptr);
+        let cfg = core::ptr::read_volatile(shm_ptr);
+        let slot2_gib = (cfg.cfg_slot2_gib as usize).clamp(1, 128);
+        let hot_mib = (cfg.cfg_hot_mib as usize).clamp(4, 512);
+        let min_kb = (cfg.cfg_min_alloc_kb as usize).clamp(64, 65_536);
+        let do_vma = cfg.cfg_enable_vma_transmute != 0;
+
+        if !HOOK_READY.load(Ordering::Acquire) {
+            let set_env = |k: &str, v: &str| {
+                let wk = wide_null(k);
+                let wv = wide_null(v);
+                let _ = SetEnvironmentVariableW(wk.as_ptr(), wv.as_ptr());
+            };
+            set_env("VMEM_SLOT2_GIB", &slot2_gib.to_string());
+            set_env("VMEM_HOT_MIB", &hot_mib.to_string());
+            set_env("VMEM_MIN_ALLOC_KB", &min_kb.to_string());
+            if attach_current_process() == 0 {
+                return 0;
+            }
+        }
+
+        let Some(hs) = HOOK_STATE.get() else {
+            return 0;
+        };
+        // Exclude `vmem_dimm.dll`'s own loaded image & `HookState` region from VMA scan
+        crate::hypershift::exclude_range_from_parasitic_scan(
+            (hs as *const HookState) as usize,
+            size_of::<HookState>(),
+        );
+
+        if do_vma {
+            let _ = crate::hypershift::win_hypershift::transmute_existing_process_vmas(
+                hs.dimm.base_addr(),
+                hs.dimm.logical_capacity_bytes(),
+                64,
+            );
+        }
+        write_hypershift_shm_snapshot(hs, shm_ptr);
+
+        if !HYPERSHIFT_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+            let shm_addr = shm_ptr as usize;
+            let _ = std::thread::Builder::new()
+                .name("vmem-hypershift".to_string())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        let Some(hs_ref) = HOOK_STATE.get() else {
+                            break;
+                        };
+                        let _ = hs_ref.dimm.elastic_tick();
+                        crate::hypershift::squeeze_parasitic_hot_window();
+                        if do_vma {
+                            let _ =
+                                crate::hypershift::win_hypershift::transmute_existing_process_vmas(
+                                    hs_ref.dimm.base_addr(),
+                                    hs_ref.dimm.logical_capacity_bytes(),
+                                    16,
+                                );
+                        }
+                        unsafe {
+                            write_hypershift_shm_snapshot(
+                                hs_ref,
+                                shm_addr as *mut crate::hypershift::HyperShiftPidShm,
+                            );
+                        }
+                    }
+                });
+        }
+        1
+    }
+
     pub fn read_injector_telemetry(shm_name: &str) -> Option<InjectorTelemetrySnapshot> {
         let wname = wide_null(shm_name);
         unsafe {
@@ -1432,7 +1592,7 @@ mod win_injector {
         s
     }
 
-    fn find_remote_module_base(pid: u32, dll_name_lower: &str) -> Option<usize> {
+    pub fn find_remote_module_base(pid: u32, dll_name_lower: &str) -> Option<usize> {
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
             if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -2350,6 +2510,34 @@ pub unsafe extern "system" fn vmem_hook_attach(param: *mut core::ffi::c_void) ->
         let _ = param;
         0
     }
+}
+
+/// Exported Win32 `CreateRemoteThread` entry point for silent live-process `HyperShift` assimilation.
+///
+/// # Safety
+/// Invoked inside a live 64-bit Windows process after `vmem_dimm.dll` is loaded.
+#[no_mangle]
+pub unsafe extern "system" fn vmem_hypershift_attach(param: *mut core::ffi::c_void) -> u32 {
+    #[cfg(windows)]
+    {
+        let _ = param;
+        win_injector::attach_hypershift_current_process()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = param;
+        0
+    }
+}
+
+#[cfg(windows)]
+pub fn locate_hook_dll_path() -> Result<std::path::PathBuf, String> {
+    win_injector::locate_hook_dll()
+}
+
+#[cfg(windows)]
+pub fn find_remote_dll_base(pid: u32, dll_name_lower: &str) -> Option<usize> {
+    win_injector::find_remote_module_base(pid, dll_name_lower)
 }
 
 /// Reads the most recent live [`InjectorTelemetrySnapshot`] from shared memory.

@@ -40,6 +40,8 @@ class _VMemCStats(ctypes.Structure):
         ("hot_write_faults", ctypes.c_uint64),
         ("cow_cloned_bytes", ctypes.c_uint64),
         ("homomorphic_scanned_bytes", ctypes.c_uint64),
+        ("tier4_flash_bytes", ctypes.c_uint64),
+        ("auto_dedup_hits", ctypes.c_uint64),
     ]
 
 
@@ -57,6 +59,8 @@ class VMemStats:
     hot_write_faults: int
     cow_cloned_bytes: int
     homomorphic_scanned_bytes: int
+    tier4_flash_bytes: int = 0
+    auto_dedup_hits: int = 0
 
 
 def _locate_shared_library(explicit_path: Optional[str] = None) -> Path:
@@ -118,6 +122,25 @@ def _bind_library(lib_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.vmem_dimm_write_u32.restype = ctypes.c_int32
 
+    lib.vmem_dimm_write_bytes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.vmem_dimm_write_bytes.restype = ctypes.c_int32
+
+    lib.vmem_dimm_read_bytes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.vmem_dimm_read_bytes.restype = ctypes.c_int32
+
+    lib.vmem_dimm_spill_flash.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.vmem_dimm_spill_flash.restype = ctypes.c_size_t
+
     lib.vmem_dimm_squeeze.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     lib.vmem_dimm_squeeze.restype = ctypes.c_int32
 
@@ -140,6 +163,15 @@ def _bind_library(lib_path: Optional[str] = None) -> ctypes.CDLL:
         ctypes.c_uint32,
     ]
     lib.vmem_dimm_count_between_u32.restype = ctypes.c_size_t
+
+    lib.vmem_dimm_filter_sum_u32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.vmem_dimm_filter_sum_u32.restype = ctypes.c_size_t
 
     lib.vmem_dimm_elastic_tick.argtypes = [ctypes.c_void_p, ctypes.POINTER(_VMemCStats)]
     lib.vmem_dimm_elastic_tick.restype = ctypes.c_int32
@@ -218,6 +250,18 @@ class VMemU32Array:
             return 0
         return int(self._arena._lib.vmem_dimm_count_between_u32(self._ptr, self._len, lo, hi))
 
+    def filter_sum(self, lo: int, hi: int) -> tuple[int, int]:
+        """Executes fused single-pass `WHERE lo <= x <= hi -> (count, sum_u64)` directly on compressed RAM."""
+        if self._len == 0 or self._ptr == 0:
+            return (0, 0)
+        out_s = ctypes.c_uint64(0)
+        cnt = int(
+            self._arena._lib.vmem_dimm_filter_sum_u32(
+                self._ptr, self._len, lo, hi, ctypes.byref(out_s)
+            )
+        )
+        return (cnt, int(out_s.value))
+
     def fork_cow(self) -> "VMemU32Array":
         """Creates an instant `O(1)` writable Copy-on-Write clone (`0` extra physical RAM before edits)."""
         clone_ptr = self._arena._lib.vmem_dimm_fork(self._arena._handle, self._ptr, self.nbytes)
@@ -275,6 +319,10 @@ class VMemArena:
         """Flushes dirty pages into Tier-2 compressed storage and drops Hot Window RSS to 0 B."""
         self._lib.vmem_dimm_squeeze(self._handle, 1 if decommit_all else 0)
 
+    def spill_flash(self, max_granules: int = 1024) -> int:
+        """Spills coldest granules into Tier-4 2 MiB-superblock `.fls` storage (WAF=1.000, SHA-256)."""
+        return int(self._lib.vmem_dimm_spill_flash(self._handle, max_granules))
+
     def stats(self) -> VMemStats:
         cs = _VMemCStats()
         if self._lib.vmem_dimm_elastic_tick(self._handle, ctypes.byref(cs)) != 1:
@@ -292,6 +340,8 @@ class VMemArena:
             hot_write_faults=int(cs.hot_write_faults),
             cow_cloned_bytes=int(cs.cow_cloned_bytes),
             homomorphic_scanned_bytes=int(cs.homomorphic_scanned_bytes),
+            tier4_flash_bytes=int(cs.tier4_flash_bytes),
+            auto_dedup_hits=int(cs.auto_dedup_hits),
         )
 
 
@@ -334,6 +384,9 @@ def _run_self_test() -> int:
         got_ge = arr.count_ge(50_002)
         assert got_ge == chunk_ge * 16, f"count_ge mismatch: {got_ge} != {chunk_ge * 16}"
         assert arr.count_between(50_001, 50_002) == chunk_ge * 16
+        f_cnt, f_sum = arr.filter_sum(50_002, 50_003)
+        expected_fsum = sum(v for v in chunk if 50_002 <= v <= 50_003) * 16
+        assert f_cnt == chunk_ge * 16 and f_sum == expected_fsum, "filter_sum mismatch"
 
         # Benchmark O(1) Copy-on-Write fork + raw hardware demand-paged mutation isolation
         t1 = time.perf_counter()

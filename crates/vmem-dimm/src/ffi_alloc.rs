@@ -16,7 +16,8 @@ use std::alloc::System;
 use std::sync::OnceLock;
 
 use crate::dimm::{
-    dimm_count_between_u32, dimm_count_ge_u32, dimm_memcpy, dimm_memset, dimm_sum_u32, HyperDimm,
+    dimm_count_between_u32, dimm_count_ge_u32, dimm_filter_sum_u32, dimm_memcpy, dimm_memset,
+    dimm_sum_u32, HyperDimm,
 };
 use crate::os_pager::{is_in_dimm_internal_scope, lookup_owning_arena, GRANULE_BYTES};
 
@@ -124,6 +125,8 @@ pub struct VMemDimmCStats {
     pub hot_write_faults: u64,
     pub cow_cloned_bytes: u64,
     pub homomorphic_scanned_bytes: u64,
+    pub tier4_flash_bytes: u64,
+    pub auto_dedup_hits: u64,
 }
 
 /// Creates a new `HyperDimm` handle (`NULL` on failure).
@@ -243,6 +246,84 @@ pub unsafe extern "C" fn vmem_dimm_count_between_u32(
     dimm_count_between_u32(ptr_u32, len, lo, hi)
 }
 
+/// Dual-path fused single-pass `WHERE lo <= x <= hi -> (COUNT, *out_sum)` over `len` `u32` elements.
+///
+/// # Safety
+/// `ptr_u32` must be valid for `len` `u32` elements; `out_sum` may be `NULL` or writable.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_filter_sum_u32(
+    ptr_u32: *const u32,
+    len: usize,
+    lo: u32,
+    hi: u32,
+    out_sum: *mut u64,
+) -> usize {
+    let (cnt, sum) = dimm_filter_sum_u32(ptr_u32, len, lo, hi);
+    if !out_sum.is_null() {
+        *out_sum = sum;
+    }
+    cnt
+}
+
+/// Streams `len` arbitrary bytes (`JSON`, `UTF-8`, `FP32`/`BF16` tensors, structs) from `src_ptr`
+/// directly into multi-modal compressed + Auto-CoW-Deduplicated Slot-2 granules at `dst_ptr` (`1` = ok).
+///
+/// # Safety
+/// `handle` must be valid, `dst_ptr` 64 KiB-aligned inside `handle`, and `src_ptr` readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_write_bytes(
+    handle: *const HyperDimm,
+    dst_ptr: *mut u8,
+    src_ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || dst_ptr.is_null() || (len > 0 && src_ptr.is_null()) {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    let slice = core::slice::from_raw_parts(src_ptr, len);
+    i32::from((*handle).write_bytes_fast(dst_ptr, slice).is_ok())
+}
+
+/// Parallel zero-fault DMA read of `len` bytes from `64 KiB`-aligned `src_ptr` inside `handle` into `dst_ptr` (`1` = ok).
+///
+/// # Safety
+/// `handle` must be valid, `src_ptr` 64 KiB-aligned inside `handle`, and `dst_ptr` writable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_read_bytes(
+    handle: *const HyperDimm,
+    src_ptr: *const u8,
+    dst_ptr: *mut u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || src_ptr.is_null() || (len > 0 && dst_ptr.is_null()) {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    let out = core::slice::from_raw_parts_mut(dst_ptr, len);
+    i32::from((*handle).read_bytes_fast(src_ptr, out).is_ok())
+}
+
+/// Spills up to `max_granules` coldest granules into Tier-4 sequential `2 MiB`-superblock `.fls` storage
+/// (`WAF = 1.000`, `0 B` physical RAM while spilled, `SHA-256` verified on restore).
+///
+/// # Safety
+/// `handle` must be a valid [`HyperDimm`] pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmem_dimm_spill_flash(
+    handle: *const HyperDimm,
+    max_granules: usize,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    (*handle).spill_coldest_to_tier4_flash(max_granules)
+}
+
 /// Streams `len` 32-bit unsigned integers from `src_u32` directly into compressed Slot-2 `VarPFOR`
 /// granules at `dst_u32` (`1` on success, `0` on failure) without faulting uncompressed pages.
 ///
@@ -307,6 +388,8 @@ pub unsafe extern "C" fn vmem_dimm_elastic_tick(
             hot_write_faults: s.hot_write_faults,
             cow_cloned_bytes: s.cow_cloned_bytes,
             homomorphic_scanned_bytes: s.homomorphic_scanned_bytes,
+            tier4_flash_bytes: s.tier4_flash_bytes as u64,
+            auto_dedup_hits: s.auto_dedup_hits,
         };
     }
     1

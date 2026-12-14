@@ -15,8 +15,9 @@ use hyperram_varpfor::global_pool;
 use hyperram_win11::{query_cpu_caches, query_system_ram};
 
 use crate::dimm::{
-    dimm_count_ge_u32, dimm_memcpy, dimm_memset, dimm_sum_u32, HyperDimm,
+    dimm_count_ge_u32, dimm_filter_sum_u32, dimm_memcpy, dimm_memset, dimm_sum_u32, HyperDimm,
 };
+use crate::os_pager::GRANULE_BYTES;
 
 const MIB: f64 = (1024 * 1024) as f64;
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
@@ -309,6 +310,109 @@ pub fn run_slot_duel_benchmark(dataset_mib: usize, iters: usize) -> Result<SlotD
     println!(
         "  [6] Pointer Demand-Paging  : {probes}/{probes} strided raw `*const u32` probes 100% bit-exact (4 MiB Hot Window)"
     );
+
+    // 8. Ring-3 `HyperDIMM v2` Multi-Modal Matrix (ForSlope, BF16 ByteShuffle, UTF-8/JSON + Auto-Dedup, 3-Way DMA & Tier-4 .fls)
+    {
+        let mm_bytes = 16 * 1024 * 1024usize; // 16 MiB per modality
+        let mm_dimm = HyperDimm::with_capacity(256 * 1024 * 1024, 4 * 1024 * 1024)?;
+
+        // (a) Piecewise Time-Series (`ForSlopeU32`) + Fused `dimm_filter_sum_u32`
+        let ts_words = mm_bytes / 4;
+        let ts_vec: Vec<u32> = (0..ts_words)
+            .map(|i| {
+                let seg = (i >> 8) as u32;
+                let within = (i & 255) as u32;
+                let rate = [6u32, 95, 14, 210][(seg & 3) as usize];
+                100_000u32 + seg * 500 + within * rate + ((i & 3) as u32)
+            })
+            .collect();
+        let ts_ptr = mm_dimm.alloc(mm_bytes).ok_or("ts alloc failed")?;
+        mm_dimm.write_u32_fast(ts_ptr as *mut u32, &ts_vec)?;
+        let ts_phys = mm_dimm.stats().total_physical_bytes.max(1);
+        let t_fs = Instant::now();
+        let mut fs_res = (0usize, 0u64);
+        for _ in 0..rounds {
+            fs_res = unsafe {
+                dimm_filter_sum_u32(black_box(ts_ptr as *const u32), ts_words, 200_000, 9_000_000)
+            };
+        }
+        black_box(fs_res);
+        let fsum_gbs = ((mm_bytes * rounds) as f64 / 1e9) / t_fs.elapsed().as_secs_f64().max(1e-9);
+        mm_dimm.free(ts_ptr);
+
+        // (b) IEEE-754 `BF16` Neural Weights (`ByteShuffleLz` `rol16(1)` exponent-mantissa split)
+        let mut bf16_bytes = vec![0u8; mm_bytes];
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        for chunk in bf16_bytes.chunks_exact_mut(2) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let sign = ((rng >> 63) as u16) << 15;
+            let exp = (123u16 + (((rng >> 40) as u16) & 3)) << 7;
+            let mant = (rng as u16) & 0x7F;
+            chunk.copy_from_slice(&(sign | exp | mant).to_le_bytes());
+        }
+        let bf_ptr = mm_dimm.alloc(mm_bytes).ok_or("bf16 alloc failed")?;
+        mm_dimm.write_bytes_fast(bf_ptr, &bf16_bytes)?;
+        let bf_st = mm_dimm.stats();
+        let bf_cr = mm_bytes as f64 / bf_st.total_physical_bytes.max(1) as f64;
+        mm_dimm.free(bf_ptr);
+
+        // (c) UTF-8 JSON / App Heap (`EntropyGate 4K-LZ4`) + Cross-Granule Auto-CoW Dedup + 3-Way Zero-Fault DMA + Tier-4 `.fls`
+        let mut json_buf = Vec::with_capacity(mm_bytes);
+        let mut rec_id = 0u32;
+        while json_buf.len() < mm_bytes / 2 {
+            let line = format!(
+                "{{\"id\":{},\"module\":\"HyperDIMM_Ring3_v2\",\"status\":\"ACTIVE\",\"lat_ns\":84,\"slot\":2}}\n",
+                rec_id & 1023
+            );
+            let take = line.len().min(mm_bytes / 2 - json_buf.len());
+            json_buf.extend_from_slice(&line.as_bytes()[..take]);
+            rec_id = rec_id.wrapping_add(1);
+        }
+        // Second half duplicates first half to exercise Automatic Cross-Granule CoW Deduplication
+        let first_half = json_buf.clone();
+        json_buf.extend_from_slice(&first_half);
+
+        let js_ptr = mm_dimm.alloc(mm_bytes).ok_or("json alloc failed")?;
+        let faults0 = {
+            let s = mm_dimm.stats();
+            s.hot_read_faults + s.hot_write_faults
+        };
+        let t_dma_in = Instant::now();
+        unsafe {
+            dimm_memcpy(js_ptr, json_buf.as_ptr(), mm_bytes);
+        }
+        let dma_in_gbs = (mm_bytes as f64 / 1e9) / t_dma_in.elapsed().as_secs_f64().max(1e-9);
+        let mut dma_back = vec![0u8; mm_bytes];
+        let t_dma_out = Instant::now();
+        unsafe {
+            dimm_memcpy(dma_back.as_mut_ptr(), js_ptr, mm_bytes);
+        }
+        let dma_out_gbs = (mm_bytes as f64 / 1e9) / t_dma_out.elapsed().as_secs_f64().max(1e-9);
+        assert_eq!(dma_back, json_buf);
+        let js_st = mm_dimm.stats();
+        let zero_fault_dma = (js_st.hot_read_faults + js_st.hot_write_faults) == faults0;
+        let js_cr = mm_bytes as f64 / js_st.total_physical_bytes.max(1) as f64;
+
+        let spilled_t4 = mm_dimm.spill_coldest_to_tier4_flash(32);
+        unsafe {
+            assert_eq!(*js_ptr, b'{');
+            assert_eq!(*js_ptr.add(GRANULE_BYTES * 4), json_buf[GRANULE_BYTES * 4]);
+        }
+        let after_t4 = mm_dimm.stats();
+        mm_dimm.free(js_ptr);
+
+        println!("----------------------------------------------------------------------------------------");
+        println!("  [7] ForSlopeU32 TimeSeries : {:>6.2}x CR ({:.2} MiB) | Fused Filter+Sum = {:>8.2} GB/s",
+            mm_bytes as f64 / ts_phys as f64, ts_phys as f64 / MIB, fsum_gbs);
+        println!("  [8] BF16 AI ByteShuffleLz  : {:>6.2}x CR ({} ByteShuffle granules, 0% precision loss)",
+            bf_cr, bf_st.byteshuffle_granules);
+        println!("  [9] JSON/Heap + Auto-Dedup : {:>6.2}x CR (Auto-CoW Dedup Hits = {} shared 64K frames)",
+            js_cr, js_st.auto_dedup_hits);
+        println!(" [10] 3-Way DMA & Tier-4 .fls: In={:.2} GB/s Out={:.2} GB/s (0-Fault={}) | .fls Spills={} SHA256-Restores={}",
+            dma_in_gbs, dma_out_gbs, zero_fault_dma, spilled_t4, after_t4.tier4_flash_restores);
+    }
     println!("========================================================================================");
 
     Ok(SlotDuelReport {

@@ -49,8 +49,12 @@ impl RegistrySlot {
     };
 }
 
+/// Callback invoked for parasitically transmuted pre-existing process VMAs (`HyperShift`).
+pub type ParasiticFaultCallback = fn(fault_addr: usize, is_write_hint: Option<bool>) -> bool;
+
 static REGISTRY_LOCK: AtomicBool = AtomicBool::new(false);
 static REGISTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PARASITIC_FAULT_CB: AtomicUsize = AtomicUsize::new(0);
 static mut REGISTRY_SLOTS: [RegistrySlot; MAX_REGISTERED_DIMMS] =
     [RegistrySlot::EMPTY; MAX_REGISTERED_DIMMS];
 static HANDLER_INIT: Once = Once::new();
@@ -151,10 +155,20 @@ pub fn unregister_arena(slot_idx: usize, expected_base: usize) {
     unlock_registry();
 }
 
-/// Dispatches `fault_addr` to the owning `HyperDimm` callback if it falls within a registered arena.
+/// Installs an in-process parasitic VMA fault handler (`HyperShift`) invoked whenever a hardware
+/// fault occurs outside dedicated `HyperDimm` arenas.
+pub fn register_parasitic_fault_handler(cb: ParasiticFaultCallback) {
+    install_global_fault_handler();
+    PARASITIC_FAULT_CB.store(cb as usize, Ordering::Release);
+}
+
+/// Dispatches `fault_addr` to the owning `HyperDimm` callback if it falls within a registered arena,
+/// or to the `HyperShift` parasitic VMA overlay handler if active.
 #[inline]
 fn dispatch_hardware_fault(fault_addr: usize, is_write_hint: Option<bool>) -> bool {
-    if REGISTRY_COUNT.load(Ordering::Acquire) == 0 || fault_addr == 0 {
+    let has_arenas = REGISTRY_COUNT.load(Ordering::Acquire) > 0;
+    let parasitic_ptr = PARASITIC_FAULT_CB.load(Ordering::Acquire);
+    if (!has_arenas && parasitic_ptr == 0) || fault_addr == 0 {
         return false;
     }
     // Re-entrant fault inside our own handler indicates a genuine bug; refuse recursion cleanly.
@@ -163,25 +177,32 @@ fn dispatch_hardware_fault(fault_addr: usize, is_write_hint: Option<bool>) -> bo
     }
 
     let mut matched: Option<(usize, FaultCallback)> = None;
-    lock_registry();
-    // SAFETY: Read under `REGISTRY_LOCK`; copied out before invoking callback so multiple arenas
-    // never block behind `REGISTRY_LOCK` during decompression.
-    unsafe {
-        let slots = &*core::ptr::addr_of!(REGISTRY_SLOTS);
-        for slot in slots.iter() {
-            if let Some(cb) = slot.cb {
-                if fault_addr >= slot.base && fault_addr < slot.end {
-                    matched = Some((slot.ctx, cb));
-                    break;
+    if has_arenas {
+        lock_registry();
+        // SAFETY: Read under `REGISTRY_LOCK`; copied out before invoking callback so multiple arenas
+        // never block behind `REGISTRY_LOCK` during decompression.
+        unsafe {
+            let slots = &*core::ptr::addr_of!(REGISTRY_SLOTS);
+            for slot in slots.iter() {
+                if let Some(cb) = slot.cb {
+                    if fault_addr >= slot.base && fault_addr < slot.end {
+                        matched = Some((slot.ctx, cb));
+                        break;
+                    }
                 }
             }
         }
+        unlock_registry();
     }
-    unlock_registry();
 
     if let Some((ctx_usize, cb)) = matched {
         let _scope = FaultHandlerScope::enter();
         cb(ctx_usize as *const c_void, fault_addr, is_write_hint)
+    } else if parasitic_ptr != 0 {
+        let _scope = FaultHandlerScope::enter();
+        // SAFETY: `parasitic_ptr` was stored from a valid `ParasiticFaultCallback` fn pointer.
+        let pcb: ParasiticFaultCallback = unsafe { core::mem::transmute(parasitic_ptr) };
+        pcb(fault_addr, is_write_hint)
     } else {
         false
     }

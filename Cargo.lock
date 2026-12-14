@@ -163,6 +163,8 @@ dependencies = [
  "hyperram_simd",
  "hyperram_varpfor",
  "hyperram_win11",
+ "midas_store",
+ "vector_cdc",
  "vmem-zram",
 ]
 

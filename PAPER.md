@@ -3,7 +3,7 @@
 **Bui Gia Bao (`@baobao1044`)**  
 *Independent Systems & Computer Architecture Research*  
 GitHub: [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem) | Contact: `baobgg1@gmail.com` (`@baobao1044`)  
-*Version 5.2.0 — December 2026*  
+*Version 5.4.0 — December 2026*  
 *Vietnamese Monograph Edition: [`PAPER_VI.md`](PAPER_VI.md)*
 
 ---
@@ -27,7 +27,7 @@ Finally, we report a rigorous negative-results and boundary-condition audit (§7
 > - **Out-of-LLC & Physical Bus Verification (No Warm-Cache Tricks)**: `128–512 MiB` (`21.3x–85.3x` L3) + `60.60s` continuous Intel RAPL (**§6.1**); `97.91 GB/s` physical GDDR6 (`< 320 GB/s` T4 ceiling) timed via `CL_PROFILING_COMMAND_START..END` (**§6.5, §6.8**).
 > - **Fair AVX2 & Literature SOTA Baselines**: Hand-vectorized AVX2 `ALP` (SIGMOD '24), `FSST` (PVLDB '20), `FastLanes-1024` (PVLDB '23), `BitWeaving-V`, `VortexCascade` (**§6.2, §6.9**, `crates/hyperram-competitors`), `FAISS IVF-SQ8 / PQ-ADC` (**§6.4, §6.9**, `crates/hyperram-faiss-duel`), and `llama.cpp b13171` CUDA + `1.58-Bit` `T-MAC` / `MLA` / `Gated-DeltaNet` / `CATS` (**§6.8, §6.9**, `crates/vmem-gguf`).
 > - **Unmodified Upstream Independent Validation (`#49068955928` + Colab `Tesla T4`)**: Automated `SHA-256` & exact-parity duels against PyPI **`DuckDB 1.3.2 / 2.0.1`**, **`PyArrow 23 / 26 Parquet-ZSTD`**, **`Meta FAISS 1.16.1`**, **`liblz4`**, **`libzstd -9`**, **`C-Blosc2 4.17.0`**, and **`PyTorch 2.14.1+cu130` (`cuBLAS`/`SDPA`)** (**§6.10**, [`validation/RESULTS_REPORT.md`](validation/RESULTS_REPORT.md)).
-> - **Data-Integrity, Safety & Zero-Dependency Audit (`24` Pure-`std` Crates, `0` `crates.io` Deps)**: Multi-generation `SHA-256` spill/reopen-resave parity (`0 B` shadow RAM), exhaustive `63,488`-value `FP16` subnormal/normal round-trip, worst-case tail prefix-sum `-ncmoe` OOM guard, opt-in `0-ULP` `Kulisch i64` cross-vendor GPU/CPU determinism, and `RW (0x04) -> RX (0x20)` / `r-xp` `W^X` AVX2/EVEX JIT with 18-register Win64 inline-`asm!` ABI canaries (**§5.1–§5.3, §6.9**).
+> - **Data-Integrity, Safety & Zero-Dependency Audit (`26` Pure-`std` / `#![no_std]` Crates, `0` `crates.io` Deps)**: Multi-generation `SHA-256` spill/reopen-resave parity (`0 B` shadow RAM), exhaustive `63,488`-value `FP16` subnormal/normal round-trip, worst-case tail prefix-sum `-ncmoe` OOM guard, opt-in `0-ULP` `Kulisch i64` cross-vendor GPU/CPU determinism, and `RW (0x04) -> RX (0x20)` / `r-xp` `W^X` AVX2/EVEX JIT with 18-register Win64 inline-`asm!` ABI canaries (**§5.1–§5.3, §6.9, §6.12**).
 > - **Explicit Negative Results & Failure Boundaries (Where VMem Ties or Loses)**: **§7** (8 audited regimes).
 
 ---
@@ -527,6 +527,14 @@ To close the gap between user-mode compressed data structures and OS-wide transp
    - **Live Windows `Committed` Expansion & `7.9M`-IRP Ring-0 Bandwidth**: Calling `ntdll!NtCreatePagingFile` on the NTFS-formatted `\Device\VMemZRam` volume adds **`+7.0 GiB`** directly to Windows `Committed` memory (`4,096 MiB` initial `Y:\pagefile.sys` occupying only `0.5 MiB` physical RAM at `58.5x` CR) while Tier 1 (`MemCompression`) + Tier 2 (`NtSetSystemInformation(130)` CoW Combining, merging `56,521–114,810` `4 KiB` frames = `220.8–448.5 MiB` with `0%` pause) operate under a `~6 MB` System-Tray daemon. Across `1.00 GiB` (`170x` L3, 8 parallel threads) of direct `NtReadFile`/`NtWriteFile` MDL transfers, `vmem_zram.sys` delivers **`16,627.9 MB/s` (`16.63 GB/s`) Write** (`TAG_ZERO`), **`8,874.0 MB/s` Write / `9,880.7 MB/s` Read** (`TAG_LZ4K`, `25.4x` CR), **`8,463.2 MB/s` Write / `8,646.2 MB/s` Read** (Mixed OS Swap, `6.2x` CR), and **`1,134,779 IOPS` (`4,648.1 MB/s` = `153.4x` SATA SSD's `30.3 MB/s`) RND4K page-fault swap-in** (`681,939 IOPS` swap-out; `10,334.2 MB/s` `SEQ1M` unbuffered read via mounted `ntfs.sys` `FILE_FLAG_NO_BUFFERING`). Under a standalone C `stress-ng --vm` torture test (`+7.50 GiB` = `1,966,080` dirty pages pushing OS Commit to `16.46 / 16.95 GiB` at `96%` physical RAM), Windows `Mm` actively swapped `344 MB` through `Y:\pagefile.sys` with **`0 / 1,966,080` corrupted pages (`100%` bit-exact, `0` OOM, `0` BSOD)**.
 2. **Hardware Demand-Paged Slot-2 `HyperDIMM`, PE64 IAT Hook & `SSE2`/`Scalar` Fallback**: Reserving unified 64-bit virtual ranges backed by `VEH` (Windows) and chained `SA_SIGINFO | SA_ONSTACK` `SIGSEGV` (Linux) sustains **`12.00 GiB` in `457.5 MiB` physical RAM (`26.9x`, `0 B` SSD)** at **`1,090.71 GB/s` `SUM(u32)` (`90.9x` McCalpin `STREAM Copy`)**, **`652.62 GB/s` `Filter`**, and **`1,441.34 GB/s` `O(1)` CoW Fork**, crunches **`10.0 GiB` (`894.8M` rows) in `7.48 ms` (`956.9 GB/s`)**, transparently hooks unmodified 64-bit executables via PE64 IAT redirection (`python.exe` `8.0 GiB` live), and provides full `128-bit SSE2` + `Scalar` compatibility for pre-AVX2 CPUs.
 
+### 6.12 `VMem v5.4`: 64-Stripe Ring-3 `HyperDIMM v2`, Zero-ZRAM `VMem HyperShift` Live VMA Transmutation & `VMem TurboFS`
+
+To eliminate both Ring-0 driver barriers (`TestSigning` / `SecureBoot` conflicts) and SSD ZRAM write amplification in everyday non-admin production, `VMem v5.4` removes ZRAM flush queues from `vmem-dimm` and introduces three verified Ring-3 subsystems (detailed tables in [`docs/VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md)):
+
+1. **`HyperDIMM v2` 64-Stripe Multi-Modal Slot-2 Engine (`codec.rs`, `dimm.rs`, C/Python SDK)**: Compresses memory regions into an 8-variant `CompressedGranule` (`Zero`, `RepeatU64`, `ForSlopeU32`, `VarPforU32`, `ByteShuffleLz` `BF16`/`FP32`, `Bdi16` + 4K entropy-gated `SubPage4K`, `SpilledDeltaLz`, `Tier4FlashSpill`) backed by 64 fault stripes, `CLOCK` eviction, 16-shard Auto-CoW Dedup (`content_hash64`), Tier-4 `2 MiB` `.fls` `FlashSpillStore` (`SHA-256` verified), and 3-way zero-fault DMA `dimm_memcpy`. On `i5-8250U` (`128 MiB`), `HyperDIMM v2` compacts to **`9.83 MiB` (`13.02x`)** at **`1,831.07 GB/s` `memset`**, **`655.60 GB/s` `memcpy` (`109.3x`)**, **`650.91 GB/s` `SUM` (`38.38x`)**, **`96.05 GB/s` `Filter >= T` (`5.69x`)**, and sustains **`4.00 GiB` in `152.5 MiB` (`26.9x`, `0.00 MiB` SSD pagefile)** at **`610.61 GB/s` `SUM`** where native `VirtualAlloc(4 GiB)` crashes (`Win32 Err 1455`).
+2. **`VMem HyperShift` Zero-ZRAM Live Process Transmutation (`hypershift.rs`, `injector.rs`, `os_pager.rs`)**: Safety-filtered (`is_denylisted_for_live_attach`, blocking `WoW64`, `ACG`, signed system/anti-cheat binaries, and active browsers) live VMA transmutation compresses committed `VirtualAlloc` chunks into `HyperDIMM v2`, decommits tail pages while retaining header granule `0`, and restores touched pointers transparently via `VEH` (`PARASITIC_FAULT_CB`) plus live `HeapReAlloc` migration. On an unhooked `192 MiB` child process (`PID 13152`), physical Working Set drops **`199.67 -> 60.82 MiB` (`-69.5%`)**, Windows Commit drops **`193.87 -> 54.91 MiB` (`-71.7%`, `0 B` ZRAM)**, and **`3,071` VEH pointer restores verify `100%` Bit-Exact PASS**.
+3. **`VMem TurboFS` + Non-Admin `HKCU` Windows Explorer Shell (`turbo_fs.rs`, `shell_ext.rs`, `vmem-shell.exe`)**: Registers native right-click Explorer actions (`0` DLL injection into `explorer.exe`). On `1,501` real files (`87.4 MiB`, `C:\` SATA SSD, bit-exact PASS): **`TurboScan` `3.4 ms` (`12.55x`)**, **`TurboCopy` `303 MiB/s` (`3.17x`)**, **`Instant O(1) Clone` `599 MiB/s` (`6.3x`)**, **`TurboPack .vpk` `413 MiB/s` (`4.31x`, `167.42x` CR)**, **`Smart WOF` `-90.5%` disk (`0%` read bloat)**, and **`TurboDelete` (`NtSetInformationFile(64)`) `8,509 files/s` (`1.38x`)**.
+
 ---
 
 ## 7. Negative Results, Boundary Conditions & Threats to Validity
@@ -565,12 +573,14 @@ Across CPU DRAM, Multi-Vendor GPU VRAM, and QLC NAND flash, compression fails to
 The complete 26-crate source code, formal mathematical proofs ([`docs/`](docs/)), Ring-0 & `HyperDIMM` monograph ([`docs/VMEM_ZRAM_HYPERDIMM_REPORT.md`](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md)), Vietnamese empirical reports ([`HYPERRAM_V3_REPORT_VI.md`](HYPERRAM_V3_REPORT_VI.md), [`HYPERRAM_V2_REPORT_VI.md`](HYPERRAM_V2_REPORT_VI.md), [`HYPERRAM_REPORT_VI.md`](HYPERRAM_REPORT_VI.md), [`RESEARCH_REPORT_VI.md`](RESEARCH_REPORT_VI.md)), and automated hardware verification suites are available at [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem):
 
 ```powershell
-# Verify all 24 workspace crates (170 tests across 55 suites, 0 external crates, 0 warnings):
+# Verify all 26 workspace crates (0 external crates, 0 warnings):
 cargo test --workspace --release -j 2 -- --test-threads=1
 
-# Run full 8-suite HyperRAM v5 + ALP/FSST SOTA Duel + Multi-Vendor OpenCL HyperVRAM & SOTA AI Overthrow:
+# Run full 8-suite HyperRAM v5 + ALP/FSST SOTA Duel + HyperDIMM v2 / HyperShift / TurboFS + HyperVRAM:
 cargo run --release -j 2 -p hyperram-v3 -- run-all
 cargo run --release -j 2 -p hyperram-v3 -- bench-sota-duel
+cargo run --release -j 2 -p vmem-dimm -- hypershift-test --mib 192
+cargo run --release -j 2 -p vmem-dimm -- explorer-bench --files 1500 --large-mib 64
 cargo run --release -j 2 -p vmem-gguf -- bench-sota-ai
 cargo run --release -j 2 -p vmem-gguf -- demo-opencl
 

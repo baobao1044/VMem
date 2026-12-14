@@ -21,12 +21,18 @@ crate-type = ["rlib", "cdylib"]
 name = "vmem-dimm"
 path = "src/main.rs"
 
+[[bin]]
+name = "vmem-shell"
+path = "src/bin/vmem_shell.rs"
+
 [dependencies]
 hyperram_pool = { path = "../hyperram-pool" }
 hyperram_simd = { path = "../hyperram-simd" }
 hyperram_varpfor = { path = "../hyperram-varpfor" }
 hyperram_win11 = { path = "../hyperram-win11" }
 delta_lz = { path = "../delta-lz" }
+midas_store = { path = "../midas-store" }
+vector_cdc = { path = "../vector-cdc" }
 vmem_zram = { package = "vmem-zram", path = "../vmem-zram" }
 
 [lints]

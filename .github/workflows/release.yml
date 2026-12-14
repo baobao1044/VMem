@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v5.3.1)"
+        description: "Release tag (e.g. v5.4.0)"
         required: true
-        default: "v5.3.1"
+        default: "v5.4.0"
 
 permissions:
   contents: write
@@ -59,7 +59,7 @@ jobs:
           TAG="${{ steps.tag.outputs.name }}"
           STAGE="vmem-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE/include" "$STAGE/sdk/python"
-          for bin in vmem-dimm vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
+          for bin in vmem-dimm vmem-shell vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
             cp "target/release/${bin}${{ matrix.ext }}" "$STAGE/"
           done
           if [ "${{ matrix.target }}" = "x86_64-windows" ]; then

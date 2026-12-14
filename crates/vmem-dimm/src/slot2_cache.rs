@@ -221,10 +221,9 @@ impl Slot2PinnedWorkspace {
             .alloc(aligned_bytes)
             .ok_or_else(|| "Không đủ không gian địa chỉ Khe 2".to_string())?;
 
-        // Stream files in `16 MiB` aligned windows directly into compressed `HyperDIMM` granules!
+        // Stream files in `16 MiB` aligned windows directly into multi-modal compressed + Auto-CoW-Deduped `HyperDIMM` granules!
         let win_bytes = 16 * 1024 * 1024usize;
         let mut byte_win = vec![0u8; win_bytes];
-        let mut u32_win = vec![0u32; win_bytes / 4];
         let mut win_fill = 0usize;
         let mut written_offset_bytes = 0usize;
         let mut files_loaded = 0usize;
@@ -232,40 +231,16 @@ impl Slot2PinnedWorkspace {
         let flush_window = |dimm_ref: &HyperDimm,
                             dst_base: *mut u8,
                             off_bytes: usize,
-                            raw_slice: &[u8],
-                            u32_scratch: &mut [u32]|
-         -> Result<(), String> {
-            let padded_len = raw_slice.len().next_multiple_of(GRANULE_BYTES);
-            let words = padded_len / 4;
-            for i in 0..(raw_slice.len() / 4) {
-                let o = i * 4;
-                u32_scratch[i] = u32::from_le_bytes([
-                    raw_slice[o],
-                    raw_slice[o + 1],
-                    raw_slice[o + 2],
-                    raw_slice[o + 3],
-                ]);
+                            buf: &mut [u8],
+                            valid_len: usize|
+         -> Result<usize, String> {
+            let padded_len = valid_len.next_multiple_of(GRANULE_BYTES);
+            if padded_len > valid_len {
+                buf[valid_len..padded_len].fill(0);
             }
-            // Handle any 1..3 trailing bytes
-            let rem_start = (raw_slice.len() / 4) * 4;
-            if rem_start < raw_slice.len() {
-                let mut tail = [0u8; 4];
-                for (k, &b) in raw_slice[rem_start..].iter().enumerate() {
-                    tail[k] = b;
-                }
-                u32_scratch[raw_slice.len() / 4] = u32::from_le_bytes(tail);
-                for slot in &mut u32_scratch[(raw_slice.len() / 4 + 1)..words] {
-                    *slot = 0;
-                }
-            } else {
-                for slot in &mut u32_scratch[(raw_slice.len() / 4)..words] {
-                    *slot = 0;
-                }
-            }
-            unsafe {
-                let dst_u32 = dst_base.add(off_bytes) as *mut u32;
-                dimm_ref.write_u32_fast(dst_u32, &u32_scratch[..words])
-            }
+            let dst = unsafe { dst_base.add(off_bytes) };
+            dimm_ref.write_bytes_fast(dst, &buf[..padded_len])?;
+            Ok(padded_len)
         };
 
         for (fpath, max_take) in &files {
@@ -286,18 +261,18 @@ impl Slot2PinnedWorkspace {
                 left -= n;
 
                 if win_fill == win_bytes {
-                    flush_window(
+                    let adv = flush_window(
                         &dimm,
                         base_ptr,
                         written_offset_bytes,
-                        &byte_win[..win_bytes],
-                        &mut u32_win,
+                        &mut byte_win,
+                        win_bytes,
                     )?;
-                    written_offset_bytes += win_bytes;
+                    written_offset_bytes += adv;
                     win_fill = 0;
                     if let Some(cb) = progress {
                         cb(&format!(
-                            "Đang nén vào Khe 2... {:.0} / {:.0} MB ({} tệp)",
+                            "Đang nén đa phương thức vào Khe 2... {:.0} / {:.0} MB ({} tệp)",
                             written_offset_bytes as f64 / 1_048_576.0,
                             total_raw_bytes as f64 / 1_048_576.0,
                             files_loaded
@@ -308,18 +283,17 @@ impl Slot2PinnedWorkspace {
         }
 
         if win_fill > 0 {
-            flush_window(
+            let adv = flush_window(
                 &dimm,
                 base_ptr,
                 written_offset_bytes,
-                &byte_win[..win_fill],
-                &mut u32_win,
+                &mut byte_win,
+                win_fill,
             )?;
-            written_offset_bytes += win_fill.next_multiple_of(GRANULE_BYTES);
+            written_offset_bytes += adv;
         }
 
         drop(byte_win);
-        drop(u32_win);
 
         // Squeeze uncompressed Hot Window to 0 B so 100% of pinned data lives in fast Tier-2 SIMD compressed RAM!
         dimm.flush_and_squeeze(true);

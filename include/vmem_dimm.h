@@ -35,6 +35,8 @@ typedef struct VMemDimmCStats {
     uint64_t hot_write_faults;
     uint64_t cow_cloned_bytes;
     uint64_t homomorphic_scanned_bytes;
+    uint64_t tier4_flash_bytes;
+    uint64_t auto_dedup_hits;
 } VMemDimmCStats;
 
 /* Creates a Zero-Admin demand-paged Slot-2 Logical RAM arena (`NULL` on failure). */
@@ -52,12 +54,28 @@ int32_t vmem_dimm_free(const VMemHyperDimm *handle, uint8_t *ptr);
 /* Instant `O(1)` Copy-on-Write writable clone of `[src_ptr .. src_ptr + bytes)` (>1,000 GB/s logical copy). */
 uint8_t *vmem_dimm_fork(const VMemHyperDimm *handle, const uint8_t *src_ptr, size_t bytes);
 
-/* Streams `len` uint32_t values directly into multi-threaded compressed VarPFOR granules (`1` = ok). */
+/* Streams `len` uint32_t values directly into multi-threaded compressed VarPFOR/ForSlope granules (`1` = ok). */
 int32_t vmem_dimm_write_u32(
     const VMemHyperDimm *handle,
     uint32_t            *dst_u32,
     const uint32_t      *src_u32,
     size_t               len);
+
+/* Multi-modal zero-fault parallel byte DMA (`JSON`, `UTF-8`, `BF16`/`FP32` tensors, structs + Auto-CoW Dedup). */
+int32_t vmem_dimm_write_bytes(
+    const VMemHyperDimm *handle,
+    uint8_t             *dst_ptr,
+    const uint8_t       *src_ptr,
+    size_t               len);
+
+int32_t vmem_dimm_read_bytes(
+    const VMemHyperDimm *handle,
+    const uint8_t       *src_ptr,
+    uint8_t             *dst_ptr,
+    size_t               len);
+
+/* Spills up to `max_granules` coldest granules into Tier-4 2 MiB-superblock `.fls` storage (WAF=1.000, SHA-256). */
+size_t vmem_dimm_spill_flash(const VMemHyperDimm *handle, size_t max_granules);
 
 /* Flushes dirty hot granules into compressed Tier-2 RAM and optionally drops Hot Window RSS to 0 B. */
 int32_t vmem_dimm_squeeze(const VMemHyperDimm *handle, int32_t decommit_all);
@@ -70,6 +88,7 @@ void vmem_dimm_memset(uint8_t *dst_ptr, uint8_t val, size_t bytes);
 uint64_t vmem_dimm_sum_u32(const uint32_t *ptr_u32, size_t len);
 size_t   vmem_dimm_count_ge_u32(const uint32_t *ptr_u32, size_t len, uint32_t threshold);
 size_t   vmem_dimm_count_between_u32(const uint32_t *ptr_u32, size_t len, uint32_t lo, uint32_t hi);
+size_t   vmem_dimm_filter_sum_u32(const uint32_t *ptr_u32, size_t len, uint32_t lo, uint32_t hi, uint64_t *out_sum);
 
 /* Polls host physical RAM pressure and updates `out_stats` (`1` = ok). */
 int32_t vmem_dimm_elastic_tick(const VMemHyperDimm *handle, VMemDimmCStats *out_stats);

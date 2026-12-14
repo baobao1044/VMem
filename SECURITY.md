@@ -13,8 +13,8 @@ Because **VMem — Virtual Memory** operates directly at the hardware-OS boundar
 
 | Version | Workspace Scope | Security Support Status |
 | :--- | :--- | :--- |
-| **`3.0.x` (`main`)** | Unified 23-crate workspace (`HyperRAM v1–v3`, `HyperVRAM`, `FlashStream`) | **Actively Supported** |
-| `< 3.0.0` | Pre-unification standalone prototypes | Superseded by `3.0.x` |
+| **`5.4.x` (`main`)** | Unified 26-crate workspace (`HyperRAM v1–v5`, `HyperDIMM v2`, `HyperShift`, `TurboFS`, `HyperVRAM`, `FlashStream`) | **Actively Supported** |
+| `< 5.0.0` | Earlier prototypes & legacy ZRAM prototypes | Superseded by `5.4.x` |
 
 Note that **VMem — Virtual Memory** has **zero external `crates.io` dependencies** (`100%` pure Rust `std`), eliminating third-party supply-chain dependency vulnerabilities by architectural design.
 
