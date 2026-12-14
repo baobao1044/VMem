@@ -25,6 +25,7 @@ pub struct KernelMemoryExpansionSnapshot {
     pub test_signing_enabled: bool,
     pub kernel_compression_active: bool,
     pub kernel_compressed_store_bytes: u64,
+    pub modified_list_bytes: u64,
     pub pagefile_allocated_bytes: u64,
     pub pagefile_in_use_bytes: u64,
     pub pagefile_peak_bytes: u64,
@@ -69,7 +70,9 @@ mod win_kernel_nt {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
     const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
+    const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80; // 0x50
     const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: u32 = 130; // 0x82
+    const MEMORY_FLUSH_MODIFIED_LIST: i32 = 3;
 
     #[repr(C)]
     struct Luid {
@@ -327,6 +330,40 @@ mod win_kernel_nt {
             } else {
                 0
             }
+        }
+    }
+
+    /// Queries the Windows `Modified Page List` byte size via `NtQuerySystemInformation(80)`.
+    /// (`SystemMemoryListInformation`: `[ZeroPageCount, FreePageCount, ModifiedPageCount, ...]`).
+    pub fn query_modified_list_bytes() -> u64 {
+        unsafe {
+            let mut words = [0u64; 24]; // 192 bytes >= 176 bytes returned on Win11 x64
+            let mut ret_len = 0u32;
+            let st = NtQuerySystemInformation(
+                SYSTEM_MEMORY_LIST_INFORMATION,
+                words.as_mut_ptr() as *mut c_void,
+                size_of::<[u64; 24]>() as u32,
+                &mut ret_len,
+            );
+            if st == 0 && ret_len >= 24 {
+                words[2].saturating_mul(4096)
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Flushes dirty `Modified Page List` frames immediately into Windows `MemCompression`
+    /// (`In-RAM ZRAM`) or `vmem_zram.sys`, instead of leaving them uncompressed in RAM limbo.
+    pub fn flush_modified_list_to_zram() -> bool {
+        unsafe {
+            let mut cmd: i32 = MEMORY_FLUSH_MODIFIED_LIST;
+            let st = NtSetSystemInformation(
+                SYSTEM_MEMORY_LIST_INFORMATION,
+                (&mut cmd as *mut i32) as *mut c_void,
+                size_of::<i32>() as u32,
+            );
+            st == 0
         }
     }
 
@@ -856,6 +893,7 @@ impl KernelTierController {
                 win_kernel_nt::read_memcompression_store_bytes(&mut self.memcomp_pid_cache);
             self.snapshot.kernel_compression_active = mc_active;
             self.snapshot.kernel_compressed_store_bytes = mc_bytes;
+            self.snapshot.modified_list_bytes = win_kernel_nt::query_modified_list_bytes();
 
             let (pf_alloc, pf_used, pf_peak) = win_kernel_nt::query_pagefiles_fast();
             self.snapshot.pagefile_allocated_bytes = pf_alloc;
@@ -868,6 +906,8 @@ impl KernelTierController {
             } else {
                 self.snapshot.zram_driver_sys_built = false;
             }
+            self.snapshot.zram_driver_service_running =
+                crate::driver_ctl::query_zram_service_running();
 
             // Periodic zero-interruption Ring-0 CoW Page Combining (every 45s in background)
             if self.snapshot.is_elevated_admin
@@ -893,6 +933,7 @@ impl KernelTierController {
             let (mc_active, mc_bytes) = linux_kernel_mm::read_compressed_kernel_store_bytes();
             self.snapshot.kernel_compression_active = mc_active;
             self.snapshot.kernel_compressed_store_bytes = mc_bytes;
+            self.snapshot.modified_list_bytes = 0;
 
             let (_, sw_total, sw_used) = linux_kernel_mm::read_proc_mem_and_swap();
             self.snapshot.pagefile_allocated_bytes = sw_total;
@@ -917,6 +958,52 @@ impl KernelTierController {
                 linux_kernel_mm::enable_ksm_and_zram_vm_tuning();
                 self.last_combine_at = Instant::now();
             }
+        }
+    }
+
+    /// Flushes dirty `Modified Page List` frames straight into In-RAM ZRAM (`MemCompression` /
+    /// `vmem_zram.sys`) AND deduplicates identical pages via CoW Page Combining when elevated.
+    /// Returns `(modified_flushed_bytes, cow_pages_combined)`.
+    pub fn flush_modified_and_combine_cow(
+        &mut self,
+        flush_modified: bool,
+        combine_cow: bool,
+    ) -> (u64, u64) {
+        #[cfg(windows)]
+        {
+            if !self.snapshot.is_elevated_admin {
+                self.refresh(false);
+                return (0, 0);
+            }
+            let _ = win_kernel_nt::enable_kernel_memory_privileges();
+            let mod_before = win_kernel_nt::query_modified_list_bytes();
+            let mut flushed = 0u64;
+            if flush_modified && self.snapshot.kernel_compression_active {
+                if win_kernel_nt::flush_modified_list_to_zram() {
+                    let mod_after = win_kernel_nt::query_modified_list_bytes();
+                    flushed = mod_before.saturating_sub(mod_after);
+                }
+            }
+            let mut combined = 0u64;
+            if combine_cow {
+                combined = win_kernel_nt::trigger_ring0_cow_page_combining();
+                self.last_combine_at = Instant::now();
+                if combined > 0 {
+                    self.snapshot.last_cow_pages_combined = combined;
+                    self.snapshot.cumulative_cow_pages_combined = self
+                        .snapshot
+                        .cumulative_cow_pages_combined
+                        .saturating_add(combined);
+                }
+            }
+            self.refresh(false);
+            (flushed, combined)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flush_modified;
+            self.refresh(combine_cow);
+            (0, 0)
         }
     }
 }

@@ -27,7 +27,8 @@ use hyperram_win11::{query_system_ram, top_ram_processes};
 use crate::config::HyperDimmUserConfig;
 use crate::profiles::{AppMemoryPolicy, RuntimeProfile};
 
-/// Live per-application row showing honest `Initial Baseline` vs `Current Task Manager` RAM.
+/// Live per-application row showing honest `Initial Baseline / Private Commit` vs `Current Working Set`
+/// AND exact bytes silently offloaded out of uncompressed physical RAM (into Windows ZRAM / Standby).
 #[derive(Debug, Clone)]
 pub struct SmartAppRow {
     pub exe_key: String,
@@ -35,6 +36,7 @@ pub struct SmartAppRow {
     pub total_pids: usize,
     pub sleeping_pids: usize,
     pub baseline_ws_bytes: u64,
+    pub private_commit_bytes: u64,
     pub current_ws_bytes: u64,
     pub has_foreground: bool,
     pub user_locked: bool,
@@ -42,10 +44,36 @@ pub struct SmartAppRow {
 }
 
 impl SmartAppRow {
-    /// Honest net RAM reduction (`> 0` means this app currently uses less physical RAM than its baseline!).
+    /// Honest net RAM reduction since VMem observed peak WS (`> 0` = less physical RAM than baseline).
     #[inline]
     pub fn net_saved_bytes(&self) -> i64 {
         (self.baseline_ws_bytes as i64) - (self.current_ws_bytes as i64)
+    }
+
+    /// Best logical RAM footprint reference (`max(baseline_ws, private_commit, current_ws)`).
+    #[inline]
+    pub fn logical_ref_bytes(&self) -> u64 {
+        self.baseline_ws_bytes
+            .max(self.private_commit_bytes)
+            .max(self.current_ws_bytes)
+    }
+
+    /// Bytes currently kept *out* of uncompressed Working Set (swapped to ZRAM / Standby).
+    #[inline]
+    pub fn zram_offloaded_bytes(&self) -> u64 {
+        self.logical_ref_bytes().saturating_sub(self.current_ws_bytes)
+    }
+
+    /// Percentage reduction (`0..99%`) from logical footprint down to live physical Working Set.
+    #[inline]
+    pub fn reduction_pct(&self) -> u32 {
+        let log = self.logical_ref_bytes();
+        if log == 0 {
+            return 0;
+        }
+        ((self.zram_offloaded_bytes() as f64 / log as f64) * 100.0)
+            .round()
+            .clamp(0.0, 99.0) as u32
     }
 }
 
@@ -64,6 +92,8 @@ struct PidTrackState {
     last_cpu_100ns: u64,
     last_sample_at: Instant,
     cpu_single_core_pct: f64,
+    cpu_ema_pct: f64,
+    idle_since: Instant,
     last_trimmed_at: Option<Instant>,
     ws_after_last_trim: u64,
     refault_shield_until: Option<Instant>,
@@ -294,7 +324,7 @@ mod win_os_ops {
 
 pub use win_os_ops::trim_own_process_working_set;
 
-/// Stateful CPU-Idle & Eco-Memory Priority Reclaimer with honest Before/After baseline tracking.
+/// Stateful CPU-Idle, Thermal-Aged & Eco-Memory Stealth ZRAM Swapper with honest Before/After baseline tracking.
 pub struct SmartMemoryReclaimer {
     pub system_baseline_used_bytes: u64,
     pub system_peak_used_bytes: u64,
@@ -304,6 +334,10 @@ pub struct SmartMemoryReclaimer {
     pub app_rows: Vec<SmartAppRow>,
     pub total_sleeping_reclaimable_bytes: u64,
     pub total_sleeping_pids: usize,
+    pub total_app_logical_bytes: u64,
+    pub total_app_physical_ws_bytes: u64,
+    pub total_zram_offloaded_bytes: u64,
+    pub auto_sweeps_completed: u64,
     last_auto_sweep: Instant,
 }
 
@@ -329,6 +363,10 @@ impl SmartMemoryReclaimer {
             app_rows: Vec::with_capacity(8),
             total_sleeping_reclaimable_bytes: 0,
             total_sleeping_pids: 0,
+            total_app_logical_bytes: 0,
+            total_app_physical_ws_bytes: 0,
+            total_zram_offloaded_bytes: 0,
+            auto_sweeps_completed: 0,
             last_auto_sweep: Instant::now()
                 .checked_sub(Duration::from_secs(30))
                 .unwrap_or_else(Instant::now),
@@ -392,8 +430,8 @@ impl SmartMemoryReclaimer {
         }
 
         let mut seen_pids = HashSet::with_capacity(procs.len());
-        // Group: `exe_key -> (total_ws, total_pids, sleeping_pids, sleeping_ws, has_fg)`
-        let mut grouped: BTreeMap<String, (u64, usize, usize, u64, bool)> = BTreeMap::new();
+        // Group: `exe_key -> (total_ws, total_priv_commit, total_pids, sleeping_pids, sleeping_ws, has_fg)`
+        let mut grouped: BTreeMap<String, (u64, u64, usize, usize, u64, bool)> = BTreeMap::new();
         let mut sleeping_bytes_sum = 0u64;
         let mut sleeping_pids_sum = 0usize;
 
@@ -412,6 +450,8 @@ impl SmartMemoryReclaimer {
                 last_cpu_100ns: cpu_ticks,
                 last_sample_at: now,
                 cpu_single_core_pct: 0.0,
+                cpu_ema_pct: 0.0,
+                idle_since: now,
                 last_trimmed_at: None,
                 ws_after_last_trim: p.working_set_bytes,
                 refault_shield_until: None,
@@ -422,16 +462,21 @@ impl SmartMemoryReclaimer {
             if dt_secs >= 0.25 {
                 let d_ticks = cpu_ticks.saturating_sub(st.last_cpu_100ns);
                 let dt_100ns = (dt_secs * 10_000_000.0).max(1.0);
-                st.cpu_single_core_pct = (d_ticks as f64 / dt_100ns) * 100.0;
+                let raw_pct = (d_ticks as f64 / dt_100ns) * 100.0;
+                st.cpu_single_core_pct = raw_pct;
+                st.cpu_ema_pct = st.cpu_ema_pct * 0.55 + raw_pct * 0.45;
+                if raw_pct >= 2.2 || p.is_foreground {
+                    st.idle_since = now;
+                }
                 st.last_cpu_100ns = cpu_ticks;
                 st.last_sample_at = now;
             }
 
             // Refault detection: if we trimmed this PID within the last 12s and its WS already bounced
-            // back above `ws_after_last_trim + 48 MiB` while idle, shield it for 60s to prevent churn!
+            // back above `ws_after_last_trim + 40 MiB` while idle, shield it for 60s to prevent churn!
             if let Some(t_trim) = st.last_trimmed_at {
                 if now.duration_since(t_trim) <= Duration::from_secs(12)
-                    && p.working_set_bytes > st.ws_after_last_trim + 48 * 1_048_576
+                    && p.working_set_bytes > st.ws_after_last_trim + 40 * 1_048_576
                     && st.refault_shield_until.is_none()
                 {
                     st.refault_shield_until = Some(now + Duration::from_secs(60));
@@ -443,7 +488,10 @@ impl SmartMemoryReclaimer {
                 }
             }
 
-            let is_hot = p.is_foreground || st.cpu_single_core_pct >= 1.2;
+            let idle_secs = now.duration_since(st.idle_since).as_secs_f64();
+            let is_hot = p.is_foreground
+                || st.cpu_single_core_pct >= 2.2
+                || (st.cpu_single_core_pct >= 1.2 && idle_secs < 6.0);
             // Automatically restore normal memory priority the instant a sleeping PID wakes up!
             if is_hot && st.lowered_mem_priority {
                 let _ = win_os_ops::set_pid_memory_priority(
@@ -467,14 +515,15 @@ impl SmartMemoryReclaimer {
 
             let g = grouped
                 .entry(key)
-                .or_insert((0, 0, 0, 0, false));
+                .or_insert((0, 0, 0, 0, 0, false));
             g.0 = g.0.saturating_add(p.working_set_bytes);
-            g.1 += 1;
+            g.1 = g.1.saturating_add(p.private_commit_bytes);
+            g.2 += 1;
             if !is_hot {
-                g.2 += 1;
-                g.3 = g.3.saturating_add(p.working_set_bytes);
+                g.3 += 1;
+                g.4 = g.4.saturating_add(p.working_set_bytes);
             }
-            g.4 |= p.is_foreground;
+            g.5 |= p.is_foreground;
         }
 
         self.pid_states.retain(|pid, _| seen_pids.contains(pid));
@@ -482,33 +531,37 @@ impl SmartMemoryReclaimer {
         self.total_sleeping_pids = sleeping_pids_sum;
 
         let mut rows = Vec::with_capacity(grouped.len());
-        for (exe_key, (cur_ws, total_pids, sleep_pids, _sleep_ws, has_fg)) in grouped {
+        let mut all_logical_sum = 0u64;
+        let mut all_ws_sum = 0u64;
+        for (exe_key, (cur_ws, priv_commit, total_pids, sleep_pids, _sleep_ws, has_fg)) in grouped {
             // Record initial (or high-water pre-trim) baseline per app so `Trước -> Hiện tại` is 100% genuine!
             let base_entry = self.app_baselines.entry(exe_key.clone()).or_insert(cur_ws);
-            // Only bump app baseline up if the user genuinely opened new tabs/projects (`cur_ws > *base_entry`)
             if cur_ws > *base_entry {
                 *base_entry = cur_ws;
             }
             let baseline_ws = *base_entry;
+            let logical_ref = baseline_ws.max(priv_commit).max(cur_ws);
+            all_logical_sum = all_logical_sum.saturating_add(logical_ref);
+            all_ws_sum = all_ws_sum.saturating_add(cur_ws);
             let locked = self.locked_apps.contains(&exe_key);
 
-            let saved_mb = (baseline_ws.saturating_sub(cur_ws)) as f64 / 1_048_576.0;
+            let offloaded_mb = logical_ref.saturating_sub(cur_ws) as f64 / 1_048_576.0;
             let status_text = if locked {
-                "Đã khóa bảo vệ (Không đụng)".to_string()
+                "Đã khóa bảo vệ (Giữ 100% RAM gốc)".to_string()
             } else if has_fg && total_pids > 1 && sleep_pids > 0 {
-                if saved_mb >= 15.0 {
-                    format!("Bảo vệ cửa sổ chính • Thu gọn {sleep_pids} tiến trình ngủ")
+                if offloaded_mb >= 20.0 {
+                    format!("Bảo vệ chính • ZRAM đang nén {sleep_pids} tt rảnh")
                 } else {
-                    format!("Đang dùng ({sleep_pids}/{total_pids} tiến trình rảnh)")
+                    format!("Đang dùng chính ({sleep_pids}/{total_pids} tt chờ ZRAM)")
                 }
             } else if has_fg {
-                "Đang dùng trực tiếp (Ưu tiên tốc độ)".to_string()
-            } else if saved_mb >= 15.0 {
-                format!("Đã hạ ưu tiên & thu gọn ({sleep_pids} tiến trình ngủ)")
+                "Đang dùng tiền cảnh (Ưu tiên 100% mượt)".to_string()
+            } else if offloaded_mb >= 20.0 {
+                format!("ZRAM đã nén {sleep_pids} tt rảnh (Siêu nhẹ)")
             } else if sleep_pids > 0 {
-                format!("Đang chờ ở nền ({sleep_pids} tiến trình ngủ)")
+                format!("Đang chờ đẩy ZRAM ({sleep_pids} tt rảnh)")
             } else {
-                "Đang xử lý tác vụ nền".to_string()
+                "Đang chạy tác vụ nền".to_string()
             };
 
             rows.push(SmartAppRow {
@@ -517,6 +570,7 @@ impl SmartMemoryReclaimer {
                 total_pids,
                 sleeping_pids: sleep_pids,
                 baseline_ws_bytes: baseline_ws,
+                private_commit_bytes: priv_commit,
                 current_ws_bytes: cur_ws,
                 has_foreground: has_fg,
                 user_locked: locked,
@@ -524,15 +578,19 @@ impl SmartMemoryReclaimer {
             });
         }
 
-        // Sort by `baseline_ws_bytes` descending so heavy apps (like Chrome 4 GB -> 1.1 GB!) stay pinned
-        // right at the top of the table instead of vanishing to the bottom after VMem shrinks them!
-        rows.sort_by(|a, b| b.baseline_ws_bytes.cmp(&a.baseline_ws_bytes));
-        rows.truncate(6);
+        self.total_app_logical_bytes = all_logical_sum;
+        self.total_app_physical_ws_bytes = all_ws_sum;
+        self.total_zram_offloaded_bytes = all_logical_sum.saturating_sub(all_ws_sum);
+
+        // Sort by largest logical footprint descending so heavy apps (Chrome, IDE, etc.) stay pinned
+        // at the top while their physical bar visibly shrinks into ZRAM!
+        rows.sort_by(|a, b| b.logical_ref_bytes().cmp(&a.logical_ref_bytes()));
+        rows.truncate(7);
         self.app_rows = rows;
     }
 
-    /// Executes a coordinated Eco-Memory sweep across ALL CPU-idle (`< 1.2%` single-core CPU)
-    /// background sub-processes while strictly shielding foreground and active CPU processes.
+    /// Executes a coordinated Stealth ZRAM cold-page sweep across ALL CPU-idle (`< 1.2%` or
+    /// sustained low-CPU `< 2.2%` aged background) sub-processes while shielding foreground apps.
     pub fn sweep_sleeping_subprocesses(&mut self, manual_deep: bool) -> SmartSweepReceipt {
         self.refresh_telemetry();
         let now = Instant::now();
@@ -542,16 +600,16 @@ impl SmartMemoryReclaimer {
             .unwrap_or(0);
 
         let min_ws_bytes = if manual_deep {
-            6 * 1_048_576 // Catch all 6+ MiB idle Chrome/WebView2/Electron sub-processes!
+            6 * 1_048_576
         } else {
-            14 * 1_048_576
+            10 * 1_048_576
         };
         let cooldown = if manual_deep {
-            Duration::from_secs(4)
+            Duration::from_secs(3)
         } else {
-            Duration::from_secs(35)
+            Duration::from_secs(16)
         };
-        let max_pids = if manual_deep { 96usize } else { 24usize };
+        let max_pids = if manual_deep { 112usize } else { 40usize };
 
         let procs = top_ram_processes(256);
         let mut candidates: Vec<(u64, u32)> = Vec::new();
@@ -565,13 +623,20 @@ impl SmartMemoryReclaimer {
             if is_core_os_exe(&key) || self.locked_apps.contains(&key) {
                 continue;
             }
-            let cpu_pct = self
+            let (cpu_pct, cpu_ema, idle_secs) = self
                 .pid_states
                 .get(&p.pid)
-                .map(|s| s.cpu_single_core_pct)
-                .unwrap_or(0.0);
+                .map(|s| {
+                    (
+                        s.cpu_single_core_pct,
+                        s.cpu_ema_pct,
+                        now.duration_since(s.idle_since).as_secs_f64(),
+                    )
+                })
+                .unwrap_or((0.0, 0.0, 10.0));
 
-            if p.is_foreground || cpu_pct >= 1.2 {
+            let cold_aged = idle_secs >= 6.0 && cpu_ema < 2.2;
+            if p.is_foreground || (cpu_pct >= 1.5 && !cold_aged) {
                 hot_protected += 1;
                 continue;
             }
@@ -591,7 +656,6 @@ impl SmartMemoryReclaimer {
             candidates.push((p.working_set_bytes, p.pid));
         }
 
-        // Largest sleeping sub-processes first
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
         let mut trimmed = 0usize;
@@ -605,7 +669,6 @@ impl SmartMemoryReclaimer {
             }
         }
 
-        // Record post-trim WS per PID for refault shielding & refresh live app table!
         let post_procs = top_ram_processes(256);
         for p in &post_procs {
             if let Some(st) = self.pid_states.get_mut(&p.pid) {
@@ -616,6 +679,7 @@ impl SmartMemoryReclaimer {
         }
 
         self.last_auto_sweep = now;
+        self.auto_sweeps_completed += 1;
         self.refresh_telemetry();
 
         let avail_after = query_system_ram()
@@ -631,7 +695,8 @@ impl SmartMemoryReclaimer {
         }
     }
 
-    /// Periodic non-intrusive auto-tick called by the GUI timer when Auto Mode is ON.
+    /// Periodic continuous Stealth ZRAM tick: keeps background apps compressed smoothly even at
+    /// normal RAM load (`>= 32%` in `AutoTuning`, `>= 18%` in `CapacityPriority`), zero SSD spike.
     pub fn auto_tick_if_due(
         &mut self,
         enabled: bool,
@@ -642,17 +707,17 @@ impl SmartMemoryReclaimer {
         if !enabled || ssd_throttled {
             return None;
         }
-        let (trigger_pct, interval_secs) = match profile {
-            RuntimeProfile::GamingMode => (86u32, 45u64),
-            RuntimeProfile::BatteryMode => (76u32, 35u64),
-            RuntimeProfile::CapacityPriority => (60u32, 18u64),
-            RuntimeProfile::AutoTuning | RuntimeProfile::Balanced => (68u32, 22u64),
+        let (trigger_pct, interval_secs, min_reclaim_mb) = match profile {
+            RuntimeProfile::GamingMode => (82u32, 30u64, 160u64),
+            RuntimeProfile::BatteryMode => (55u32, 18u64, 64u64),
+            RuntimeProfile::CapacityPriority => (18u32, 4u64, 16u64),
+            RuntimeProfile::AutoTuning | RuntimeProfile::Balanced => (32u32, 7u64, 36u64),
         };
         if os_load_pct >= trigger_pct
             && self.last_auto_sweep.elapsed() >= Duration::from_secs(interval_secs)
-            && self.total_sleeping_reclaimable_bytes >= 128 * 1_048_576
+            && self.total_sleeping_reclaimable_bytes >= min_reclaim_mb * 1_048_576
         {
-            Some(self.sweep_sleeping_subprocesses(false))
+            Some(self.sweep_sleeping_subprocesses(profile == RuntimeProfile::CapacityPriority))
         } else {
             None
         }

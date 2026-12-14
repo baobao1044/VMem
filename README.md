@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/baobao1044/VMem/releases/tag/v5.2.0">
-    <img src="https://img.shields.io/badge/Release-v5.2.0%20Zero--Admin%20%2B%20SDK-6366f1?style=flat" alt="Release v5.2.0" />
+  <a href="https://github.com/baobao1044/VMem/releases/tag/v5.3.0">
+    <img src="https://img.shields.io/badge/Release-v5.3.0%20Visual%20ZRAM%20%2B%20SDK-6366f1?style=flat" alt="Release v5.3.0" />
   </a>
   <a href="https://github.com/baobao1044/VMem/actions/workflows/ci.yml">
     <img src="https://github.com/baobao1044/VMem/actions/workflows/ci.yml/badge.svg" alt="VMem CI" />
@@ -33,8 +33,8 @@
 ### *Hệ Phân Cấp Bộ Nhớ SIMD Không Giải Nén, VRAM Song GPU & Lưu Trữ Flash Không Hao Mòn*
 
 **Author & Copyright Holder / Tác giả & Chủ sở hữu Bản quyền:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
-**Version / Phiên bản:** **`v5.2.0`** — **26 Pure-`std` & `#![no_std]` Ring-0 Rust Crates + Zero-Admin Production Accelerator & C/Python/Rust SDK** (`edition = "2021"`, **`0` external `crates.io` dependencies**, 1-Click Zero-Admin Slot-2 `HyperDIMM` Desktop/Tray App & C/Python/Rust SDK [`1,090.71–1,664.45 GB/s` SIMD · `4,400.95 GB/s` CoW · `0%` UAC / Secure Boot & Anticheat Safe], Dual-OS `#![no_std]` 64-Stripe Ring-0 Swap Drivers: Windows 11 `vmem_zram.sys` [`16.63 GB/s` · `1.13M IOPS`] & Linux Kernel `7.0` `vmem_zram.ko` [`19.36 GB/s` · `4.62M IOPS`, beating native `zram.ko` across 5/5 metrics], Win64 & Linux `W^X` AVX2/EVEX/SSE2 JIT, Zero-CUDA Multi-Vendor OpenCL + CUDA PTX, Native `1.58-Bit` `T-MAC` / `MLA` / `Radix-CoW` KV / `CATS` SwiGLU, `IoRing`/`io_uring` Direct-DMA, Hardware Intel RAPL)  
-**Production Quickstart, Scientific Papers & Releases:** [**`QUICKSTART.md` (1-Click Zero-Admin App & C/Python/Rust SDK)**](QUICKSTART.md) | [**`PAPER.md` (English Paper v5.2)**](PAPER.md) | [**`PAPER_VI.md` (Tiếng Việt v5.2)**](PAPER_VI.md) | [**Dual-OS `vmem_zram` & `HyperDIMM` Report**](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | [**Independent Validation (`DuckDB` · `FAISS` · `PyTorch` · `Blosc2`)**](validation/RESULTS_REPORT.md) | [**`CHANGELOG.md` (`v5.2.0`)**](CHANGELOG.md)
+**Version / Phiên bản:** **`v5.3.0`** — **26 Pure-`std` & `#![no_std]` Ring-0 Rust Crates + Visual Stealth ZRAM Dashboard & C/Python/Rust SDK** (`edition = "2021"`, **`0` external `crates.io` dependencies**, Real-Time Visual Stealth ZRAM Swapper with live per-app ZRAM progress bars + `Modified->MemCompression` Flush + 1-Click Slot-2 `HyperDIMM` Desktop/Tray App & C/Python/Rust SDK [`1,090.71–1,862.20 GB/s` SIMD · `4,400.95 GB/s` CoW · `~3.7 MB` footprint], Dual-OS `#![no_std]` 64-Stripe Ring-0 Swap Drivers: Windows 11 `vmem_zram.sys` [`16.63 GB/s` · `1.13M IOPS`] & Linux Kernel `7.0` `vmem_zram.ko` [`19.36 GB/s` · `4.62M IOPS`, beating native `zram.ko` across 5/5 metrics], Win64 & Linux `W^X` AVX2/EVEX/SSE2 JIT, Zero-CUDA Multi-Vendor OpenCL + CUDA PTX, Native `1.58-Bit` `T-MAC` / `MLA` / `Radix-CoW` KV / `CATS` SwiGLU, `IoRing`/`io_uring` Direct-DMA, Hardware Intel RAPL)  
+**Production Quickstart, Scientific Papers & Releases:** [**`QUICKSTART.md` (Visual ZRAM App & C/Python/Rust SDK)**](QUICKSTART.md) | [**`PAPER.md` (English Paper v5.2)**](PAPER.md) | [**`PAPER_VI.md` (Tiếng Việt v5.2)**](PAPER_VI.md) | [**Dual-OS `vmem_zram` & `HyperDIMM` Report**](docs/VMEM_ZRAM_HYPERDIMM_REPORT.md) | [**Independent Validation (`DuckDB` · `FAISS` · `PyTorch` · `Blosc2`)**](validation/RESULTS_REPORT.md) | [**`CHANGELOG.md` (`v5.3.0`)**](CHANGELOG.md)
 
 ---
 
@@ -425,7 +425,7 @@ If you refer to, build upon, or benchmark against **VMem (`HyperRAM`, `HyperVRAM
   title        = {{VMem --- Virtual Memory: Unified Decompression-Free SIMD RAM, Dual-GPU VRAM, Ring-0 Compressed Swap, and Zero-Wear Flash Storage Hierarchy}},
   year         = {2026},
   month        = {12},
-  version      = {5.2.0},
+  version      = {5.3.0},
   publisher    = {GitHub},
   url          = {https://github.com/baobao1044/VMem},
   note         = {GitHub: @baobao1044. Dual-licensed under PolyForm-Noncommercial-1.0.0 and VMem Commercial License}

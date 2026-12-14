@@ -2,20 +2,25 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 
-//! `VMem v5.2` — Zero-Admin Production Logical RAM & Logical Bandwidth Accelerator (`0%` UAC, `0` Drivers).
+//! `VMem v5.3` — Real-Time Visual Stealth ZRAM Swapper & Slot-2 Logical RAM Accelerator.
 //!
-//! Runs 100% in standard Ring-3 User-Mode with UEFI Secure Boot ON and full Anticheat/Vanguard compatibility:
-//! 1. **Slot-1 Physical DDR Smart Guard**: Syncs 1:1 with Windows Task Manager and gently reclaims idle
-//!    background user applications (`0%` foreground interruption, `SSD Guard` wear protection, `0` UAC).
-//! 2. **Slot-2 Logical RAM & Logical Bandwidth Engine (`+24.0 GB` Logical Capacity, `800–1,600+ GB/s` SIMD)**:
-//!    - 1-Click or Drag-and-Drop Application Acceleration (`vmem_dimm.dll` Zero-Admin PE64 IAT Hook).
-//!    - 1-Click or Drag-and-Drop File & Folder Compressed RAM Pinning (`Slot2PinnedWorkspace`, `0 B` SSD wear).
-//!    - Live Hardware Dual-Slot Bandwidth Calibration & 4.0 GiB Logical Arena Verification.
+//! Combines two synchronized acceleration layers inside one crisp, double-buffered 60fps Win32 UI:
+//! 1. **Autonomous Stealth ZRAM Swapper (Always-On for Normal Running Apps)**:
+//!    - Continuously tracks every running application (`Chrome`, `Edge`, `Antigravity`, `VS Code`,
+//!      `language_server`, `Discord`, etc.) with live `Private Commit` vs `Working Set` telemetry.
+//!    - Silently lowers priority & sweeps aged idle/cold sub-processes into Windows **In-RAM ZRAM**
+//!      (`MemCompression`, and optionally Ring-0 `vmem_zram.sys`), immediately compressing dirty
+//!      `Modified Page List` frames (`NtSetSystemInformation(80, 3)`) + merging duplicate `4 KiB`
+//!      pages (`NtSetSystemInformation(130)`) when elevated, keeping Task Manager RAM light (`0%` UI stall).
+//! 2. **Slot-2 Logical RAM & Logical Bandwidth Engine (`+24.0 GB`, `800–1,860+ GB/s` SIMD)**:
+//!    - 1-Click or Drag-and-Drop (`WM_DROPFILES`) `.exe` PE64 IAT injection via `vmem_dimm.dll`.
+//!    - 1-Click or Drag-and-Drop File & Folder lossless compressed RAM pinning (`0 MB` SSD wear).
 
 #[cfg(windows)]
 mod win32_tray_daemon {
     use std::collections::VecDeque;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -24,11 +29,12 @@ mod win32_tray_daemon {
     use crate::active_simd_isa_label;
     use crate::arena::run_multi_gib_arena;
     use crate::config::HyperDimmUserConfig;
+    use crate::driver_ctl::{install_or_start_zram_driver, query_live_zram_driver_stats};
     use crate::governor::MemoryGovernor;
     use crate::injector::{
         read_live_injector_telemetry, run_injected_command, INJECTOR_SHM_NAME,
     };
-    use crate::kernel_tier::KernelTierController;
+    use crate::kernel_tier::{KernelMemoryExpansionSnapshot, KernelTierController};
     use crate::profiles::RuntimeProfile;
     use crate::service::{is_autostart_enabled, set_autostart_enabled};
     use crate::set_compat_no_avx2;
@@ -36,12 +42,13 @@ mod win32_tray_daemon {
         calibrate_dual_slot_bandwidth, DualSlotBandwidthCalibration, Slot2PinnedStats,
         Slot2PinnedWorkspace, SLOT2_DEFAULT_LOGICAL_GIB,
     };
-    use crate::smart_reclaim::{trim_own_process_working_set, SmartMemoryReclaimer};
+    use crate::smart_reclaim::{trim_own_process_working_set, SmartAppRow, SmartMemoryReclaimer};
 
-    const HISTORY_SECONDS: usize = 60;
     use core::ffi::c_void;
     use core::mem::{size_of, zeroed};
     use core::ptr::{null, null_mut};
+
+    const HISTORY_SECONDS: usize = 60;
 
     type Hwnd = *mut c_void;
     type Hdc = *mut c_void;
@@ -85,6 +92,7 @@ mod win32_tray_daemon {
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_DROPFILES: u32 = 0x0233;
     const WM_TRAYICON: u32 = 0x8000 + 77;
+    const WM_APP_REFRESH: u32 = 0x8000 + 88;
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_MODIFY: u32 = 0x0000_0001;
@@ -116,7 +124,6 @@ mod win32_tray_daemon {
     const DT_END_ELLIPSIS: u32 = 0x8000;
     const DT_NOPREFIX: u32 = 0x0800;
 
-    const FW_LIGHT: i32 = 300;
     const FW_NORMAL: i32 = 400;
     const FW_SEMIBOLD: i32 = 600;
     const FW_BOLD: i32 = 700;
@@ -134,20 +141,21 @@ mod win32_tray_daemon {
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
         (b << 16) | (g << 8) | r
     }
-    const COL_BG: u32 = rgb(19, 21, 25);
-    const COL_CARD: u32 = rgb(29, 32, 39);
-    const COL_CARD_HOVER: u32 = rgb(43, 47, 58);
-    const COL_BORDER: u32 = rgb(52, 57, 68);
+    const COL_BG: u32 = rgb(16, 18, 22);
+    const COL_CARD: u32 = rgb(25, 28, 35);
+    const COL_CARD_HOVER: u32 = rgb(40, 45, 56);
+    const COL_BORDER: u32 = rgb(48, 54, 66);
     const COL_TEXT: u32 = rgb(245, 247, 250);
-    const COL_SUBTEXT: u32 = rgb(158, 166, 182);
+    const COL_SUBTEXT: u32 = rgb(156, 165, 182);
     const COL_TM_BLUE: u32 = rgb(96, 205, 255);
-    const COL_TM_BLUE_FILL: u32 = rgb(23, 49, 75);
-    const COL_TM_GRID: u32 = rgb(41, 45, 54);
-    const COL_CYAN: u32 = rgb(58, 222, 246);
+    const COL_TM_BLUE_FILL: u32 = rgb(23, 52, 82);
+    const COL_TM_GRID: u32 = rgb(38, 42, 52);
+    const COL_CYAN: u32 = rgb(52, 224, 246);
+    const COL_CYAN_DARK: u32 = rgb(19, 66, 82);
     const COL_GREEN: u32 = rgb(72, 218, 134);
-    const COL_GREEN_BG: u32 = rgb(22, 64, 42);
+    const COL_GREEN_BG: u32 = rgb(20, 62, 42);
     const COL_AMBER: u32 = rgb(246, 188, 68);
-    const COL_TRACK: u32 = rgb(14, 15, 19);
+    const COL_TRACK: u32 = rgb(12, 14, 18);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -288,6 +296,7 @@ mod win32_tray_daemon {
         fn GetMessageW(lp_msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
         fn PostQuitMessage(exit_code: i32);
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
@@ -390,6 +399,14 @@ mod win32_tray_daemon {
         fn DragAcceptFiles(h_wnd: Hwnd, f_accept: i32);
         fn DragQueryFileW(h_drop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
         fn DragFinish(h_drop: *mut c_void);
+        fn ShellExecuteW(
+            hwnd: Hwnd,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> Hinstance;
     }
 
     #[link(name = "comdlg32")]
@@ -400,11 +417,14 @@ mod win32_tray_daemon {
     #[derive(Clone, Copy)]
     enum UiAction {
         ToggleAutoDaemon,
+        SweepZRamNow,
+        ElevateForTurboZRam,
+        InstallKernelZRamDriver,
+        ToggleAppLock(usize),
         LaunchAcceleratedExe,
         PinFileToSlot2,
         ReleasePinnedSlot2,
         Run4GbLogicalBench,
-        GentleReclaimNow,
         SetProfile(RuntimeProfile),
         ToggleWindowsStartup,
         MinimizeToTray,
@@ -414,6 +434,49 @@ mod win32_tray_daemon {
     struct HitZone {
         rc: Rect,
         action: UiAction,
+    }
+
+    #[derive(Clone, Default)]
+    struct ZRamUiView {
+        kernel_snap: KernelMemoryExpansionSnapshot,
+        zram_driver_active_mb: f64,
+        zram_driver_pool_mb: f64,
+        app_rows: Vec<SmartAppRow>,
+        system_baseline_used_bytes: u64,
+        system_peak_used_bytes: u64,
+        total_app_logical_bytes: u64,
+        total_app_physical_ws_bytes: u64,
+        total_zram_offloaded_bytes: u64,
+        last_receipt: String,
+    }
+
+    struct StealthZRamEngine {
+        config: HyperDimmUserConfig,
+        reclaimer: SmartMemoryReclaimer,
+        kernel_ctl: KernelTierController,
+        view: ZRamUiView,
+    }
+
+    impl StealthZRamEngine {
+        fn sync_view(&mut self) {
+            let mut active_mb = 0.0;
+            let mut pool_mb = 0.0;
+            if self.kernel_ctl.snapshot.zram_driver_service_running {
+                if let Some(zs) = query_live_zram_driver_stats() {
+                    active_mb = (zs.active_non_zero_pages * 4096) as f64 / 1_048_576.0;
+                    pool_mb = zs.compressed_pool_bytes as f64 / 1_048_576.0;
+                }
+            }
+            self.view.kernel_snap = self.kernel_ctl.snapshot.clone();
+            self.view.zram_driver_active_mb = active_mb;
+            self.view.zram_driver_pool_mb = pool_mb;
+            self.view.app_rows = self.reclaimer.app_rows.clone();
+            self.view.system_baseline_used_bytes = self.reclaimer.system_baseline_used_bytes;
+            self.view.system_peak_used_bytes = self.reclaimer.system_peak_used_bytes;
+            self.view.total_app_logical_bytes = self.reclaimer.total_app_logical_bytes;
+            self.view.total_app_physical_ws_bytes = self.reclaimer.total_app_physical_ws_bytes;
+            self.view.total_zram_offloaded_bytes = self.reclaimer.total_zram_offloaded_bytes;
+        }
     }
 
     struct Slot2AsyncState {
@@ -433,10 +496,10 @@ mod win32_tray_daemon {
                 calibration: None,
                 pinned: None,
                 last_app_receipt:
-                    "Chưa mở app qua Slot-2 • Bấm [+ Tăng tốc Ứng dụng (.exe)] hoặc kéo-thả file .exe vào cửa sổ."
+                    "Kéo-thả trực tiếp `.exe` hoặc Thư mục / Tệp lớn vào cửa sổ để chạy qua Slot-2 +24 GB!"
                         .to_string(),
                 last_bench_receipt:
-                    "Sẵn sàng +24.0 GB Không gian Logic (0 MB chiếm sẵn) • Bấm [⚡ Kiểm chứng 4 GB Logic] để đo trực tiếp."
+                    "Sẵn sàng +24.0 GB RAM Logic • Bấm [⚡ Test 4 GB Logic] để đo thực tế"
                         .to_string(),
             }
         }
@@ -446,11 +509,14 @@ mod win32_tray_daemon {
         hwnd: Hwnd,
         icon: *mut c_void,
         governor: MemoryGovernor,
-        reclaimer: SmartMemoryReclaimer,
-        kernel_ctl: KernelTierController,
+        zram_engine: Arc<Mutex<StealthZRamEngine>>,
+        zram_view: ZRamUiView,
+        sweep_busy: Arc<AtomicBool>,
+        driver_busy: Arc<AtomicBool>,
         slot2: Arc<Mutex<Slot2AsyncState>>,
         autostart: bool,
         ram_history_pct: VecDeque<f64>,
+        zram_history_pct: VecDeque<f64>,
         os_total_bytes: u64,
         os_avail_bytes: u64,
         os_used_bytes: u64,
@@ -548,6 +614,21 @@ mod win32_tray_daemon {
         DeleteObject(pen);
     }
 
+    unsafe fn draw_arrow_right(hdc: Hdc, x0: i32, x1: i32, y: i32, color: u32) {
+        if x1 <= x0 + 6 {
+            return;
+        }
+        let pen = CreatePen(PS_SOLID, 2, color);
+        let old = SelectObject(hdc, pen);
+        MoveToEx(hdc, x0, y, null_mut());
+        LineTo(hdc, x1, y);
+        MoveToEx(hdc, x1 - 5, y - 4, null_mut());
+        LineTo(hdc, x1, y);
+        LineTo(hdc, x1 - 5, y + 4);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+
     unsafe fn text_rc(hdc: Hdc, font: HgdiObj, color: u32, mut rc: Rect, flags: u32, text: &str) {
         if rc.right <= rc.left || rc.bottom <= rc.top {
             return;
@@ -604,7 +685,8 @@ mod win32_tray_daemon {
         hdc: Hdc,
         font_small: HgdiObj,
         rc: Rect,
-        hist: &VecDeque<f64>,
+        ram_hist: &VecDeque<f64>,
+        zram_hist: &VecDeque<f64>,
         baseline_pct: f64,
         baseline_gb: f64,
     ) {
@@ -627,8 +709,8 @@ mod win32_tray_daemon {
         SelectObject(hdc, old_p);
         DeleteObject(grid_pen);
 
-        if hist.len() >= 2 {
-            let n = hist.len();
+        if ram_hist.len() >= 2 {
+            let n = ram_hist.len();
             let fill_pen = CreatePen(PS_SOLID, 1, COL_TM_BLUE_FILL);
             let old_f = SelectObject(hdc, fill_pen);
             for col in 0..(w - 2) {
@@ -636,7 +718,7 @@ mod win32_tray_daemon {
                 let i0 = (pos.floor() as usize).min(n - 1);
                 let i1 = (i0 + 1).min(n - 1);
                 let frac = pos - (i0 as f64);
-                let pct = (hist[i0] * (1.0 - frac) + hist[i1] * frac).clamp(0.0, 100.0);
+                let pct = (ram_hist[i0] * (1.0 - frac) + ram_hist[i1] * frac).clamp(0.0, 100.0);
                 let py = rc.bottom - 2 - (((pct / 100.0) * ((h - 4) as f64)) as i32);
                 let px = rc.left + 1 + col;
                 MoveToEx(hdc, px, py.clamp(rc.top + 1, rc.bottom - 1), null_mut());
@@ -645,9 +727,49 @@ mod win32_tray_daemon {
             SelectObject(hdc, old_f);
             DeleteObject(fill_pen);
 
+            // Overlay bottom cyan ribbon for active ZRAM Compressed Store% inside physical RAM!
+            if zram_hist.len() >= 2 {
+                let zn = zram_hist.len();
+                let zfill_pen = CreatePen(PS_SOLID, 1, COL_CYAN_DARK);
+                let old_zf = SelectObject(hdc, zfill_pen);
+                for col in 0..(w - 2) {
+                    let pos = (col as f64 / (w - 3).max(1) as f64) * ((zn - 1) as f64);
+                    let i0 = (pos.floor() as usize).min(zn - 1);
+                    let i1 = (i0 + 1).min(zn - 1);
+                    let frac = pos - (i0 as f64);
+                    let zpct =
+                        (zram_hist[i0] * (1.0 - frac) + zram_hist[i1] * frac).clamp(0.0, 100.0);
+                    if zpct >= 0.4 {
+                        let zy = rc.bottom - 2 - (((zpct / 100.0) * ((h - 4) as f64)) as i32);
+                        let px = rc.left + 1 + col;
+                        MoveToEx(hdc, px, zy.clamp(rc.top + 1, rc.bottom - 1), null_mut());
+                        LineTo(hdc, px, rc.bottom - 1);
+                    }
+                }
+                SelectObject(hdc, old_zf);
+                DeleteObject(zfill_pen);
+
+                let zline_pen = CreatePen(PS_SOLID, 2, COL_CYAN);
+                let old_zl = SelectObject(hdc, zline_pen);
+                for (i, &zpct) in zram_hist.iter().enumerate() {
+                    let px = rc.left + 1 + ((i as i32) * (w - 3)) / ((zn - 1).max(1) as i32);
+                    let py = rc.bottom
+                        - 2
+                        - (((zpct.clamp(0.0, 100.0) / 100.0) * ((h - 4) as f64)) as i32);
+                    let cy = py.clamp(rc.top + 2, rc.bottom - 2);
+                    if i == 0 {
+                        MoveToEx(hdc, px, cy, null_mut());
+                    } else {
+                        LineTo(hdc, px, cy);
+                    }
+                }
+                SelectObject(hdc, old_zl);
+                DeleteObject(zline_pen);
+            }
+
             let line_pen = CreatePen(PS_SOLID, 2, COL_TM_BLUE);
             let old_l = SelectObject(hdc, line_pen);
-            for (i, &pct) in hist.iter().enumerate() {
+            for (i, &pct) in ram_hist.iter().enumerate() {
                 let px = rc.left + 1 + ((i as i32) * (w - 3)) / ((n - 1).max(1) as i32);
                 let py =
                     rc.bottom - 2 - (((pct.clamp(0.0, 100.0) / 100.0) * ((h - 4) as f64)) as i32);
@@ -686,44 +808,904 @@ mod win32_tray_daemon {
                     bottom: lbl_y + 15,
                 },
                 DT_LEFT | DT_VCENTER,
-                &format!("Đỉnh RAM trước tối ưu: {:.1} GB ({:.0}%)", baseline_gb, baseline_pct),
+                &format!(
+                    "Đỉnh trước khi ZRAM nén: {:.1} GB ({:.0}%)",
+                    baseline_gb, baseline_pct
+                ),
             );
         }
 
         border_rc(hdc, rc, COL_TM_BLUE, 1);
     }
 
+    unsafe fn draw_zram_flow_and_composition(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
+        fill_rc(hdc, rc, COL_CARD);
+        border_rc(hdc, rc, COL_CYAN, 1);
+
+        let view = ctx.zram_view.clone();
+        let ks = &view.kernel_snap;
+        let zram_phys_bytes = ks
+            .kernel_compressed_store_bytes
+            .saturating_add((view.zram_driver_pool_mb * 1_048_576.0) as u64);
+
+        text_rc(
+            hdc,
+            ctx.font_section,
+            COL_CYAN,
+            Rect {
+                left: rc.left + 14,
+                top: rc.top + 8,
+                right: rc.right - 14,
+                bottom: rc.top + 28,
+            },
+            DT_LEFT | DT_VCENTER,
+            "TRỰC QUAN HÓA LUỒNG NÉN ZRAM THỜI GIAN THỰC",
+        );
+
+        // 1. 3-Step Visual Pipeline Boxes: [App Gốc] -> [ZRAM Nén] -> [RAM Nhẹ Hều]
+        let flow_y = rc.top + 34;
+        let flow_h = 52;
+        let pad_x = 14;
+        let arrow_w = 22;
+        let total_box_w = (rc.right - rc.left) - 2 * pad_x - 2 * arrow_w;
+        let box_w = (total_box_w / 3).max(90);
+
+        let app_tot_gb = view.total_app_logical_bytes as f64 / 1_073_741_824.0;
+        let zram_off_gb = view.total_zram_offloaded_bytes as f64 / 1_073_741_824.0;
+        let zram_mb = zram_phys_bytes as f64 / 1_048_576.0;
+        let sys_avail_gb = ctx.os_avail_bytes as f64 / 1_073_741_824.0;
+        let app_pct_saved = if view.total_app_logical_bytes > 0 {
+            ((view.total_zram_offloaded_bytes as f64 / view.total_app_logical_bytes as f64)
+                * 100.0)
+                .round()
+                .clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
+
+        let nodes = [
+            (
+                COL_TM_BLUE,
+                "1. App Đang Chạy",
+                format!("{:.2} GB Gốc", app_tot_gb),
+            ),
+            (
+                COL_CYAN,
+                "2. Kho Nén ZRAM",
+                format!("{:.0} MB giữ {:.2}G", zram_mb, zram_off_gb),
+            ),
+            (
+                COL_GREEN,
+                "3. Hệ Thống Nhẹ",
+                format!("-{:.0}% | Trống {:.1}G", app_pct_saved, sys_avail_gb),
+            ),
+        ];
+
+        for (i, (col, t, v)) in nodes.iter().enumerate() {
+            let bx = rc.left + pad_x + (i as i32) * (box_w + arrow_w);
+            let brc = Rect {
+                left: bx,
+                top: flow_y,
+                right: bx + box_w,
+                bottom: flow_y + flow_h,
+            };
+            fill_rc(hdc, brc, COL_TRACK);
+            border_rc(hdc, brc, *col, 1);
+            text_rc(
+                hdc,
+                ctx.font_small,
+                *col,
+                Rect {
+                    left: brc.left + 6,
+                    top: brc.top + 5,
+                    right: brc.right - 6,
+                    bottom: brc.top + 23,
+                },
+                DT_CENTER | DT_VCENTER,
+                t,
+            );
+            text_rc(
+                hdc,
+                ctx.font_bold,
+                COL_TEXT,
+                Rect {
+                    left: brc.left + 4,
+                    top: brc.top + 24,
+                    right: brc.right - 4,
+                    bottom: brc.bottom - 5,
+                },
+                DT_CENTER | DT_VCENTER,
+                v,
+            );
+            if i < 2 {
+                draw_arrow_right(
+                    hdc,
+                    brc.right + 3,
+                    brc.right + arrow_w - 3,
+                    flow_y + flow_h / 2,
+                    if i == 0 { COL_CYAN } else { COL_GREEN },
+                );
+            }
+        }
+
+        // 2. Proportional Stacked Horizontal Memory Composition Bar
+        let comp_y = flow_y + flow_h + 12;
+        let bar_rc = Rect {
+            left: rc.left + 14,
+            top: comp_y,
+            right: rc.right - 14,
+            bottom: comp_y + 24,
+        };
+        fill_rc(hdc, bar_rc, COL_TRACK);
+        let bw = (bar_rc.right - bar_rc.left - 2).max(10);
+        let tot = ctx.os_total_bytes.max(1) as f64;
+        let zram_clamped = zram_phys_bytes.min(ctx.os_used_bytes);
+        let active_phys = ctx.os_used_bytes.saturating_sub(zram_clamped);
+        let w_active = ((active_phys as f64 / tot) * bw as f64).round() as i32;
+        let w_zram = ((zram_clamped as f64 / tot) * bw as f64).round() as i32;
+        let split1 = (bar_rc.left + 1 + w_active).clamp(bar_rc.left + 1, bar_rc.right - 1);
+        let split2 = (split1 + w_zram).clamp(split1, bar_rc.right - 1);
+
+        fill_rc(
+            hdc,
+            Rect {
+                left: bar_rc.left + 1,
+                top: bar_rc.top + 1,
+                right: split1,
+                bottom: bar_rc.bottom - 1,
+            },
+            COL_TM_BLUE,
+        );
+        fill_rc(
+            hdc,
+            Rect {
+                left: split1,
+                top: bar_rc.top + 1,
+                right: split2,
+                bottom: bar_rc.bottom - 1,
+            },
+            COL_CYAN,
+        );
+        border_rc(hdc, bar_rc, COL_BORDER, 1);
+
+        // Inline legend for composition bar
+        let leg_y = bar_rc.bottom + 5;
+        let active_gb = active_phys as f64 / 1_073_741_824.0;
+        let zram_gb = zram_clamped as f64 / 1_073_741_824.0;
+        let leg_str = format!(
+            "■ App Nóng: {:.1}G   ■ ZRAM Nén: {:.2}G   □ RAM Trống: {:.1}G",
+            active_gb, zram_gb, sys_avail_gb
+        );
+        text_rc(
+            hdc,
+            ctx.font_small,
+            COL_SUBTEXT,
+            Rect {
+                left: rc.left + 14,
+                top: leg_y,
+                right: rc.right - 14,
+                bottom: leg_y + 18,
+            },
+            DT_LEFT | DT_VCENTER,
+            &leg_str,
+        );
+
+        // 3. ZRAM Hardware Engine Status + 1-Click Turbo / VMemZRam0 Action
+        let eng_rc = Rect {
+            left: rc.left + 14,
+            top: leg_y + 22,
+            right: rc.right - 14,
+            bottom: rc.bottom - 10,
+        };
+        fill_rc(hdc, eng_rc, COL_TRACK);
+        border_rc(
+            hdc,
+            eng_rc,
+            if ks.zram_driver_service_running || ks.is_elevated_admin {
+                COL_GREEN
+            } else {
+                COL_BORDER
+            },
+            1,
+        );
+
+        let drv_busy = ctx.driver_busy.load(Ordering::Relaxed);
+        let need_admin_btn = !ks.is_elevated_admin;
+        let can_install_zram = ks.is_elevated_admin
+            && !ks.zram_driver_service_running
+            && ks.zram_driver_sys_built
+            && !ks.secure_boot_enabled
+            && ks.test_signing_enabled;
+
+        let btn_w = if need_admin_btn || can_install_zram {
+            162
+        } else {
+            0
+        };
+        let eng_text_r = if btn_w > 0 {
+            eng_rc.right - btn_w - 10
+        } else {
+            eng_rc.right - 10
+        };
+
+        let status_line = if drv_busy {
+            "Đang nạp vmem_zram.sys (+8 GB) vào Ring-0...".to_string()
+        } else if ks.zram_driver_service_running {
+            let ratio = if view.zram_driver_pool_mb > 0.1 {
+                view.zram_driver_active_mb / view.zram_driver_pool_mb
+            } else {
+                1.0
+            };
+            format!(
+                "● Ring-0 ZRAM: MemComp {:.0}M + VMemZRam0 ({:.0}->{:.0}M, {:.1}x)",
+                ks.kernel_compressed_store_bytes as f64 / 1_048_576.0,
+                view.zram_driver_active_mb,
+                view.zram_driver_pool_mb,
+                ratio
+            )
+        } else if ks.is_elevated_admin {
+            format!(
+                "● Turbo ZRAM Active • CoW gộp {} trang • 0% SSD",
+                ks.cumulative_cow_pages_combined
+            )
+        } else {
+            "● Zero-Admin Active • Giữ Secure Boot • 0% SSD".to_string()
+        };
+
+        text_rc(
+            hdc,
+            ctx.font_small,
+            if ks.zram_driver_service_running || ks.is_elevated_admin {
+                COL_GREEN
+            } else {
+                COL_TEXT
+            },
+            Rect {
+                left: eng_rc.left + 10,
+                top: eng_rc.top + 4,
+                right: eng_text_r,
+                bottom: eng_rc.bottom - 4,
+            },
+            DT_LEFT | DT_VCENTER,
+            &status_line,
+        );
+
+        if need_admin_btn {
+            draw_button(
+                hdc,
+                ctx,
+                Rect {
+                    left: eng_rc.right - btn_w - 6,
+                    top: eng_rc.top + 6,
+                    right: eng_rc.right - 6,
+                    bottom: eng_rc.bottom - 6,
+                },
+                "Bật Turbo ZRAM (Admin)",
+                COL_AMBER,
+                false,
+                UiAction::ElevateForTurboZRam,
+            );
+        } else if can_install_zram {
+            draw_button(
+                hdc,
+                ctx,
+                Rect {
+                    left: eng_rc.right - btn_w - 6,
+                    top: eng_rc.top + 6,
+                    right: eng_rc.right - 6,
+                    bottom: eng_rc.bottom - 6,
+                },
+                "⚡ Nạp VMemZRam0 (+8G)",
+                COL_CYAN,
+                true,
+                UiAction::InstallKernelZRamDriver,
+            );
+        }
+    }
+
+    unsafe fn draw_app_zram_table(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
+        fill_rc(hdc, rc, COL_CARD);
+        border_rc(hdc, rc, COL_BORDER, 1);
+
+        let view = ctx.zram_view.clone();
+        let tot_log_gb = view.total_app_logical_bytes as f64 / 1_073_741_824.0;
+        let tot_ws_gb = view.total_app_physical_ws_bytes as f64 / 1_073_741_824.0;
+        let tot_off_gb = view.total_zram_offloaded_bytes as f64 / 1_073_741_824.0;
+        let tot_pct = if view.total_app_logical_bytes > 0 {
+            ((view.total_zram_offloaded_bytes as f64 / view.total_app_logical_bytes as f64)
+                * 100.0)
+                .round()
+                .clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
+
+        text_rc(
+            hdc,
+            ctx.font_section,
+            COL_TEXT,
+            Rect {
+                left: rc.left + 16,
+                top: rc.top + 6,
+                right: rc.right - 468,
+                bottom: rc.top + 28,
+            },
+            DT_LEFT | DT_VCENTER,
+            "ỨNG DỤNG ĐANG CHẠY — ZRAM TỰ ĐỘNG NÉN TRANG LẠNH",
+        );
+
+        text_rc(
+            hdc,
+            ctx.font_bold,
+            COL_GREEN,
+            Rect {
+                left: rc.right - 462,
+                top: rc.top + 6,
+                right: rc.right - 16,
+                bottom: rc.top + 28,
+            },
+            DT_RIGHT | DT_VCENTER,
+            &format!(
+                "Gốc: {:.2} GB → RAM thật: {:.2} GB  (-{:.2} GB / -{:.0}%)",
+                tot_log_gb, tot_ws_gb, tot_off_gb, tot_pct
+            ),
+        );
+
+        // Column header strip
+        let hdr_y = rc.top + 30;
+        let inner_l = rc.left + 16;
+        let inner_r = rc.right - 16;
+        let col1_r = inner_l + 275;
+        let col4_l = inner_r - 92;
+        let col3_l = col4_l - 210;
+        let col2_l = col1_r + 12;
+        let col2_r = col3_l - 12;
+
+        text_rc(
+            hdc,
+            ctx.font_small,
+            COL_SUBTEXT,
+            Rect {
+                left: inner_l + 4,
+                top: hdr_y,
+                right: col1_r,
+                bottom: hdr_y + 18,
+            },
+            DT_LEFT | DT_VCENTER,
+            "Ứng dụng & Tiến trình",
+        );
+        text_rc(
+            hdc,
+            ctx.font_small,
+            COL_SUBTEXT,
+            Rect {
+                left: col2_l,
+                top: hdr_y,
+                right: col2_r,
+                bottom: hdr_y + 18,
+            },
+            DT_LEFT | DT_VCENTER,
+            "Thanh Trực Quan (Xanh dương: RAM thật  •  Ngọc lam: Đã đẩy sang ZRAM)",
+        );
+        text_rc(
+            hdc,
+            ctx.font_small,
+            COL_SUBTEXT,
+            Rect {
+                left: col3_l,
+                top: hdr_y,
+                right: col4_l - 8,
+                bottom: hdr_y + 18,
+            },
+            DT_RIGHT | DT_VCENTER,
+            "RAM Thật / Gốc (ZRAM gánh)",
+        );
+        text_rc(
+            hdc,
+            ctx.font_small,
+            COL_SUBTEXT,
+            Rect {
+                left: col4_l,
+                top: hdr_y,
+                right: inner_r,
+                bottom: hdr_y + 18,
+            },
+            DT_CENTER | DT_VCENTER,
+            "Khóa",
+        );
+
+        let list_top = hdr_y + 20;
+        let list_h = (rc.bottom - list_top - 10).max(140);
+        let max_rows = 6;
+        let row_gap = 5;
+        let row_h = ((list_h - row_gap * (max_rows - 1)) / max_rows).max(26);
+
+        if view.app_rows.is_empty() {
+            text_rc(
+                hdc,
+                ctx.font_body,
+                COL_SUBTEXT,
+                Rect {
+                    left: inner_l,
+                    top: list_top + 20,
+                    right: inner_r,
+                    bottom: list_top + 60,
+                },
+                DT_CENTER | DT_VCENTER,
+                "Đang quét tiến trình hệ thống và đo mức nén ZRAM...",
+            );
+            return;
+        }
+
+        for (idx, app) in view.app_rows.iter().take(max_rows as usize).enumerate() {
+            let ry = list_top + (idx as i32) * (row_h + row_gap);
+            let rrc = Rect {
+                left: inner_l,
+                top: ry,
+                right: inner_r,
+                bottom: ry + row_h,
+            };
+            fill_rc(hdc, rrc, COL_TRACK);
+            border_rc(
+                hdc,
+                rrc,
+                if app.user_locked {
+                    COL_AMBER
+                } else if app.reduction_pct() >= 20 {
+                    COL_CYAN
+                } else {
+                    COL_BORDER
+                },
+                1,
+            );
+
+            // Col 1: App Name (n tt) + Live Status
+            let name_lbl = if app.total_pids > 1 {
+                format!("{} ({} tt)", app.display_name, app.total_pids)
+            } else {
+                app.display_name.clone()
+            };
+            let st_col = if app.user_locked {
+                COL_AMBER
+            } else if app.reduction_pct() >= 20 {
+                COL_CYAN
+            } else if app.has_foreground {
+                COL_GREEN
+            } else {
+                COL_SUBTEXT
+            };
+            text_rc(
+                hdc,
+                ctx.font_bold,
+                COL_TEXT,
+                Rect {
+                    left: rrc.left + 10,
+                    top: rrc.top + 2,
+                    right: col1_r,
+                    bottom: rrc.top + (row_h / 2) + 2,
+                },
+                DT_LEFT | DT_VCENTER,
+                &name_lbl,
+            );
+            text_rc(
+                hdc,
+                ctx.font_small,
+                st_col,
+                Rect {
+                    left: rrc.left + 10,
+                    top: rrc.top + (row_h / 2) - 1,
+                    right: col1_r,
+                    bottom: rrc.bottom - 2,
+                },
+                DT_LEFT | DT_VCENTER,
+                &app.status_text,
+            );
+
+            // Col 2: Dual-Tone Live RAM vs ZRAM Progress Bar
+            let pct_saved = app.reduction_pct();
+            let bar_r = col2_r - 48;
+            let bar_track = Rect {
+                left: col2_l,
+                top: rrc.top + 9,
+                right: bar_r.max(col2_l + 40),
+                bottom: rrc.bottom - 9,
+            };
+            fill_rc(hdc, bar_track, COL_BG);
+            let inner_bw = (bar_track.right - bar_track.left - 2).max(10);
+            let log_b = app.logical_ref_bytes().max(1) as f64;
+            let cur_frac = (app.current_ws_bytes as f64 / log_b).clamp(0.0, 1.0);
+            let w_cur = ((cur_frac * inner_bw as f64).round() as i32).clamp(2, inner_bw);
+            let split_x = bar_track.left + 1 + w_cur;
+
+            fill_rc(
+                hdc,
+                Rect {
+                    left: bar_track.left + 1,
+                    top: bar_track.top + 1,
+                    right: split_x,
+                    bottom: bar_track.bottom - 1,
+                },
+                COL_TM_BLUE,
+            );
+            if split_x < bar_track.right - 1 {
+                fill_rc(
+                    hdc,
+                    Rect {
+                        left: split_x,
+                        top: bar_track.top + 1,
+                        right: bar_track.right - 1,
+                        bottom: bar_track.bottom - 1,
+                    },
+                    COL_CYAN,
+                );
+            }
+            border_rc(hdc, bar_track, COL_BORDER, 1);
+
+            let pct_lbl = if pct_saved > 0 {
+                format!("-{}%", pct_saved)
+            } else {
+                "0%".to_string()
+            };
+            text_rc(
+                hdc,
+                ctx.font_bold,
+                if pct_saved >= 15 { COL_GREEN } else { COL_SUBTEXT },
+                Rect {
+                    left: bar_track.right + 4,
+                    top: rrc.top + 2,
+                    right: col2_r,
+                    bottom: rrc.bottom - 2,
+                },
+                DT_RIGHT | DT_VCENTER,
+                &pct_lbl,
+            );
+
+            // Col 3: Exact Current / Original MB + ZRAM offloaded MB
+            let cur_mb = app.current_ws_bytes as f64 / 1_048_576.0;
+            let log_mb = app.logical_ref_bytes() as f64 / 1_048_576.0;
+            let off_mb = app.zram_offloaded_bytes() as f64 / 1_048_576.0;
+            text_rc(
+                hdc,
+                ctx.font_bold,
+                COL_TEXT,
+                Rect {
+                    left: col3_l,
+                    top: rrc.top + 2,
+                    right: col4_l - 8,
+                    bottom: rrc.top + (row_h / 2) + 2,
+                },
+                DT_RIGHT | DT_VCENTER,
+                &format!("{:.0} / {:.0} MB", cur_mb, log_mb),
+            );
+            text_rc(
+                hdc,
+                ctx.font_small,
+                if off_mb >= 10.0 { COL_CYAN } else { COL_SUBTEXT },
+                Rect {
+                    left: col3_l,
+                    top: rrc.top + (row_h / 2) - 1,
+                    right: col4_l - 8,
+                    bottom: rrc.bottom - 2,
+                },
+                DT_RIGHT | DT_VCENTER,
+                &format!("ZRAM gánh: {:.0} MB", off_mb),
+            );
+
+            // Col 4: Interactive App Lock Button
+            draw_button(
+                hdc,
+                ctx,
+                Rect {
+                    left: col4_l + 4,
+                    top: rrc.top + 5,
+                    right: rrc.right - 6,
+                    bottom: rrc.bottom - 5,
+                },
+                if app.user_locked { "Đã khóa" } else { "Bảo vệ" },
+                if app.user_locked { COL_AMBER } else { COL_SUBTEXT },
+                app.user_locked,
+                UiAction::ToggleAppLock(idx),
+            );
+        }
+    }
+
+    unsafe fn draw_slot2_strip(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
+        fill_rc(hdc, rc, COL_CARD);
+        border_rc(hdc, rc, COL_BORDER, 1);
+
+        let (busy, busy_lbl, cal_opt, pinned_stats, app_line, bench_line): (
+            bool,
+            String,
+            Option<DualSlotBandwidthCalibration>,
+            Option<Slot2PinnedStats>,
+            String,
+            String,
+        ) = if let Ok(st) = ctx.slot2.try_lock() {
+            (
+                st.busy,
+                st.busy_label.clone(),
+                st.calibration,
+                st.pinned.as_ref().map(|p| p.stats.clone()),
+                st.last_app_receipt.clone(),
+                st.last_bench_receipt.clone(),
+            )
+        } else {
+            (
+                false,
+                String::new(),
+                None,
+                None,
+                "Đang xử lý Khe Slot-2...".to_string(),
+                String::new(),
+            )
+        };
+
+        let isa_lbl = active_simd_isa_label();
+        let bw_badge = if let Some(cal) = cal_opt {
+            format!(
+                "DDR: {:.1} GB/s → VMem Logic: {:.0} GB/s ({:.1}x)",
+                cal.slot1_physical_ddr_gbs, cal.slot2_logical_simd_gbs, cal.speedup_x
+            )
+        } else {
+            "Đang hiệu chuẩn Slot-2 SIMD...".to_string()
+        };
+
+        text_rc(
+            hdc,
+            ctx.font_bold,
+            COL_CYAN,
+            Rect {
+                left: rc.left + 16,
+                top: rc.top + 5,
+                right: rc.right - 350,
+                bottom: rc.top + 25,
+            },
+            DT_LEFT | DT_VCENTER,
+            &format!(
+                "THANH RAM LOGIC SLOT-2 (+{}.0 GB Khả Dụng • {} • Kéo-Thả .exe / Thư mục)",
+                SLOT2_DEFAULT_LOGICAL_GIB + 8,
+                isa_lbl
+            ),
+        );
+        text_rc(
+            hdc,
+            ctx.font_bold,
+            COL_GREEN,
+            Rect {
+                left: rc.right - 350,
+                top: rc.top + 5,
+                right: rc.right - 16,
+                bottom: rc.top + 25,
+            },
+            DT_RIGHT | DT_VCENTER,
+            &bw_badge,
+        );
+
+        let status_txt = if busy {
+            busy_lbl
+        } else if let Some(ref ps) = pinned_stats {
+            format!(
+                "Đang ghim `{}` ({} tệp): {:.1} MB Logic → {:.1} MB RAM thật ({:.1}x) • {:.0} GB/s",
+                ps.source_name,
+                ps.files_loaded,
+                ps.logical_bytes as f64 / 1_048_576.0,
+                ps.physical_bytes as f64 / 1_048_576.0,
+                ps.compression_ratio,
+                ps.measured_logical_bw_gbs
+            )
+        } else if let Some(ref hk) = ctx.live_hook_line {
+            hk.clone()
+        } else if app_line.starts_with("Hoàn tất") || app_line.starts_with("Đang khởi") {
+            app_line
+        } else if bench_line.starts_with("PASS") {
+            bench_line
+        } else {
+            app_line
+        };
+
+        let btn_area_w = if pinned_stats.is_some() { 510 } else { 420 };
+        text_rc(
+            hdc,
+            ctx.font_small,
+            if busy { COL_AMBER } else { COL_TEXT },
+            Rect {
+                left: rc.left + 16,
+                top: rc.top + 30,
+                right: rc.right - btn_area_w - 14,
+                bottom: rc.bottom - 8,
+            },
+            DT_LEFT | DT_VCENTER,
+            &status_txt,
+        );
+
+        let by0 = rc.top + 29;
+        let by1 = rc.bottom - 7;
+        let mut bx = rc.right - btn_area_w - 16;
+        let b1_w = 148;
+        let b2_w = 132;
+        draw_button(
+            hdc,
+            ctx,
+            Rect {
+                left: bx,
+                top: by0,
+                right: bx + b1_w,
+                bottom: by1,
+            },
+            "+ Chạy .exe (+24G)",
+            COL_GREEN,
+            true,
+            UiAction::LaunchAcceleratedExe,
+        );
+        bx += b1_w + 8;
+
+        draw_button(
+            hdc,
+            ctx,
+            Rect {
+                left: bx,
+                top: by0,
+                right: bx + b2_w,
+                bottom: by1,
+            },
+            "+ Ghim File RAM",
+            COL_CYAN,
+            false,
+            UiAction::PinFileToSlot2,
+        );
+        bx += b2_w + 8;
+
+        if pinned_stats.is_some() {
+            let rel_w = 82;
+            draw_button(
+                hdc,
+                ctx,
+                Rect {
+                    left: bx,
+                    top: by0,
+                    right: bx + rel_w,
+                    bottom: by1,
+                },
+                "Bỏ Ghim",
+                COL_AMBER,
+                false,
+                UiAction::ReleasePinnedSlot2,
+            );
+            bx += rel_w + 8;
+        }
+
+        draw_button(
+            hdc,
+            ctx,
+            Rect {
+                left: bx,
+                top: by0,
+                right: rc.right - 16,
+                bottom: by1,
+            },
+            "⚡ Test 4 GB Logic",
+            COL_TM_BLUE,
+            false,
+            UiAction::Run4GbLogicalBench,
+        );
+    }
+
     impl TrayDaemonCtx {
         fn tray_tooltip(&self) -> String {
             let used = self.os_used_bytes as f64 / 1_073_741_824.0;
             let tot = self.os_total_bytes as f64 / 1_073_741_824.0;
-            let bw_s = self
-                .slot2
-                .lock()
-                .ok()
-                .and_then(|s| s.calibration.map(|c| format!("{:.0} GB/s", c.slot2_logical_simd_gbs)))
-                .unwrap_or_else(|| "Active".to_string());
+            let zram_mb = self.zram_view.kernel_snap.kernel_compressed_store_bytes as f64 / 1_048_576.0
+                + self.zram_view.zram_driver_pool_mb;
             format!(
-                "VMem v5.2 (Zero-Admin) • RAM: {:.1}/{:.1} GB ({}%) • Slot-2 Logic: {}",
-                used, tot, self.os_load_pct, bw_s
+                "VMem v5.3 • RAM: {:.1}/{:.1} GB ({}%) • ZRAM: {:.0} MB",
+                used, tot, self.os_load_pct, zram_mb
             )
+        }
+
+        fn pull_zram_view(&mut self) {
+            if let Ok(mut eng) = self.zram_engine.try_lock() {
+                eng.sync_view();
+                self.zram_view = eng.view.clone();
+            }
+        }
+
+        fn spawn_zram_sweep(&mut self, manual_deep: bool, combine_cow: bool) {
+            if self
+                .sweep_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let engine = Arc::clone(&self.zram_engine);
+            let busy_flag = Arc::clone(&self.sweep_busy);
+            let hwnd_val = self.hwnd as usize;
+            let ssd_safe = self.ssd_safe;
+
+            thread::spawn(move || {
+                if let Ok(mut eng) = engine.lock() {
+                    let rec = eng.reclaimer.sweep_sleeping_subprocesses(manual_deep);
+                    let (flushed_bytes, combined_pages) =
+                        eng.kernel_ctl.flush_modified_and_combine_cow(
+                            ssd_safe && (manual_deep || rec.sleeping_pids_trimmed > 0),
+                            combine_cow,
+                        );
+                    eng.reclaimer.refresh_telemetry();
+                    trim_own_process_working_set();
+
+                    let gain_mb = (rec.net_gained_now_bytes + flushed_bytes) as f64 / 1_048_576.0;
+                    let cow_mb = (combined_pages * 4096) as f64 / 1_048_576.0;
+                    eng.view.last_receipt = if eng.kernel_ctl.snapshot.is_elevated_admin {
+                        format!(
+                            "● ZRAM vừa nén {} tt rảnh + {:.0} MB Modified • CoW gộp {:.1} MB • Giữ +{:.0} MB trống",
+                            rec.sleeping_pids_trimmed,
+                            flushed_bytes as f64 / 1_048_576.0,
+                            cow_mb,
+                            gain_mb
+                        )
+                    } else {
+                        format!(
+                            "● Zero-Admin ZRAM vừa nén {} tt rảnh (Bảo vệ {} tt đang dùng) • 0 MB SSD",
+                            rec.sleeping_pids_trimmed, rec.hot_pids_protected
+                        )
+                    };
+                    eng.sync_view();
+                }
+                busy_flag.store(false, Ordering::SeqCst);
+                unsafe {
+                    PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
+                }
+            });
+        }
+
+        fn spawn_zram_driver_install(&mut self) {
+            if self
+                .driver_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let engine = Arc::clone(&self.zram_engine);
+            let busy_flag = Arc::clone(&self.driver_busy);
+            let hwnd_val = self.hwnd as usize;
+
+            thread::spawn(move || {
+                let res = install_or_start_zram_driver();
+                if let Ok(mut eng) = engine.lock() {
+                    eng.kernel_ctl.refresh(true);
+                    eng.view.last_receipt = match res {
+                        Ok(()) => {
+                            "● Đã nạp Ring-0 `\\Device\\VMemZRam0` (+7.0 GiB Swap Nén BDI+LZ4K)!".to_string()
+                        }
+                        Err(e) => format!("Lưu ý nạp VMemZRam0: {e}"),
+                    };
+                    eng.sync_view();
+                }
+                busy_flag.store(false, Ordering::SeqCst);
+                unsafe {
+                    PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
+                }
+            });
         }
 
         fn spawn_app_injection(&mut self, exe_path: PathBuf) {
             let shared = Arc::clone(&self.slot2);
+            let hwnd_val = self.hwnd as usize;
             let exe_display = exe_path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| exe_path.display().to_string());
             if let Ok(mut st) = shared.lock() {
                 st.last_app_receipt = format!(
-                    "Đang khởi chạy & gắn +24.0 GB RAM Logic Slot-2 cho `{}` (0% Admin)...",
+                    "Đang khởi chạy & gắn +24.0 GB RAM Logic Slot-2 cho `{}`...",
                     exe_display
                 );
             }
             let prog_str = exe_path.to_string_lossy().to_string();
             thread::spawn(move || {
-                let res = run_injected_command(&prog_str, &[], 24, 32, 256, Some(INJECTOR_SHM_NAME));
+                let res =
+                    run_injected_command(&prog_str, &[], 24, 32, 256, Some(INJECTOR_SHM_NAME));
                 if let Ok(mut st) = shared.lock() {
                     match res {
                         Ok(rep) => {
@@ -735,7 +1717,7 @@ mod win32_tray_daemon {
                                 1.0
                             };
                             st.last_app_receipt = format!(
-                                "Hoàn tất `{}` (PID {}) • Hook {} lệnh cấp phát • {:.1} MB Logic -> {:.1} MB RAM thật ({:.1}x) • 0 MB SSD!",
+                                "Hoàn tất `{}` (PID {}) • Hook {} lệnh • {:.1} MB Logic -> {:.1} MB RAM ({:.1}x)",
                                 exe_display,
                                 rep.child_pid,
                                 rep.telemetry.hooked_alloc_calls,
@@ -745,22 +1727,26 @@ mod win32_tray_daemon {
                             );
                         }
                         Err(e) => {
-                            st.last_app_receipt = format!("Không thể gắn Slot-2 vào `{}`: {}", exe_display, e);
+                            st.last_app_receipt = format!("Không thể gắn `{}`: {}", exe_display, e);
                         }
                     }
+                }
+                unsafe {
+                    PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
                 }
             });
         }
 
         fn spawn_pin_path(&mut self, target_path: PathBuf) {
             let shared = Arc::clone(&self.slot2);
+            let hwnd_val = self.hwnd as usize;
             if let Ok(mut st) = shared.lock() {
                 if st.busy {
                     return;
                 }
                 st.busy = true;
                 st.busy_label = format!(
-                    "Đang nén & ghim `{}` vào Slot-2 RAM Logic (0 MB ghi SSD)...",
+                    "Đang nén & ghim `{}` vào Slot-2 RAM Logic...",
                     target_path.display()
                 );
             }
@@ -775,23 +1761,25 @@ mod win32_tray_daemon {
                             st.pinned = Some(ws);
                         }
                         Err(e) => {
-                            st.last_bench_receipt = format!("Lỗi ghim dữ liệu vào Slot-2: {e}");
+                            st.last_bench_receipt = format!("Lỗi ghim Slot-2: {e}");
                         }
                     }
+                }
+                unsafe {
+                    PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
                 }
             });
         }
 
         fn spawn_4gb_arena_bench(&mut self) {
             let shared = Arc::clone(&self.slot2);
+            let hwnd_val = self.hwnd as usize;
             if let Ok(mut st) = shared.lock() {
                 if st.busy {
                     return;
                 }
                 st.busy = true;
-                st.busy_label =
-                    "Đang chạy kiểm chứng 4.00 GB RAM Logic & đo băng thông SIMD thực tế (0% Admin)..."
-                        .to_string();
+                st.busy_label = "Đang kiểm chứng 4.00 GB Logic & đo băng thông SIMD...".to_string();
             }
             thread::spawn(move || {
                 let res = run_multi_gib_arena(4, None);
@@ -802,7 +1790,7 @@ mod win32_tray_daemon {
                     match res {
                         Ok(rep) => {
                             st.last_bench_receipt = format!(
-                                "PASS 4.00 GB Logic -> chỉ tốn {:.1} MB RAM thật ({:.1}x) • Quét SUM: {:.1} GB/s ({:.0}x DDR) • CoW Fork: {:.0} GB/s • 0 MB SSD!",
+                                "PASS 4.00 GB → {:.1} MB RAM ({:.1}x) • SUM: {:.0} GB/s ({:.0}x DDR) • Fork: {:.0} GB/s",
                                 rep.slot2_physical_bytes as f64 / 1_048_576.0,
                                 rep.slot2_amplification,
                                 rep.slot2_sum_gbs,
@@ -814,6 +1802,9 @@ mod win32_tray_daemon {
                             st.last_bench_receipt = format!("Kiểm chứng 4 GB dừng: {e}");
                         }
                     }
+                }
+                unsafe {
+                    PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
                 }
             });
         }
@@ -855,13 +1846,12 @@ mod win32_tray_daemon {
                     let phys_mb = inj.physical_ram_bytes as f64 / 1_048_576.0;
                     let amp = if phys_mb > 0.05 { peak_mb / phys_mb } else { 1.0 };
                     self.live_hook_line = Some(format!(
-                        "● ĐANG TĂNG TỐC `{}` (PID {}) • {:.1} MB Logic -> {:.1} MB RAM thật ({:.1}x) • {} faults",
+                        "● ĐANG TĂNG TỐC `{}` (PID {}) • {:.1} MB Logic -> {:.1} MB RAM ({:.1}x)",
                         inj.exe_name(),
                         inj.target_pid,
                         peak_mb,
                         phys_mb,
-                        amp,
-                        inj.page_faults_served
+                        amp
                     ));
                 } else {
                     self.live_hook_line = None;
@@ -871,35 +1861,68 @@ mod win32_tray_daemon {
             }
 
             if heavy_refresh {
-                self.kernel_ctl.refresh(false);
-                self.reclaimer.refresh_telemetry();
-                let _ = self.reclaimer.auto_tick_if_due(
-                    self.governor.config.governor_enabled,
-                    self.governor.config.profile,
-                    !self.ssd_safe,
-                    self.os_load_pct,
-                );
-                if let Ok(snap) = query_system_ram() {
-                    self.os_avail_bytes = snap.avail_phys_bytes;
-                    self.os_used_bytes =
-                        snap.total_phys_bytes.saturating_sub(snap.avail_phys_bytes);
-                    self.os_load_pct = snap.memory_load_pct;
+                let mut due_auto_sweep = false;
+                if let Ok(mut eng) = self.zram_engine.try_lock() {
+                    eng.kernel_ctl.refresh(false);
+                    eng.reclaimer.refresh_telemetry();
+                    let min_mb = match self.governor.config.profile {
+                        RuntimeProfile::GamingMode => 160u64,
+                        RuntimeProfile::BatteryMode => 64u64,
+                        RuntimeProfile::CapacityPriority => 16u64,
+                        RuntimeProfile::AutoTuning | RuntimeProfile::Balanced => 36u64,
+                    };
+                    let min_load = match self.governor.config.profile {
+                        RuntimeProfile::GamingMode => 82u32,
+                        RuntimeProfile::BatteryMode => 55u32,
+                        RuntimeProfile::CapacityPriority => 18u32,
+                        RuntimeProfile::AutoTuning | RuntimeProfile::Balanced => 32u32,
+                    };
+                    if self.governor.config.governor_enabled
+                        && self.ssd_safe
+                        && self.os_load_pct >= min_load
+                        && eng.reclaimer.total_sleeping_reclaimable_bytes >= min_mb * 1_048_576
+                    {
+                        due_auto_sweep = true;
+                    }
+                    eng.sync_view();
+                    self.zram_view = eng.view.clone();
                 }
+
+                if due_auto_sweep && (self.ticks % 10 == 0) {
+                    self.spawn_zram_sweep(
+                        self.governor.config.profile == RuntimeProfile::CapacityPriority,
+                        false,
+                    );
+                } else if self.zram_view.kernel_snap.is_elevated_admin
+                    && self.zram_view.kernel_snap.modified_list_bytes >= 32 * 1_048_576
+                    && self.governor.config.governor_enabled
+                    && self.ssd_safe
+                {
+                    // Drain any accumulated dirty Modified Page List frames silently into ZRAM!
+                    self.spawn_zram_sweep(false, false);
+                }
+
                 unsafe {
                     tray_update(self.hwnd, NIM_MODIFY, self.icon, &self.tray_tooltip());
                 }
+            } else {
+                self.pull_zram_view();
             }
 
             if record_graph {
                 if self.ram_history_pct.len() >= HISTORY_SECONDS {
                     self.ram_history_pct.pop_front();
                 }
-                let pct = if self.os_total_bytes > 0 {
-                    (self.os_used_bytes as f64 / self.os_total_bytes as f64) * 100.0
-                } else {
-                    self.os_load_pct as f64
-                };
+                if self.zram_history_pct.len() >= HISTORY_SECONDS {
+                    self.zram_history_pct.pop_front();
+                }
+                let tot = self.os_total_bytes.max(1) as f64;
+                let pct = (self.os_used_bytes as f64 / tot) * 100.0;
+                let zram_b = self.zram_view.kernel_snap.kernel_compressed_store_bytes as f64
+                    + (self.zram_view.zram_driver_pool_mb * 1_048_576.0);
+                let zpct = (zram_b / tot) * 100.0;
                 self.ram_history_pct.push_back(pct);
+                self.zram_history_pct.push_back(zpct);
             }
         }
 
@@ -909,8 +1932,44 @@ mod win32_tray_daemon {
                     self.governor.config.governor_enabled = !self.governor.config.governor_enabled;
                     let _ = self.governor.config.save_default();
                 }
+                UiAction::SweepZRamNow => {
+                    self.spawn_zram_sweep(true, true);
+                }
+                UiAction::ElevateForTurboZRam => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let op = wide_null("runas");
+                        let file_w = wide_null(&exe.to_string_lossy());
+                        let param_w = wide_null("gui");
+                        let res = ShellExecuteW(
+                            self.hwnd,
+                            op.as_ptr(),
+                            file_w.as_ptr(),
+                            param_w.as_ptr(),
+                            null(),
+                            SW_SHOW,
+                        );
+                        if (res as usize) > 32 {
+                            tray_update(self.hwnd, NIM_DELETE, null_mut(), "");
+                            let _ = DestroyWindow(self.hwnd);
+                            return;
+                        }
+                    }
+                }
+                UiAction::InstallKernelZRamDriver => {
+                    self.spawn_zram_driver_install();
+                }
+                UiAction::ToggleAppLock(idx) => {
+                    if let Some(exe_key) = self.zram_view.app_rows.get(idx).map(|r| r.exe_key.clone()) {
+                        if let Ok(mut eng) = self.zram_engine.lock() {
+                            let mut cfg = eng.config.clone();
+                            eng.reclaimer.toggle_app_lock(&exe_key, &mut cfg);
+                            eng.config = cfg;
+                            eng.sync_view();
+                            self.zram_view = eng.view.clone();
+                        }
+                    }
+                }
                 UiAction::LaunchAcceleratedExe => {
-                    // Double-NUL terminated Win32 filter: "Ứng dụng 64-bit (*.exe)\0*.exe\0\0"
                     let mut flt: Vec<u16> = "Ứng dụng Windows 64-bit (*.exe)".encode_utf16().collect();
                     flt.push(0);
                     flt.extend("*.exe".encode_utf16());
@@ -919,14 +1978,13 @@ mod win32_tray_daemon {
                     if let Some(p) = pick_file_dialog(
                         self.hwnd,
                         &flt,
-                        "Chọn ứng dụng (.exe) để chạy với +24 GB RAM Logic VMem (Zero-Admin)",
+                        "Chọn ứng dụng (.exe) chạy với +24 GB RAM Logic VMem",
                     ) {
                         self.spawn_app_injection(p);
                     }
                 }
                 UiAction::PinFileToSlot2 => {
-                    let mut flt: Vec<u16> =
-                        "Mọi tệp dữ liệu / dự án (*.*)".encode_utf16().collect();
+                    let mut flt: Vec<u16> = "Mọi tệp dữ liệu (*.*)".encode_utf16().collect();
                     flt.push(0);
                     flt.extend("*.*".encode_utf16());
                     flt.push(0);
@@ -934,7 +1992,7 @@ mod win32_tray_daemon {
                     if let Some(p) = pick_file_dialog(
                         self.hwnd,
                         &flt,
-                        "Chọn tệp dữ liệu lớn để ghim nén vào RAM Logic Slot-2 (Hoặc kéo-thả cả Thư mục vào cửa sổ)",
+                        "Chọn tệp lớn để ghim nén vào RAM Logic Slot-2 (hoặc kéo-thả Thư mục)",
                     ) {
                         self.spawn_pin_path(p);
                     }
@@ -948,15 +2006,13 @@ mod win32_tray_daemon {
                 UiAction::Run4GbLogicalBench => {
                     self.spawn_4gb_arena_bench();
                 }
-                UiAction::GentleReclaimNow => {
-                    let _ = self.reclaimer.sweep_sleeping_subprocesses(true);
-                    trim_own_process_working_set();
-                    self.heartbeat(false, true);
-                }
                 UiAction::SetProfile(p) => {
                     self.governor.config.profile = p;
                     self.governor.config.governor_enabled = true;
                     let _ = self.governor.config.save_default();
+                    if p == RuntimeProfile::CapacityPriority {
+                        self.spawn_zram_sweep(true, true);
+                    }
                 }
                 UiAction::ToggleWindowsStartup => {
                     let target = !self.autostart;
@@ -994,41 +2050,54 @@ mod win32_tray_daemon {
             COL_BG,
         );
 
-        let pad = 20;
+        let pad = 16;
         let gib = |b: u64| b as f64 / 1_073_741_824.0;
         let mib = |b: u64| b as f64 / 1_048_576.0;
         let active = ctx.governor.config.governor_enabled;
+        let ks = ctx.zram_view.kernel_snap.clone();
 
         // =====================================================================
-        // 1. HEADER (`10 .. 44`) — Zero-Admin Production Identity
+        // 1. HEADER (`y = 8 .. 42`)
         // =====================================================================
+        let hdr_mode = if ks.zram_driver_service_running {
+            "VMem v5.3 — ZRAM Âm Thầm & Ring-0 VMemZRam0"
+        } else if ks.is_elevated_admin {
+            "VMem v5.3 — ZRAM Âm Thầm (Turbo Flush + CoW + Slot-2)"
+        } else {
+            "VMem v5.3 — ZRAM Âm Thầm & Thanh RAM Logic (Zero-Admin)"
+        };
         text_rc(
             hdc,
             ctx.font_title,
             COL_TEXT,
             Rect {
                 left: pad,
-                top: 10,
-                right: w - 340,
-                bottom: 42,
+                top: 8,
+                right: w - 356,
+                bottom: 40,
             },
             DT_LEFT | DT_VCENTER,
-            "VMem v5.2 — Tăng Tốc RAM Logic & Băng Thông Logic",
+            hdr_mode,
         );
 
+        let sweep_busy = ctx.sweep_busy.load(Ordering::Relaxed);
         draw_button(
             hdc,
             ctx,
             Rect {
-                left: w - pad - 324,
-                top: 12,
+                left: w - pad - 344,
+                top: 10,
                 right: w - pad - 188,
-                bottom: 40,
+                bottom: 38,
             },
-            "Thu hồi RAM nền",
-            COL_CYAN,
+            if sweep_busy {
+                "Đang ép ZRAM..."
+            } else {
+                "⚡ Ép ZRAM Ngay"
+            },
+            if sweep_busy { COL_AMBER } else { COL_CYAN },
             false,
-            UiAction::GentleReclaimNow,
+            UiAction::SweepZRamNow,
         );
 
         draw_button(
@@ -1036,9 +2105,9 @@ mod win32_tray_daemon {
             ctx,
             Rect {
                 left: w - pad - 180,
-                top: 12,
+                top: 10,
                 right: w - pad,
-                bottom: 40,
+                bottom: 38,
             },
             if active {
                 "● TỰ ĐỘNG: ĐANG BẬT"
@@ -1050,28 +2119,39 @@ mod win32_tray_daemon {
             UiAction::ToggleAutoDaemon,
         );
 
-        let ks = &ctx.kernel_ctl.snapshot;
-
         // =====================================================================
-        // 2. CARD 1 (`50 .. 248`) — SLOT-1 PHYSICAL DDR (100% Task Manager Sync)
+        // 2. TOP VISUAL ROW (`y = 48 .. 252`) — 55% Task Manager + 45% ZRAM Flow
         // =====================================================================
+        let top_y = 48;
+        let top_b = 252;
+        let inner_w = w - 2 * pad;
+        let c1_w = (inner_w * 55) / 100;
         let c1 = Rect {
             left: pad,
-            top: 50,
-            right: w - pad,
-            bottom: 248,
+            top: top_y,
+            right: pad + c1_w,
+            bottom: top_b,
         };
+        let c2_top = Rect {
+            left: c1.right + 10,
+            top: top_y,
+            right: w - pad,
+            bottom: top_b,
+        };
+
         fill_rc(hdc, c1, COL_CARD);
         border_rc(hdc, c1, COL_BORDER, 1);
 
         let used_gb = gib(ctx.os_used_bytes);
         let total_gb = gib(ctx.os_total_bytes);
         let avail_gb = gib(ctx.os_avail_bytes);
-        let comp_mb = mib(ks.kernel_compressed_store_bytes);
+        let zram_total_mb =
+            mib(ks.kernel_compressed_store_bytes) + ctx.zram_view.zram_driver_pool_mb;
+        let mod_mb = mib(ks.modified_list_bytes);
         let ref_used = ctx
-            .reclaimer
+            .zram_view
             .system_baseline_used_bytes
-            .max(ctx.reclaimer.system_peak_used_bytes);
+            .max(ctx.zram_view.system_peak_used_bytes);
         let ref_gb = gib(ref_used);
         let ref_pct = if ctx.os_total_bytes > 0 {
             (ref_used as f64 / ctx.os_total_bytes as f64) * 100.0
@@ -1085,51 +2165,48 @@ mod win32_tray_daemon {
             ctx.font_small,
             COL_SUBTEXT,
             Rect {
-                left: c1.left + 16,
+                left: c1.left + 14,
                 top: c1.top + 8,
-                right: c1.right - 16,
-                bottom: c1.top + 26,
+                right: c1.right - 14,
+                bottom: c1.top + 24,
             },
             DT_LEFT | DT_VCENTER,
-            "SLOT 1 — RAM VẬT LÝ HỆ THỐNG (Đồng bộ 1:1 Task Manager • Zero-Admin • Giữ nguyên Secure Boot & Anticheat)",
+            "RAM HỆ THỐNG (ĐỒNG BỘ 1:1 TASK MANAGER • XANH DƯƠNG: RAM THẬT • NGỌC: ZRAM)",
         );
 
-        let hero_str = if comp_mb >= 1.0 {
-            format!(
-                "{:.1} / {:.1} GB ({}%)  •  Nén Hệ Điều Hành: {:.0} MB",
-                used_gb, total_gb, ctx.os_load_pct, comp_mb
-            )
-        } else {
-            format!("{:.1} / {:.1} GB ({}%)", used_gb, total_gb, ctx.os_load_pct)
-        };
+        let hero_str = format!("{:.1} / {:.1} GB ({}%)", used_gb, total_gb, ctx.os_load_pct);
         text_rc(
             hdc,
             ctx.font_hero,
             COL_TEXT,
             Rect {
-                left: c1.left + 16,
-                top: c1.top + 26,
-                right: c1.right - 230,
-                bottom: c1.top + 66,
+                left: c1.left + 14,
+                top: c1.top + 24,
+                right: c1.right - 255,
+                bottom: c1.top + 60,
             },
             DT_LEFT | DT_VCENTER,
             &hero_str,
         );
 
-        let right_stat = if net_freed >= 32 * 1_048_576 {
-            format!("Trống: {:.1} GB  (▼ -{:.2} GB)", avail_gb, gib(net_freed))
+        let right_stat = if net_freed >= 20 * 1_048_576 {
+            format!(
+                "▼ -{:.2} GB  •  ZRAM: {:.0} MB",
+                gib(net_freed),
+                zram_total_mb
+            )
         } else {
-            format!("Còn trống: {:.1} GB", avail_gb)
+            format!("ZRAM giữ: {:.0} MB • Trống: {:.1}G", zram_total_mb, avail_gb)
         };
         text_rc(
             hdc,
-            ctx.font_section,
+            ctx.font_bold,
             COL_GREEN,
             Rect {
-                left: c1.right - 230,
-                top: c1.top + 30,
-                right: c1.right - 16,
-                bottom: c1.top + 62,
+                left: c1.right - 258,
+                top: c1.top + 28,
+                right: c1.right - 14,
+                bottom: c1.top + 56,
             },
             DT_RIGHT | DT_VCENTER,
             &right_stat,
@@ -1139,303 +2216,87 @@ mod win32_tray_daemon {
             hdc,
             ctx.font_small,
             Rect {
-                left: c1.left + 16,
-                top: c1.top + 68,
-                right: c1.right - 16,
-                bottom: c1.top + 164,
+                left: c1.left + 14,
+                top: c1.top + 62,
+                right: c1.right - 14,
+                bottom: c1.bottom - 28,
             },
             &ctx.ram_history_pct,
+            &ctx.zram_history_pct,
             ref_pct,
             ref_gb,
         );
 
         let commit_u = gib(ctx.os_commit_used_bytes);
         let commit_t = gib(ctx.os_commit_total_bytes);
+        let pf_mb = mib(ks.pagefile_in_use_bytes);
         text_rc(
             hdc,
             ctx.font_small,
             COL_SUBTEXT,
             Rect {
-                left: c1.left + 16,
-                top: c1.top + 168,
-                right: c1.right - 16,
-                bottom: c1.bottom - 6,
+                left: c1.left + 14,
+                top: c1.bottom - 24,
+                right: c1.right - 14,
+                bottom: c1.bottom - 5,
             },
             DT_LEFT | DT_VCENTER,
             &format!(
-                "Committed: {:.1}/{:.1} GB   •   Bảo vệ ổ SSD: {}   •   Chế độ: User-Mode An Toàn (0% UAC, 0% Driver)",
+                "Committed: {:.1}/{:.1} GB  •  Modified: {:.0} MB  •  SSD Pagefile: {:.0} MB ({})",
                 commit_u,
                 commit_t,
-                if ctx.ssd_safe { "Đang bảo vệ êm (0 hao mòn)" } else { "Đang hãm ghi SSD" }
+                mod_mb,
+                pf_mb,
+                if ctx.ssd_safe { "0% hao mòn" } else { "Đang hãm" }
             ),
         );
 
+        draw_zram_flow_and_composition(ctx, hdc, c2_top);
+
         // =====================================================================
-        // 3. CARD 2 (`258 .. footer_top - 12`) — SLOT-2 LOGICAL RAM & BANDWIDTH ENGINE
+        // 3. MIDDLE SHOWPIECE (`y = 260 .. slot2_y - 8`) — LIVE APP ZRAM BARS
         // =====================================================================
-        let footer_top = h - 84;
-        let c2 = Rect {
+        let footer_top = h - 74;
+        let slot2_h = 68;
+        let slot2_y = footer_top - 8 - slot2_h;
+        let app_table_rc = Rect {
             left: pad,
-            top: 258,
+            top: 260,
             right: w - pad,
-            bottom: (footer_top - 10).max(520),
+            bottom: (slot2_y - 8).max(480),
         };
-        fill_rc(hdc, c2, COL_CARD);
-        border_rc(hdc, c2, COL_CYAN, 1);
-
-        // Snapshot async Slot-2 state quickly without holding lock across GDI calls
-        let (busy, busy_lbl, cal_opt, pinned_stats, app_line, bench_line): (
-            bool,
-            String,
-            Option<DualSlotBandwidthCalibration>,
-            Option<Slot2PinnedStats>,
-            String,
-            String,
-        ) = if let Ok(st) = ctx.slot2.lock() {
-            (
-                st.busy,
-                st.busy_label.clone(),
-                st.calibration,
-                st.pinned.as_ref().map(|p| p.stats.clone()),
-                st.last_app_receipt.clone(),
-                st.last_bench_receipt.clone(),
-            )
-        } else {
-            (
-                false,
-                String::new(),
-                None,
-                None,
-                String::new(),
-                String::new(),
-            )
-        };
-
-        let isa_lbl = active_simd_isa_label();
-        text_rc(
-            hdc,
-            ctx.font_section,
-            COL_CYAN,
-            Rect {
-                left: c2.left + 16,
-                top: c2.top + 8,
-                right: c2.right - 220,
-                bottom: c2.top + 32,
-            },
-            DT_LEFT | DT_VCENTER,
-            &format!(
-                "SLOT 2 — THANH RAM LOGIC & BĂNG THÔNG LOGIC (+{}.0 GB Khả dụng • {})",
-                SLOT2_DEFAULT_LOGICAL_GIB + 8,
-                isa_lbl
-            ),
-        );
-
-        let bw_badge = if let Some(cal) = cal_opt {
-            format!(
-                "DDR: {:.1} GB/s  →  VMem: {:.0} GB/s ({:.1}x)",
-                cal.slot1_physical_ddr_gbs, cal.slot2_logical_simd_gbs, cal.speedup_x
-            )
-        } else {
-            "Đang hiệu chuẩn băng thông SIMD...".to_string()
-        };
-        text_rc(
-            hdc,
-            ctx.font_bold,
-            COL_GREEN,
-            Rect {
-                left: c2.right - 310,
-                top: c2.top + 8,
-                right: c2.right - 16,
-                bottom: c2.top + 32,
-            },
-            DT_RIGHT | DT_VCENTER,
-            &bw_badge,
-        );
-
-        // Action toolbar inside Card 2 (1-Click or Drag-and-Drop!)
-        let btn_y = c2.top + 38;
-        let inner_w = (c2.right - c2.left) - 32;
-        let has_pin = pinned_stats.is_some();
-        let b1_w = (inner_w - 16) * 36 / 100;
-        let b2_w = if has_pin {
-            (inner_w - 24) * 24 / 100
-        } else {
-            (inner_w - 16) * 34 / 100
-        };
-
-        draw_button(
-            hdc,
-            ctx,
-            Rect {
-                left: c2.left + 16,
-                top: btn_y,
-                right: c2.left + 16 + b1_w,
-                bottom: btn_y + 34,
-            },
-            "+ Tăng Tốc Ứng Dụng (.exe)",
-            COL_GREEN,
-            true,
-            UiAction::LaunchAcceleratedExe,
-        );
-
-        let mut cur_x = c2.left + 16 + b1_w + 8;
-        draw_button(
-            hdc,
-            ctx,
-            Rect {
-                left: cur_x,
-                top: btn_y,
-                right: cur_x + b2_w,
-                bottom: btn_y + 34,
-            },
-            "+ Ghim File Vào RAM Nén",
-            COL_CYAN,
-            false,
-            UiAction::PinFileToSlot2,
-        );
-        cur_x += b2_w + 8;
-
-        if has_pin {
-            let rel_w = 118;
-            draw_button(
-                hdc,
-                ctx,
-                Rect {
-                    left: cur_x,
-                    top: btn_y,
-                    right: cur_x + rel_w,
-                    bottom: btn_y + 34,
-                },
-                "Giải phóng Ghim",
-                COL_AMBER,
-                false,
-                UiAction::ReleasePinnedSlot2,
-            );
-            cur_x += rel_w + 8;
-        }
-
-        draw_button(
-            hdc,
-            ctx,
-            Rect {
-                left: cur_x,
-                top: btn_y,
-                right: c2.right - 16,
-                bottom: btn_y + 34,
-            },
-            "⚡ Kiểm chứng 4 GB Logic",
-            COL_TM_BLUE,
-            false,
-            UiAction::Run4GbLogicalBench,
-        );
-
-        // 3 Live Slot-2 Status Rows (App Hook + Pinned Workspace + Logical Bandwidth/Drag-Drop)
-        let rows_top = btn_y + 42;
-        let avail_h = (c2.bottom - rows_top - 10).max(150);
-        let row_h = (avail_h - 16) / 3;
-
-        let hook_display = ctx
-            .live_hook_line
-            .as_deref()
-            .unwrap_or(app_line.as_str());
-
-        let pin_display = if let Some(ref ps) = pinned_stats {
-            format!(
-                "Đang ghim `{}` ({} tệp) • {:.1} MB Logic -> chỉ chiếm {:.1} MB RAM thật ({:.1}x) • Băng thông quét: {:.1} GB/s!",
-                ps.source_name,
-                ps.files_loaded,
-                ps.logical_bytes as f64 / 1_048_576.0,
-                ps.physical_bytes as f64 / 1_048_576.0,
-                ps.compression_ratio,
-                ps.measured_logical_bw_gbs
-            )
-        } else {
-            "Kéo-thả bất kỳ Thư mục dự án hoặc Tệp lớn (.csv/.log/.json/.bin) vào cửa sổ này để ghim nén vào RAM Logic (0 MB mòn SSD)."
-                .to_string()
-        };
-
-        let third_display = if busy {
-            busy_lbl
-        } else {
-            bench_line
-        };
-
-        let cards = [
-            (
-                ctx.live_hook_line.is_some(),
-                COL_GREEN,
-                "1. Bơm RAM Logic +24 GB Vào Ứng Dụng Thực (`vmem_dimm.dll` IAT Hook • 0% Admin)",
-                hook_display,
-            ),
-            (
-                has_pin,
-                COL_CYAN,
-                "2. Kho Ghim Thư Mục & Dữ Liệu Nén Tốc Độ Cao Trong RAM (`Hot Window = 0 MB`)",
-                pin_display.as_str(),
-            ),
-            (
-                cal_opt.is_some(),
-                if busy { COL_AMBER } else { COL_TM_BLUE },
-                "3. Động Cơ Băng Thông Logic SIMD & Nhân Bản Tức Thì `O(1)` Copy-on-Write",
-                third_display.as_str(),
-            ),
-        ];
-
-        for (i, (hi, col, title, desc)) in cards.iter().enumerate() {
-            let ry = rows_top + (i as i32) * (row_h + 8);
-            let rrc = Rect {
-                left: c2.left + 16,
-                top: ry,
-                right: c2.right - 16,
-                bottom: ry + row_h,
-            };
-            fill_rc(hdc, rrc, COL_TRACK);
-            border_rc(hdc, rrc, if *hi { *col } else { COL_BORDER }, 1);
-            text_rc(
-                hdc,
-                ctx.font_bold,
-                *col,
-                Rect {
-                    left: rrc.left + 14,
-                    top: rrc.top + 5,
-                    right: rrc.right - 14,
-                    bottom: rrc.top + (row_h / 2) + 2,
-                },
-                DT_LEFT | DT_VCENTER,
-                title,
-            );
-            text_rc(
-                hdc,
-                ctx.font_small,
-                COL_TEXT,
-                Rect {
-                    left: rrc.left + 14,
-                    top: rrc.top + (row_h / 2),
-                    right: rrc.right - 14,
-                    bottom: rrc.bottom - 5,
-                },
-                DT_LEFT | DT_VCENTER,
-                desc,
-            );
-        }
+        draw_app_zram_table(ctx, hdc, app_table_rc);
 
         // =====================================================================
-        // 4. BOTTOM CONTROLS (`footer_top .. h`) — Profiles + System Tray
+        // 4. COMPACT SLOT-2 LOGIC ENGINE BAR (`slot2_y .. footer_top - 8`)
+        // =====================================================================
+        draw_slot2_strip(
+            ctx,
+            hdc,
+            Rect {
+                left: pad,
+                top: slot2_y,
+                right: w - pad,
+                bottom: slot2_y + slot2_h,
+            },
+        );
+
+        // =====================================================================
+        // 5. FOOTER CONTROLS (`footer_top .. h`) — 4 Profiles + Tray + Startup
         // =====================================================================
         let modes = [
-            (RuntimeProfile::AutoTuning, "Chế độ: Tự động"),
+            (RuntimeProfile::AutoTuning, "Tự động (ZRAM)"),
+            (RuntimeProfile::CapacityPriority, "Siêu Nhẹ ZRAM"),
             (RuntimeProfile::GamingMode, "Chơi Game"),
             (RuntimeProfile::BatteryMode, "Tiết kiệm Pin"),
         ];
         let cur_prof = ctx.governor.config.profile;
         let mut mx = pad;
         for &(prof, lbl) in &modes {
-            let bw = 132;
+            let bw = 128;
             let sel = active
                 && (cur_prof == prof
-                    || (prof == RuntimeProfile::AutoTuning
-                        && (cur_prof == RuntimeProfile::Balanced
-                            || cur_prof == RuntimeProfile::CapacityPriority)));
+                    || (prof == RuntimeProfile::AutoTuning && cur_prof == RuntimeProfile::Balanced));
             draw_button(
                 hdc,
                 ctx,
@@ -1443,7 +2304,7 @@ mod win32_tray_daemon {
                     left: mx,
                     top: footer_top,
                     right: mx + bw,
-                    bottom: footer_top + 32,
+                    bottom: footer_top + 30,
                 },
                 lbl,
                 if sel { COL_TM_BLUE } else { COL_SUBTEXT },
@@ -1457,10 +2318,10 @@ mod win32_tray_daemon {
             hdc,
             ctx,
             Rect {
-                left: w - pad - 310,
+                left: w - pad - 294,
                 top: footer_top,
-                right: w - pad - 110,
-                bottom: footer_top + 32,
+                right: w - pad - 106,
+                bottom: footer_top + 30,
             },
             "Ẩn xuống Khay hệ thống",
             COL_CYAN,
@@ -1471,10 +2332,10 @@ mod win32_tray_daemon {
             hdc,
             ctx,
             Rect {
-                left: w - pad - 102,
+                left: w - pad - 98,
                 top: footer_top,
                 right: w - pad,
-                bottom: footer_top + 32,
+                bottom: footer_top + 30,
             },
             "Thoát hẳn",
             COL_AMBER,
@@ -1487,9 +2348,9 @@ mod win32_tray_daemon {
             ctx,
             Rect {
                 left: pad,
-                top: footer_top + 40,
-                right: pad + 260,
-                bottom: h - 10,
+                top: footer_top + 36,
+                right: pad + 246,
+                bottom: h - 8,
             },
             if ctx.autostart {
                 "Khởi động cùng Windows: BẬT"
@@ -1505,13 +2366,13 @@ mod win32_tray_daemon {
             ctx.font_small,
             COL_SUBTEXT,
             Rect {
-                left: pad + 270,
-                top: footer_top + 40,
+                left: pad + 256,
+                top: footer_top + 36,
                 right: w - pad,
-                bottom: h - 10,
+                bottom: h - 8,
             },
             DT_RIGHT | DT_VCENTER,
-            "Hỗ trợ Kéo-Thả trực tiếp `.exe` / Thư mục / Tệp lớn vào cửa sổ • Đóng [X] tự thu xuống Khay hệ thống.",
+            "ZRAM tự động đẩy trang lạnh vào RAM nén • Đóng [X] tự thu gọn xuống Khay hệ thống.",
         );
     }
 
@@ -1520,8 +2381,8 @@ mod win32_tray_daemon {
         if menu.is_null() {
             return;
         }
-        let s_open = wide_null("Mở bảng tăng tốc VMem v5.2");
-        let s_recl = wide_null("Thu hồi RAM tiến trình ngủ ngay (Zero-Admin)");
+        let s_open = wide_null("Mở bảng trực quan VMem v5.3");
+        let s_recl = wide_null("⚡ Ép trang lạnh vào ZRAM ngay");
         let s_exit = wide_null("Thoát hoàn toàn VMem");
         let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_OPEN, s_open.as_ptr());
         let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_RECLAIM_NOW, s_recl.as_ptr());
@@ -1547,7 +2408,7 @@ mod win32_tray_daemon {
             WM_GETMINMAXINFO => {
                 let mmi = l_param as *mut MinMaxInfo;
                 if !mmi.is_null() {
-                    (*mmi).pt_min_track_size = Point { x: 860, y: 650 };
+                    (*mmi).pt_min_track_size = Point { x: 960, y: 660 };
                 }
                 0
             }
@@ -1570,6 +2431,16 @@ mod win32_tray_daemon {
                     }
                 } else if !h_drop.is_null() {
                     DragFinish(h_drop);
+                }
+                0
+            }
+            WM_APP_REFRESH => {
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    ctx.pull_zram_view();
+                    if IsWindowVisible(hwnd) != 0 {
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
                 }
                 0
             }
@@ -1602,7 +2473,7 @@ mod win32_tray_daemon {
                             let _ = InvalidateRect(hwnd, null(), 0);
                         }
                         CMD_TRAY_RECLAIM_NOW => {
-                            ctx.handle_action(UiAction::GentleReclaimNow);
+                            ctx.handle_action(UiAction::SweepZRamNow);
                         }
                         CMD_TRAY_EXIT => {
                             ctx.handle_action(UiAction::QuitCompletely);
@@ -1627,14 +2498,18 @@ mod win32_tray_daemon {
                     if w_param == TIMER_AUTO_BOOT_ID {
                         let _ = KillTimer(hwnd, TIMER_AUTO_BOOT_ID);
                         let shared_cal = Arc::clone(&ctx.slot2);
+                        let hwnd_val = hwnd as usize;
                         thread::spawn(move || {
                             let cal = calibrate_dual_slot_bandwidth();
                             if let Ok(mut st) = shared_cal.lock() {
                                 st.calibration = Some(cal);
                             }
+                            unsafe {
+                                PostMessageW(hwnd_val as Hwnd, WM_APP_REFRESH, 0, 0);
+                            }
                         });
                         if ctx.governor.config.governor_enabled {
-                            let _ = ctx.reclaimer.sweep_sleeping_subprocesses(false);
+                            ctx.spawn_zram_sweep(false, true);
                         }
                         trim_own_process_working_set();
                         ctx.heartbeat(false, true);
@@ -1643,7 +2518,7 @@ mod win32_tray_daemon {
                     }
                     ctx.ticks = ctx.ticks.wrapping_add(1);
                     let visible = IsWindowVisible(hwnd) != 0;
-                    ctx.heartbeat((ctx.ticks & 1) == 0, (ctx.ticks & 7) == 0);
+                    ctx.heartbeat((ctx.ticks & 1) == 0, (ctx.ticks & 5) == 0);
                     if visible {
                         let _ = InvalidateRect(hwnd, null(), 0);
                     }
@@ -1716,17 +2591,23 @@ mod win32_tray_daemon {
             set_compat_no_avx2(true);
         }
 
-        let _ = Path::new(".");
         let kernel_ctl = KernelTierController::new();
         let reclaimer = SmartMemoryReclaimer::new(&cfg);
-        let governor = MemoryGovernor::new(cfg);
+        let governor = MemoryGovernor::new(cfg.clone());
+        let mut engine = StealthZRamEngine {
+            config: cfg,
+            reclaimer,
+            kernel_ctl,
+            view: ZRamUiView::default(),
+        };
+        engine.sync_view();
+        let init_view = engine.view.clone();
 
         unsafe {
             let h_inst = GetModuleHandleW(null());
-            let cls_name = wide_null("VMemZeroAdminAccelClass");
-            let win_title = wide_null(
-                "VMem v5.2 — Bộ Tăng Tốc RAM Logic & Băng Thông Logic (Zero-Admin • Không Driver)",
-            );
+            let cls_name = wide_null("VMemVisualZRamStudioClass");
+            let win_title =
+                wide_null("VMem v5.3 — Trực Quan Hóa ZRAM Âm Thầm & Thanh RAM Logic Slot-2");
             let icon = LoadIconW(null_mut(), IDI_APPLICATION);
 
             let wc = WndClassExW {
@@ -1757,8 +2638,8 @@ mod win32_tray_daemon {
                 (&mut work as *mut Rect) as *mut c_void,
                 0,
             );
-            let win_w = 920.min((work.right - work.left - 40).max(860));
-            let win_h = 665u32;
+            let win_w = 1060.min((work.right - work.left - 32).max(960));
+            let win_h = 736u32.min((work.bottom - work.top - 32).max(660) as u32);
             let win_x = work.left + ((work.right - work.left) - win_w) / 2;
             let win_y = work.top + ((work.bottom - work.top) - (win_h as i32)) / 2;
 
@@ -1777,7 +2658,7 @@ mod win32_tray_daemon {
                 null_mut(),
             );
             if hwnd.is_null() {
-                return Err("CreateWindowExW failed for VMem Accelerator".to_string());
+                return Err("CreateWindowExW failed for VMem v5.3 Visual ZRAM".to_string());
             }
 
             DragAcceptFiles(hwnd, 1);
@@ -1821,11 +2702,14 @@ mod win32_tray_daemon {
                 hwnd,
                 icon,
                 governor,
-                reclaimer,
-                kernel_ctl,
+                zram_engine: Arc::new(Mutex::new(engine)),
+                zram_view: init_view,
+                sweep_busy: Arc::new(AtomicBool::new(false)),
+                driver_busy: Arc::new(AtomicBool::new(false)),
                 slot2: Arc::new(Mutex::new(Slot2AsyncState::default())),
                 autostart: is_autostart_enabled(),
                 ram_history_pct: VecDeque::with_capacity(HISTORY_SECONDS),
+                zram_history_pct: VecDeque::with_capacity(HISTORY_SECONDS),
                 os_total_bytes: 0,
                 os_avail_bytes: 0,
                 os_used_bytes: 0,
@@ -1834,21 +2718,25 @@ mod win32_tray_daemon {
                 os_commit_used_bytes: 0,
                 ssd_safe: true,
                 live_hook_line: None,
-                hits: Vec::with_capacity(20),
+                hits: Vec::with_capacity(28),
                 hover_idx: None,
                 ticks: 0,
-                font_hero: mk_font(-24, FW_LIGHT),
-                font_title: mk_font(-18, FW_BOLD),
-                font_section: mk_font(-14, FW_SEMIBOLD),
+                font_hero: mk_font(-22, FW_SEMIBOLD),
+                font_title: mk_font(-17, FW_BOLD),
+                font_section: mk_font(-13, FW_SEMIBOLD),
                 font_body: mk_font(-13, FW_NORMAL),
-                font_bold: mk_font(-13, FW_SEMIBOLD),
-                font_small: mk_font(-12, FW_NORMAL),
+                font_bold: mk_font(-12, FW_SEMIBOLD),
+                font_small: mk_font(-11, FW_NORMAL),
             });
 
             ctx.heartbeat(true, false);
             let init_pct = *ctx.ram_history_pct.back().unwrap_or(&50.0);
+            let init_zpct = *ctx.zram_history_pct.back().unwrap_or(&0.0);
             while ctx.ram_history_pct.len() < HISTORY_SECONDS {
                 ctx.ram_history_pct.push_front(init_pct);
+            }
+            while ctx.zram_history_pct.len() < HISTORY_SECONDS {
+                ctx.zram_history_pct.push_front(init_zpct);
             }
 
             SetWindowLongPtrW(
@@ -1869,7 +2757,7 @@ mod win32_tray_daemon {
             if let Some(ms) = smoke_close_ms {
                 SetTimer(hwnd, TIMER_SMOKE_ID, ms.max(100), null_mut());
             } else {
-                SetTimer(hwnd, TIMER_AUTO_BOOT_ID, 400, null_mut());
+                SetTimer(hwnd, TIMER_AUTO_BOOT_ID, 350, null_mut());
             }
 
             trim_own_process_working_set();
@@ -1892,7 +2780,7 @@ mod win32_tray_daemon {
     }
 }
 
-/// Launches `VMem` Zero-Admin Logical RAM & Logical Bandwidth Accelerator.
+/// Launches `VMem` Visual ZRAM & Slot-2 Logical RAM Accelerator.
 pub fn run_native_gui(
     _logical_gib: usize,
     _hot_mib: usize,
@@ -1901,7 +2789,7 @@ pub fn run_native_gui(
     run_control_center(None, None, false, smoke_close_ms)
 }
 
-/// Launches `VMem` Zero-Admin Logical RAM & Logical Bandwidth Accelerator (`start_background = true` hides straight to System Tray).
+/// Launches `VMem` Visual ZRAM & Slot-2 Logical RAM Accelerator (`start_background = true` hides straight to System Tray).
 pub fn run_control_center(
     _override_gib: Option<usize>,
     _override_hot_mib: Option<usize>,

@@ -552,4 +552,23 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(mock_elf[65], 0x8D, "0x8B MOV must relax to 0x8D LEA");
     let new_info = u64::from_le_bytes(mock_elf[88..96].try_into().unwrap());
     assert_eq!(new_info & 0xFFFF_FFFF, 2, "Relocation must become R_X86_64_PC32 (2)");
+
+    // 8. Stealth ZRAM Per-App Visual Math & Kernel Snapshot invariants
+    let row = crate::smart_reclaim::SmartAppRow {
+        exe_key: "chrome.exe".to_string(),
+        display_name: "Google Chrome".to_string(),
+        total_pids: 24,
+        sleeping_pids: 19,
+        baseline_ws_bytes: 2_400 * 1_048_576,
+        private_commit_bytes: 3_000 * 1_048_576,
+        current_ws_bytes: 900 * 1_048_576,
+        has_foreground: true,
+        user_locked: false,
+        status_text: "ZRAM test".to_string(),
+    };
+    assert_eq!(row.logical_ref_bytes(), 3_000 * 1_048_576);
+    assert_eq!(row.zram_offloaded_bytes(), 2_100 * 1_048_576);
+    assert_eq!(row.reduction_pct(), 70);
+    let mut kctl = crate::KernelTierController::new();
+    let _ = kctl.flush_modified_and_combine_cow(false, false);
 }

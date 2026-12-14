@@ -1,4 +1,4 @@
-# VMem v5.2.0 — Production Quickstart (Zero-Admin Logical RAM & Bandwidth Accelerator)
+# VMem v5.3.0 — Production Quickstart (Visual Stealth ZRAM & Zero-Admin Slot-2 Accelerator)
 
 **Author & Copyright Holder:** **Bui Gia Bao (`@baobao1044`)** — [`https://github.com/baobao1044/VMem`](https://github.com/baobao1044/VMem)  
 **License:** Free for personal, student & non-profit academic research with mandatory attribution ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE), [`CITATION.cff`](CITATION.cff)). Commercial/corporate use requires a paid license ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)).
@@ -9,13 +9,13 @@
 
 **No Administrator / UAC prompt. No kernel driver installation. UEFI Secure Boot stays ON. 100% safe alongside Riot Vanguard / EasyAntiCheat / BattlEye.**
 
-1. Download **`vmem-v5.2.0-x86_64-windows.zip`** from [**GitHub Releases**](https://github.com/baobao1044/VMem/releases/tag/v5.2.0) and extract it to any folder (keep `vmem-dimm.exe` and `vmem_dimm.dll` together).
+1. Download **`vmem-v5.3.0-x86_64-windows.zip`** from [**GitHub Releases**](https://github.com/baobao1044/VMem/releases/tag/v5.3.0) and extract it to any folder (keep `vmem-dimm.exe` and `vmem_dimm.dll` together).
 2. Double-click **`vmem-dimm.exe`**:
-   - **Slot-1 Physical DDR Smart Guard:** Synchronizes `1:1` with Windows Task Manager (`~6 MB` RAM footprint), automatically trims idle background user apps without touching active foreground windows or hammering your SSD.
-   - **Slot-2 Logical RAM & Logical Bandwidth Engine (`+24.0 GB` Logical Space · `800–1,600+ GB/s` SIMD):**
-     - **Drag & Drop any `.exe`** directly onto the VMem window (or click **`+ Tăng Tốc Ứng Dụng (.exe)`**) to launch it transparently with `vmem_dimm.dll` demand-paged Slot-2 compressed memory.
-     - **Drag & Drop any file or folder** onto the VMem window (or click **`+ Ghim File Vào RAM Nén`**) to pin datasets into compressed Slot-2 RAM (`0 MB` SSD swap wear).
-     - Click **`⚡ Kiểm chứng 4 GB Logic`** anytime to verify `4.0 GiB -> ~153 MiB` (`26.9x`) and `>900 GB/s` compressed-domain SIMD bandwidth live on your CPU (`AVX2` or `128-bit SSE2` fallback).
+   - **Real-Time Visual Stealth ZRAM Swapper (For Everyday Running Apps):** Continuously detects idle/cold sub-processes (`Chrome`, `Edge`, `VS Code`, `language_server`, `Discord`, etc.) with live before/after ZRAM progress bars (`-37%` to `-96%`) and silently pushes cold pages into Windows In-RAM ZRAM (`MemCompression`, plus 1-click **Turbo Flush / Ring-0 `VMemZRam0`** when desired), keeping Task Manager RAM light with `0%` SSD wear and `~3.7 MB` footprint.
+   - **Slot-2 Logical RAM & Logical Bandwidth Engine (`+24.0 GB` Logical Space · `800–1,860+ GB/s` SIMD):**
+     - **Drag & Drop any `.exe`** directly onto the VMem window (or click **`+ Chạy .exe (+24G)`**) to launch it transparently with `vmem_dimm.dll` demand-paged Slot-2 compressed memory.
+     - **Drag & Drop any file or folder** onto the VMem window (or click **`+ Ghim File RAM`**) to pin datasets into compressed Slot-2 RAM (`0 MB` SSD swap wear).
+     - Click **`⚡ Test 4 GB Logic`** anytime to verify `4.0 GiB -> ~153 MiB` (`26.9x`) and `>900 GB/s` compressed-domain SIMD bandwidth live on your CPU (`AVX2` or `128-bit SSE2` fallback).
    - Closing the window (`X`) minimizes VMem quietly to the **Windows System Tray**.
 
 *(Tiếng Việt: Giải nén `vmem-v5.2.0-x86_64-windows.zip`, bấm đúp **`vmem-dimm.exe`** là chạy ngay với **0% quyền Admin, 0 driver nhân, giữ nguyên Secure Boot & Anticheat**. Kéo-thả trực tiếp file `.exe` hoặc thư mục dữ liệu vào cửa sổ VMem để bơm Thanh RAM Logic Slot-2 `+24 GB` & băng thông SIMD nén `800–1,600+ GB/s`!)*
