@@ -8,7 +8,7 @@ use std::process;
 
 use vmem_dimm::{
     install_explorer_context_menu, print_arena_report, print_explorer_bench_report,
-    print_hypershift_test_report, query_explorer_integration_status, read_live_perf_v2,
+    query_explorer_integration_status, read_live_perf_v2,
     run_control_center, run_daemon, run_explorer_benchmark, run_explorer_gui,
     run_explorer_shell_popup, run_injected_command, run_linux_full_stack_duel, run_multi_gib_arena,
     run_raw_os_alloc_workload, run_slot_duel_benchmark, run_status_overview,
@@ -108,7 +108,7 @@ fn main() {
                     .unwrap_or(144);
                 match vmem_dimm::hypershift::win_hypershift::run_live_hypershift_proof(mib) {
                     Ok(rep) => {
-                        print_hypershift_test_report(&rep);
+                        vmem_dimm::print_hypershift_test_report(&rep);
                         if !rep.bit_exact_verified {
                             process::exit(1);
                         }
