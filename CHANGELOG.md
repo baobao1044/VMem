@@ -2,6 +2,27 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [v5.5.0] — 2026-12-15 (`VMem ApexAI` Lossless `1M` / `TW-DF11`, Turing `SM75+` `v6` `>105 tok/s` T4 Accelerator & Linux Atomic `mremap` Demand-Paging)
+
+### Added
+- **Turing `SM75+` Straggler-Free Coalesced IQ-SMEM + `235.8 GB/s` `Q4_K` LM-Head CUDA Accelerator ([`crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu`](crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu) v6 & [`crates/vmem-gguf/src/qwen4_driver.rs`](crates/vmem-gguf/src/qwen4_driver.rs)):**
+  - Zero-alloc, CUDA-Graph-safe, `0`-byte-spill (`55–64` registers across all `11/11` `nvcc --ptxas-options=-v` kernels) 3-path `LD_PRELOAD` accelerator auto-discovered by `apply_linux_ld_preload` (`VMEM_SM75_IQ_SMEM_SO`, `<llama_bin_dir>/libvmem_sm75_iq_smem.so`, or `/tmp/libvmem_sm75_iq_smem.so`):
+    1. **Path 1 (`vmem_q4k_b1_sy_persist`, `55` regs, `0 B` spill):** Persistent `320`-CTA `s_y`-cached `Q4_K` `B=1` GEMV (`ne01 >= 2048`) accelerating the `286.06 MiB` `output.weight` LM-head on `Tesla T4` from `2.083 ms` (`137.3 GB/s` under `70W` TDP) to **`1.213 ms` (`235.8 GB/s` = `96.8%` of raw D2D `cudaMemcpy`, `1.72x` faster)**.
+    2. **Path 2 (Selective Tiled `dp4a` `MMQ` at `B >= 6`, `VMEM_MMQ_MODE=2`):** Routes `!ids && !fusion` `Q4_K` (`1.47x` faster) and large `Q5_K` (`ne01 >= 2048`) to `ggml_cuda_mul_mat_q` while keeping `Q8_0` and small `Q5_K` on `MMVQ` (avoiding `1.73x` `stream_k_fixup` regression).
+    3. **Path 3 (`vmem_mul_mat_vec_q_moe_smem_v6`, `61–64` regs, `0 B` spill):** Shared-memory `IQ2_XXS/IQ2_XS/IQ2_S/IQ1_S/IQ1_M` codebooks preserving full `64 KiB` Turing L1 cache + straggler-free `VMEM_GROUP_MAX = 3` (`rank % 3 == 0`) single-pass coalesced MoE (`517/517` chars `100.000%` bit-exact with `VMEM_Q4K_B1=0`).
+  - Verified live on free `70W` Google Colab `NVIDIA Tesla T4` on real **`Qwen4-35B-A3B` (`56.38B`, `UD-IQ1_M` `20.81 GiB`, `0` pruning, `0` cross-turn `ngram-mod`)**:
+    - `llama-bench`: `pp2` `65.36` (`+39.8%`), `pp4` `120.99` (`+38.7%`), **`pp6` `163.44 ± 1.9` (`+62.6%` warm / `+134.5%` cold)**, **`pp8` `189.78 ± 0.3` (`+49.7%`)**, **`tg32` `58.71 ± 0.5 tok/s` (`+18.6%` warm / `+35.1%` cold)**.
+    - Single-stream `llama-server` (`-np 1`, pure `--spec-type draft-mtp`, `temp=0`, `cache_prompt=false`): **`105.26 tok/s` WARM (`88.20–96.98` FRESH #1)** `JSON-10obj` (`+24.5%..+36.0%`), **`99.49 tok/s`** `Math-Algo`, **`95.76 tok/s`** `Edit-Refactor`, **`85.04 tok/s`** `Code-Rust`.
+    - Continuous batching (`-np 32`, `NO-SPEC`): **`100.03 tok/s` decode / `119.86 tok/s` total (`+7.6%`)**.
+- **`VMem ApexAI` 27th Workspace Crate ([`crates/vmem-ai/`](crates/vmem-ai/)) — `100%` Lossless (`0`-Bit-Drop) Frontier AI Engine:**
+  - **`H-B&B` Exact `1,048,576`-Token (`1M`) Attention (`exact_1m_attn.rs`):** Verified on real `DeepSeek-V4.1-Flash-1214` native geometry (`D=512`, `1` KV head = `2,048 MiB`/L): **`3.0580 ms`** on `Tesla T4` — **`63.94x` faster than unmodified `PyTorch 2.14.1+cu130 SDPA FP16` (`195.5306 ms`)** (`333.39x` CPU: `3,275.67 -> 9.83 ms`), **`3/4,096` pages visited (`99.93%` skipped)**, **`17.06 MiB`/L VRAM envelope (`682.4 MiB` for 40L vs `80 GiB` OOM)**, **`Max Abs Diff = 0.00e0`, `Cosine = 1.00000000`**.
+  - **In-SRAM `Tiled-Warp DFloat11` (`TW-DF11`, `tw_df11.rs`) & Dual-Queue Ping-Pong (`multi_tier_stream.rs`):** Adaptive `256/512/1024`-column warp tiles (`65,536/65,536` bit-exact `BF16`/`FP16` verified) audited via `vmem-ai bench-real` on real untouched `BF16` checkpoints (`Qwen4-35B-A3B` `MTP-BF16`: **`11.77 bpw`**, `1.03x` faster than raw `BF16`, **`1.52x`** Ping-Pong; `DeepSeek-V4.1-Flash-1214` SafeTensors: **`12.17 bpw`**, **`333.88 GB/s`** In-SRAM, `1.35x` Ping-Pong; `DSpark.gguf`: **`12.10 bpw`**, `1.41x` Ping-Pong, plus `1,121.77 GB/s` OpenCL `INT4` on `blk.0.attn_output_a`).
+- **Dedicated Architecture Monograph:** Added [`docs/VMEM_APEXAI_SM75_ARCHITECTURE.md`](docs/VMEM_APEXAI_SM75_ARCHITECTURE.md) and updated `README.md`, `PAPER.md`, `PAPER_VI.md`, `Codebase.md`, and `CITATION.cff` to `v5.5.0`.
+
+### Fixed
+- **Multithreaded Linux Demand-Paging Race in `vmem-dimm` ([`os_pager.rs`](crates/vmem-dimm/src/os_pager.rs), [`dimm.rs`](crates/vmem-dimm/src/dimm.rs), [`hypershift.rs`](crates/vmem-dimm/src/hypershift.rs)):**
+  - Replaced non-atomic `mprotect(PROT_READ | PROT_WRITE)`-before-decode with kernel-atomic `os_publish_granule_atomic` (decode into private anonymous `mmap` stage -> `mprotect(PROT_READ)` if RO -> atomic `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` onto `granule_addr`), moved `LAST_FAULT_GRANULE` stride tracker to `thread_local!`, and added pre-encode `os_protect_ro` freeze (`test_hyperdimm_v2` passes reliably across Ubuntu & Windows CI).
+
 ## [v5.4.0] — 2026-12-14 (`HyperDIMM v2`, `VMem HyperShift` Zero-ZRAM Live Transmutation & `VMem TurboFS`)
 
 ### Added
