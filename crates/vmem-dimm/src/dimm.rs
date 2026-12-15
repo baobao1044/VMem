@@ -409,7 +409,12 @@ impl DimmCore {
         }
         let ev_ptr = self.granule_ptr(ev_g);
         if res == GranuleResidency::HotDirty {
-            // SAFETY: `ev_g` is committed `READWRITE` (`HotDirty`) and we hold its stripe mutex.
+            // Freeze concurrent writers with a cross-CPU TLB shootdown (`PROT_READ`) BEFORE
+            // snapshotting `raw_ref`, so no write can land between encode and `os_decommit`.
+            if unsafe { os_protect_ro(ev_ptr, GRANULE_BYTES) }.is_err() {
+                return false;
+            }
+            // SAFETY: `ev_g` is committed `READONLY` and we hold its stripe mutex.
             let raw_ref: &[u8; GRANULE_BYTES] =
                 unsafe { &*(ev_ptr as *const [u8; GRANULE_BYTES]) };
             st.slots[idx].backing = self.encode_with_auto_dedup(raw_ref);
@@ -481,17 +486,20 @@ impl DimmCore {
             return;
         }
         let g_ptr = self.granule_ptr(g);
-        // SAFETY: `g` is `HotDirty` (`READWRITE`) under its stripe lock.
+        let downgraded = if st.slots[idx].pin_count == 0 {
+            // Downgrade PTE to `PROT_READ` BEFORE snapshotting so concurrent writers trap
+            // instead of mutating `g_ptr` after `backing` is encoded.
+            unsafe { os_protect_ro(g_ptr, GRANULE_BYTES).is_ok() }
+        } else {
+            false
+        };
+        // SAFETY: `g` is committed (`READONLY` if downgraded, else pinned `READWRITE`) under its stripe lock.
         let raw_ref: &[u8; GRANULE_BYTES] = unsafe { &*(g_ptr as *const [u8; GRANULE_BYTES]) };
         st.slots[idx].backing = self.encode_with_auto_dedup(raw_ref);
         st.slots[idx].tier3_checked = false;
         st.dirty_recompressions += 1;
-        if st.slots[idx].pin_count == 0 {
-            unsafe {
-                if os_protect_ro(g_ptr, GRANULE_BYTES).is_ok() {
-                    st.slots[idx].residency = GranuleResidency::HotClean;
-                }
-            }
+        if downgraded {
+            st.slots[idx].residency = GranuleResidency::HotClean;
         }
     }
 
