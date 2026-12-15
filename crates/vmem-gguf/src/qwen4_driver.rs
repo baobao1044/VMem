@@ -467,6 +467,38 @@ pub fn ensure_linux_engram_shield_so() -> Option<PathBuf> {
     }
 }
 
+/// Discovers a prebuilt VMem Turing SM75+ `libvmem_sm75_iq_smem.so` accelerator (if present) and
+/// composes `LD_PRELOAD` with the Linux Engram shield + any caller-supplied `LD_PRELOAD`.
+fn apply_linux_ld_preload(cmd: &mut Command, llama_bin_dir: &Path, shield_so: Option<&Path>) {
+    if !cfg!(target_os = "linux") {
+        let _ = (llama_bin_dir, shield_so);
+        return;
+    }
+    let mut libs: Vec<String> = Vec::new();
+    let smem_candidates = [
+        std::env::var_os("VMEM_SM75_IQ_SMEM_SO").map(PathBuf::from),
+        Some(llama_bin_dir.join("libvmem_sm75_iq_smem.so")),
+        Some(std::env::temp_dir().join("libvmem_sm75_iq_smem.so")),
+    ];
+    for cand in smem_candidates.into_iter().flatten() {
+        if cand.is_file() {
+            libs.push(cand.to_string_lossy().into_owned());
+            break;
+        }
+    }
+    if let Some(so) = shield_so {
+        libs.push(so.to_string_lossy().into_owned());
+    }
+    if let Ok(prev) = std::env::var("LD_PRELOAD") {
+        if !prev.is_empty() {
+            libs.push(prev);
+        }
+    }
+    if !libs.is_empty() {
+        cmd.env("LD_PRELOAD", libs.join(":"));
+    }
+}
+
 /// Computes safe 4 KiB-aligned non-Engram spans in a shard that can be evicted under `-lm dio`
 /// (where GPU tensors live in VRAM and CPU-MoE tensors live in Anonymous Heap RAM).
 fn non_engram_page_spans(shard: &GgufFile) -> Vec<(u64, u64)> {
@@ -1037,13 +1069,7 @@ pub fn run_qwen4_with_vmem(
     if overcommit_ssd_moe {
         cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
     }
-    if let Some(ref so) = shield_so {
-        let val = match std::env::var("LD_PRELOAD") {
-            Ok(prev) if !prev.is_empty() => format!("{}:{prev}", so.to_string_lossy()),
-            _ => so.to_string_lossy().into_owned(),
-        };
-        cmd.env("LD_PRELOAD", val);
-    }
+    apply_linux_ld_preload(&mut cmd, llama_bin_dir, shield_so.as_deref());
 
     let output = cmd
         .output()
@@ -1380,9 +1406,7 @@ pub fn serve_qwen4_with_vmem(
     if overcommit_ssd_moe {
         cmd.env("VMEM_FORCE_FADV_RANDOM", "1");
     }
-    if let Some(ref so) = shield_so {
-        cmd.env("LD_PRELOAD", so.to_string_lossy().into_owned());
-    }
+    apply_linux_ld_preload(&mut cmd, llama_bin_dir, shield_so.as_deref());
 
     println!("================================================================================");
     println!("  VMem v3 Persistent Zero-Reload OpenAI Server (`Qwen4-35B-A3B` Resident Mode)");
