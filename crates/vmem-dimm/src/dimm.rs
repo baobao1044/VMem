@@ -21,6 +21,7 @@
 //!    and `Slot-2 -> Slot-1` (parallel decode) with `0` interior page faults; `dimm_sum_u32`,
 //!    `dimm_count_ge_u32`, `dimm_count_between_u32`, and `dimm_filter_sum_u32` scan compressed frames directly.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
 use core::slice;
@@ -39,10 +40,14 @@ use vector_cdc::sha256;
 
 use crate::codec::{CompressedGranule, U32_PER_GRANULE};
 use crate::os_pager::{
-    lookup_owning_arena, os_commit_rw, os_decommit, os_protect_ro, os_protect_rw,
+    lookup_owning_arena, os_decommit, os_protect_ro, os_protect_rw, os_publish_granule_atomic,
     os_release_region, os_reserve_region, register_arena, unregister_arena, FaultHandlerScope,
     GRANULE_BYTES, GRANULE_SHIFT,
 };
+
+thread_local! {
+    static LAST_FAULT_GRANULE: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
+}
 
 const NUM_DIMM_STRIPES: usize = 64;
 const STRIPE_MASK: usize = NUM_DIMM_STRIPES - 1;
@@ -250,7 +255,6 @@ struct DimmCore {
     global_hot_limit: AtomicUsize,
     evict_rover: AtomicUsize,
     epoch: AtomicU64,
-    last_fault_granule: AtomicUsize,
     prefetch_faults: AtomicU64,
     auto_dedup_hits: AtomicU64,
     cow_cloned_bytes: AtomicU64,
@@ -529,22 +533,24 @@ impl DimmCore {
             return;
         }
         let g_ptr = self.granule_ptr(pf_g);
-        if unsafe { os_commit_rw(g_ptr, GRANULE_BYTES) }.is_err() {
-            return;
-        }
         let was_t3 = st.slots[idx].backing.is_spilled();
-        {
-            let dst: &mut [u8; GRANULE_BYTES] =
-                unsafe { &mut *(g_ptr as *mut [u8; GRANULE_BYTES]) };
-            st.slots[idx].backing.decode_into(dst);
-            if was_t3 {
-                st.slots[idx].backing = self.encode_with_auto_dedup(dst);
-                st.tier3_restores += 1;
-            }
-        }
-        if unsafe { os_protect_ro(g_ptr, GRANULE_BYTES) }.is_err() {
-            unsafe { os_decommit(g_ptr, GRANULE_BYTES) };
-            return;
+        let backing_ref = &st.slots[idx].backing;
+        let promoted = match unsafe {
+            os_publish_granule_atomic(g_ptr, false, |dst| {
+                backing_ref.decode_into(dst);
+                Ok(if was_t3 {
+                    Some(self.encode_with_auto_dedup(dst))
+                } else {
+                    None
+                })
+            })
+        } {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if let Some(arc) = promoted {
+            st.slots[idx].backing = arc;
+            st.tier3_restores += 1;
         }
         st.slots[idx].residency = GranuleResidency::HotClean;
         st.slots[idx].clock_ref = true;
@@ -620,26 +626,24 @@ impl DimmCore {
                         }
                     }
 
-                    if unsafe { os_commit_rw(g_ptr, GRANULE_BYTES) }.is_err() {
+                    let writable = is_write_hint == Some(true);
+                    let backing_ref = &st.slots[idx].backing;
+                    let Ok((was_t3, was_t4, promoted)) = (unsafe {
+                        os_publish_granule_atomic(g_ptr, writable, |dst| {
+                            let (t3, t4) = self.decode_any_backing(backing_ref, dst)?;
+                            let prom = if t3 || t4 {
+                                Some(self.encode_with_auto_dedup(dst))
+                            } else {
+                                None
+                            };
+                            Ok((t3, t4, prom))
+                        })
+                    }) else {
                         return false;
-                    }
-
-                    let (was_t3, was_t4) = {
-                        let dst: &mut [u8; GRANULE_BYTES] =
-                            unsafe { &mut *(g_ptr as *mut [u8; GRANULE_BYTES]) };
-                        match self.decode_any_backing(&st.slots[idx].backing, dst) {
-                            Ok(flags) => {
-                                if flags.0 || flags.1 {
-                                    st.slots[idx].backing = self.encode_with_auto_dedup(dst);
-                                }
-                                flags
-                            }
-                            Err(_) => {
-                                unsafe { os_decommit(g_ptr, GRANULE_BYTES) };
-                                return false;
-                            }
-                        }
                     };
+                    if let Some(arc) = promoted {
+                        st.slots[idx].backing = arc;
+                    }
                     if was_t3 {
                         st.tier3_restores += 1;
                     }
@@ -647,18 +651,18 @@ impl DimmCore {
                         st.tier4_flash_restores += 1;
                     }
 
-                    if is_write_hint == Some(true) {
+                    if writable {
                         st.slots[idx].residency = GranuleResidency::HotDirty;
                         st.hot_write_faults += 1;
                     } else {
-                        if unsafe { os_protect_ro(g_ptr, GRANULE_BYTES) }.is_err() {
-                            unsafe { os_decommit(g_ptr, GRANULE_BYTES) };
-                            return false;
-                        }
                         st.slots[idx].residency = GranuleResidency::HotClean;
                         st.hot_read_faults += 1;
-                        let prev = self.last_fault_granule.swap(g, Ordering::Relaxed);
-                        if prev.wrapping_add(1) == g {
+                        let prev = LAST_FAULT_GRANULE.with(|cell| {
+                            let old = cell.get();
+                            cell.set((base, g));
+                            old
+                        });
+                        if prev.0 == base && prev.1.wrapping_add(1) == g {
                             do_prefetch_next = true;
                         }
                     }
@@ -783,7 +787,6 @@ impl HyperDimm {
             global_hot_limit: AtomicUsize::new(max_hot),
             evict_rover: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
-            last_fault_granule: AtomicUsize::new(usize::MAX),
             prefetch_faults: AtomicU64::new(0),
             auto_dedup_hits: AtomicU64::new(0),
             cow_cloned_bytes: AtomicU64::new(0),
@@ -1391,15 +1394,11 @@ impl HyperDimm {
             let g_ptr = self.core.granule_ptr(g);
             match st.slots[idx].residency {
                 GranuleResidency::Cold => {
-                    unsafe { os_commit_rw(g_ptr, GRANULE_BYTES)? };
-                    let dst: &mut [u8; GRANULE_BYTES] =
-                        unsafe { &mut *(g_ptr as *mut [u8; GRANULE_BYTES]) };
-                    let (t3, t4) = match self.core.decode_any_backing(&st.slots[idx].backing, dst) {
-                        Ok(flags) => flags,
-                        Err(e) => {
-                            unsafe { os_decommit(g_ptr, GRANULE_BYTES) };
-                            return Err(e);
-                        }
+                    let backing_ref = &st.slots[idx].backing;
+                    let (t3, t4) = unsafe {
+                        os_publish_granule_atomic(g_ptr, true, |dst| {
+                            self.core.decode_any_backing(backing_ref, dst)
+                        })?
                     };
                     if t3 {
                         st.tier3_restores += 1;

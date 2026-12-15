@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use crate::codec::CompressedGranule;
 use crate::dimm::GranuleResidency;
 use crate::os_pager::{
-    os_commit_rw, os_decommit, os_protect_ro, os_protect_rw, register_parasitic_fault_handler,
-    FaultHandlerScope, GRANULE_BYTES, GRANULE_SHIFT,
+    os_decommit, os_protect_ro, os_protect_rw, os_publish_granule_atomic,
+    register_parasitic_fault_handler, FaultHandlerScope, GRANULE_BYTES, GRANULE_SHIFT,
 };
 
 pub const HYPERSHIFT_SHM_MAGIC: u64 = 0x564D_4853_4846_5432; // "VMHSHFT2"
@@ -342,7 +342,11 @@ fn evict_parasitic_clock_locked(st: &mut ParasiticOverlayState, target_max: usiz
         let g_addr = base + (k + 1) * GRANULE_BYTES;
         let is_dirty = reg.granules[k].residency == GranuleResidency::HotDirty;
         let new_arc = if is_dirty {
-            // SAFETY: `g_addr` is `HotDirty` (`PAGE_READWRITE`) under `PARASITIC_OVERLAY` lock.
+            // Freeze concurrent writers before reading so no write lands between encode and decommit.
+            if unsafe { os_protect_ro(g_addr as *mut u8, GRANULE_BYTES) }.is_err() {
+                continue;
+            }
+            // SAFETY: `g_addr` is `READONLY` under `PARASITIC_OVERLAY` lock.
             let raw_ref = unsafe { &*(g_addr as *const [u8; GRANULE_BYTES]) };
             Some(encode_dedup_locked(st, raw_ref))
         } else {
@@ -415,21 +419,21 @@ fn parasitic_fault_trampoline(fault_addr: usize, is_write_hint: Option<bool>) ->
             if st.hot_resident >= limit {
                 evict_parasitic_clock_locked(&mut st, limit - 1);
             }
-            if unsafe { os_commit_rw(g_ptr, GRANULE_BYTES) }.is_err() {
+            let writable = is_write_hint == Some(true);
+            let backing = Arc::clone(&st.regions.get(&base).unwrap().granules[k].backing);
+            if unsafe {
+                os_publish_granule_atomic(g_ptr, writable, |dst| {
+                    backing.decode_into(dst);
+                    Ok(())
+                })
+            }
+            .is_err()
+            {
                 return false;
             }
-            let backing = Arc::clone(&st.regions.get(&base).unwrap().granules[k].backing);
-            {
-                let dst = unsafe { &mut *(g_ptr as *mut [u8; GRANULE_BYTES]) };
-                backing.decode_into(dst);
-            }
-            let new_res = if is_write_hint == Some(true) {
+            let new_res = if writable {
                 GranuleResidency::HotDirty
             } else {
-                if unsafe { os_protect_ro(g_ptr, GRANULE_BYTES) }.is_err() {
-                    unsafe { os_decommit(g_ptr, GRANULE_BYTES) };
-                    return false;
-                }
                 GranuleResidency::HotClean
             };
             if let Some(rm) = st.regions.get_mut(&base) {

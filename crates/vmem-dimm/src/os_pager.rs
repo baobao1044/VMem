@@ -391,6 +391,33 @@ mod imp {
     pub unsafe fn os_decommit(granule_addr: *mut u8, bytes: usize) {
         let _ = VirtualFree(granule_addr as *mut c_void, bytes, MEM_DECOMMIT);
     }
+
+    pub unsafe fn os_publish_granule_atomic<T, F>(
+        granule_addr: *mut u8,
+        writable: bool,
+        fill: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut [u8; super::GRANULE_BYTES]) -> Result<T, String>,
+    {
+        let bytes = super::GRANULE_BYTES;
+        os_commit_rw(granule_addr, bytes)?;
+        let dst = &mut *(granule_addr as *mut [u8; super::GRANULE_BYTES]);
+        let out = match fill(dst) {
+            Ok(v) => v,
+            Err(e) => {
+                os_decommit(granule_addr, bytes);
+                return Err(e);
+            }
+        };
+        if !writable {
+            if let Err(e) = os_protect_ro(granule_addr, bytes) {
+                os_decommit(granule_addr, bytes);
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
 }
 
 // =========================================================================================
@@ -408,6 +435,10 @@ mod imp {
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
     const MADV_DONTNEED: i32 = 4;
+    #[cfg(target_os = "linux")]
+    const MREMAP_MAYMOVE: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const MREMAP_FIXED: i32 = 2;
 
     const SIGSEGV: i32 = 11;
     const SA_SIGINFO: i32 = 0x0000_0004;
@@ -451,6 +482,14 @@ mod imp {
         fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
         fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
+        #[cfg(target_os = "linux")]
+        fn mremap(
+            old_address: *mut c_void,
+            old_size: usize,
+            new_size: usize,
+            flags: i32,
+            ...
+        ) -> *mut c_void;
         fn sigemptyset(set: *mut SigSet) -> i32;
         fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     }
@@ -581,11 +620,87 @@ mod imp {
         let _ = mprotect(granule_addr as *mut c_void, bytes, PROT_NONE);
         let _ = madvise(granule_addr as *mut c_void, bytes, MADV_DONTNEED);
     }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn os_publish_granule_atomic<T, F>(
+        granule_addr: *mut u8,
+        writable: bool,
+        fill: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut [u8; super::GRANULE_BYTES]) -> Result<T, String>,
+    {
+        let bytes = super::GRANULE_BYTES;
+        let map_failed = (-1isize) as *mut c_void;
+        let stage = mmap(
+            null_mut(),
+            bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if stage == map_failed || stage.is_null() {
+            return Err(format!("mmap(stage, {bytes} B) failed"));
+        }
+        let dst = &mut *(stage as *mut [u8; super::GRANULE_BYTES]);
+        let out = match fill(dst) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = munmap(stage, bytes);
+                return Err(e);
+            }
+        };
+        if !writable && mprotect(stage, bytes, PROT_READ) != 0 {
+            let _ = munmap(stage, bytes);
+            return Err("mprotect(stage, PROT_READ) failed".to_string());
+        }
+        let moved = mremap(
+            stage,
+            bytes,
+            bytes,
+            MREMAP_MAYMOVE | MREMAP_FIXED,
+            granule_addr as *mut c_void,
+        );
+        if moved == map_failed || moved != granule_addr as *mut c_void {
+            let _ = munmap(stage, bytes);
+            return Err("mremap(MREMAP_FIXED) atomic granule publish failed".to_string());
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub unsafe fn os_publish_granule_atomic<T, F>(
+        granule_addr: *mut u8,
+        writable: bool,
+        fill: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut [u8; super::GRANULE_BYTES]) -> Result<T, String>,
+    {
+        let bytes = super::GRANULE_BYTES;
+        os_commit_rw(granule_addr, bytes)?;
+        let dst = &mut *(granule_addr as *mut [u8; super::GRANULE_BYTES]);
+        let out = match fill(dst) {
+            Ok(v) => v,
+            Err(e) => {
+                os_decommit(granule_addr, bytes);
+                return Err(e);
+            }
+        };
+        if !writable {
+            if let Err(e) = os_protect_ro(granule_addr, bytes) {
+                os_decommit(granule_addr, bytes);
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
 }
 
 pub use imp::{
     install_global_fault_handler, os_commit_rw, os_decommit, os_protect_ro, os_protect_rw,
-    os_release_region, os_reserve_region,
+    os_publish_granule_atomic, os_release_region, os_reserve_region,
 };
 
 /// Result of benchmarking Linux kernel `userfaultfd` (`UFFDIO_COPY` / `UFFDIO_ZEROPAGE`) zero-signal-frame demand paging.
