@@ -121,9 +121,10 @@ struct VmemPhaseCamState {
     float    *   d_x_norm   = nullptr; // [1]
     float    *   d_scores   = nullptr; // [nrows]
     uint32_t *   d_max_ord  = nullptr; // [1]
-    uint32_t *   d_hist     = nullptr; // [64]
+    uint32_t *   d_min_ord  = nullptr; // [1]
+    uint32_t *   d_hist     = nullptr; // [128]
     float    *   d_thresh   = nullptr; // [1]
-    uint32_t *   d_cand_ids = nullptr; // [max_cand]
+    uint32_t *   d_cand_ids = nullptr; // [nrows] (<=1 MiB, zero overflow!)
     uint32_t *   d_cand_cnt = nullptr; // [1]
 };
 
@@ -229,13 +230,15 @@ static __global__ void vmem_q8_to_phase_cam_sm75(
         uint32_t * __restrict__ q_words,
         float * __restrict__ x_norm_out,
         uint32_t * __restrict__ max_ord,
-        uint32_t * __restrict__ hist64,
+        uint32_t * __restrict__ min_ord,
+        uint32_t * __restrict__ hist128,
         uint32_t * __restrict__ cand_cnt,
         const uint32_t nb_row) {
     const uint32_t tid = threadIdx.x;
-    if (tid < 64u) hist64[tid] = 0u;
+    if (tid < 128u) hist128[tid] = 0u;
     if (tid == 0u) {
         *max_ord = 0u;
+        *min_ord = 0xFFFFFFFFu;
         *cand_cnt = 0u;
     }
     if (tid >= 32u) return;
@@ -287,6 +290,7 @@ static __global__ void vmem_phase_cam_score_sm75(
         float * __restrict__ row_scores,
         float * __restrict__ dst_logits,
         uint32_t * __restrict__ max_ord,
+        uint32_t * __restrict__ min_ord,
         const uint32_t nrows) {
     __shared__ uint32_t s_q[4];
     __shared__ float s_xnorm;
@@ -295,7 +299,8 @@ static __global__ void vmem_phase_cam_score_sm75(
     __syncthreads();
 
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    float sc = -1.0e30f;
+    float sc_max = -1.0e30f;
+    float sc_min =  1.0e30f;
     if (row < nrows) {
         uint32_t hamming = 0u;
         #pragma unroll
@@ -303,65 +308,71 @@ static __global__ void vmem_phase_cam_score_sm75(
             hamming += (uint32_t)__popc(__ldg(&sigs_soa[(size_t)w * nrows + row]) ^ s_q[w]);
         }
         const float rn = __half2float(__ushort_as_half(__ldg(&norms_f16[row])));
-        sc = rn * s_xnorm * __cosf(0.0245436926f * (float)hamming); // pi / 128
+        const float sc = rn * s_xnorm * __cosf(0.0245436926f * (float)hamming); // pi / 128
         row_scores[row] = sc;
         dst_logits[row] = -1.0e4f;
+        sc_max = sc;
+        sc_min = sc;
     }
 
     #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) {
-        sc = fmaxf(sc, __shfl_xor_sync(0xffffffffu, sc, mask));
+        sc_max = fmaxf(sc_max, __shfl_xor_sync(0xffffffffu, sc_max, mask));
+        sc_min = fminf(sc_min, __shfl_xor_sync(0xffffffffu, sc_min, mask));
     }
     if ((threadIdx.x & 31u) == 0u) {
-        atomicMax(max_ord, vmem_f32_to_ord(sc));
+        if (sc_max > -1.0e29f) atomicMax(max_ord, vmem_f32_to_ord(sc_max));
+        if (sc_min <  1.0e29f) atomicMin(min_ord, vmem_f32_to_ord(sc_min));
     }
 }
 
 static __global__ void vmem_phase_cam_hist_sm75(
         const float * __restrict__ row_scores,
         const uint32_t * __restrict__ max_ord,
-        const float * __restrict__ x_norm_ptr,
-        uint32_t * __restrict__ hist64,
+        const uint32_t * __restrict__ min_ord,
+        uint32_t * __restrict__ hist128,
         const uint32_t nrows) {
-    __shared__ uint32_t s_hist[64];
-    if (threadIdx.x < 64u) s_hist[threadIdx.x] = 0u;
+    __shared__ uint32_t s_hist[128];
+    if (threadIdx.x < 128u) s_hist[threadIdx.x] = 0u;
     __syncthreads();
 
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < nrows) {
-        const float span = fmaxf(*x_norm_ptr * 0.65f, 1.0f);
+        const float gmin = vmem_ord_to_f32(*min_ord);
         const float gmax = vmem_ord_to_f32(*max_ord);
+        const float span = fmaxf(gmax - gmin, 1.0e-4f);
         const float d = gmax - row_scores[row];
-        int bin = (int)floorf((d / span) * 63.0f);
+        int bin = (int)floorf((d / span) * 127.0f);
         if (bin < 0) bin = 0;
-        if (bin > 63) bin = 63;
+        if (bin > 127) bin = 127;
         atomicAdd(&s_hist[bin], 1u);
     }
     __syncthreads();
-    if (threadIdx.x < 64u && s_hist[threadIdx.x] > 0u) {
-        atomicAdd(&hist64[threadIdx.x], s_hist[threadIdx.x]);
+    if (threadIdx.x < 128u && s_hist[threadIdx.x] > 0u) {
+        atomicAdd(&hist128[threadIdx.x], s_hist[threadIdx.x]);
     }
 }
 
 static __global__ void vmem_phase_cam_pick_thresh_sm75(
-        const uint32_t * __restrict__ hist64,
+        const uint32_t * __restrict__ hist128,
         const uint32_t * __restrict__ max_ord,
-        const float * __restrict__ x_norm_ptr,
+        const uint32_t * __restrict__ min_ord,
         float * __restrict__ out_thresh,
         const uint32_t target_k) {
     if (threadIdx.x != 0u) return;
-    const float span = fmaxf(*x_norm_ptr * 0.65f, 1.0f);
+    const float gmin = vmem_ord_to_f32(*min_ord);
     const float gmax = vmem_ord_to_f32(*max_ord);
+    const float span = fmaxf(gmax - gmin, 1.0e-4f);
     uint32_t cum = 0u;
-    uint32_t chosen = 63u;
-    for (uint32_t b = 0u; b < 64u; ++b) {
-        cum += hist64[b];
+    uint32_t chosen = 127u;
+    for (uint32_t b = 0u; b < 128u; ++b) {
+        cum += hist128[b];
         if (cum >= target_k) {
             chosen = b;
             break;
         }
     }
-    *out_thresh = gmax - (((float)(chosen + 1u) / 63.0f) * span);
+    *out_thresh = (chosen >= 127u) ? (gmin - 1.0f) : (gmax - (((float)(chosen + 1u) / 127.0f) * span));
 }
 
 static __global__ void vmem_phase_cam_compact_sm75(
@@ -1090,17 +1101,17 @@ void ggml_cuda_mul_mat_vec_q(
                 if (g_phase_cam.d_x_norm)   { cudaFree(g_phase_cam.d_x_norm);   g_phase_cam.d_x_norm   = nullptr; }
                 if (g_phase_cam.d_scores)   { cudaFree(g_phase_cam.d_scores);   g_phase_cam.d_scores   = nullptr; }
                 if (g_phase_cam.d_max_ord)  { cudaFree(g_phase_cam.d_max_ord);  g_phase_cam.d_max_ord  = nullptr; }
+                if (g_phase_cam.d_min_ord)  { cudaFree(g_phase_cam.d_min_ord);  g_phase_cam.d_min_ord  = nullptr; }
                 if (g_phase_cam.d_hist)     { cudaFree(g_phase_cam.d_hist);     g_phase_cam.d_hist     = nullptr; }
                 if (g_phase_cam.d_thresh)   { cudaFree(g_phase_cam.d_thresh);   g_phase_cam.d_thresh   = nullptr; }
                 if (g_phase_cam.d_cand_ids) { cudaFree(g_phase_cam.d_cand_ids); g_phase_cam.d_cand_ids = nullptr; }
                 if (g_phase_cam.d_cand_cnt) { cudaFree(g_phase_cam.d_cand_cnt); g_phase_cam.d_cand_cnt = nullptr; }
 
                 const uint32_t nr = (uint32_t)ne01;
-                const uint32_t mc = ((nr * phase_cam_pct) / 100u + 256u) * 2u;
                 g_phase_cam.weight_ptr = src0->data;
                 g_phase_cam.nrows = nr;
                 g_phase_cam.ncols = (uint32_t)ne00;
-                g_phase_cam.max_cand = mc < nr ? mc : nr;
+                g_phase_cam.max_cand = nr;
                 bool alloc_ok =
                     cudaMalloc(&g_phase_cam.d_sigs_soa, (size_t)4 * nr * sizeof(uint32_t)) == cudaSuccess &&
                     cudaMalloc(&g_phase_cam.d_norms,    (size_t)nr * sizeof(uint16_t))     == cudaSuccess &&
@@ -1108,9 +1119,10 @@ void ggml_cuda_mul_mat_vec_q(
                     cudaMalloc(&g_phase_cam.d_x_norm,   sizeof(float))                     == cudaSuccess &&
                     cudaMalloc(&g_phase_cam.d_scores,   (size_t)nr * sizeof(float))        == cudaSuccess &&
                     cudaMalloc(&g_phase_cam.d_max_ord,  sizeof(uint32_t))                  == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_hist,     64 * sizeof(uint32_t))             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_min_ord,  sizeof(uint32_t))                  == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_hist,     128 * sizeof(uint32_t))            == cudaSuccess &&
                     cudaMalloc(&g_phase_cam.d_thresh,   sizeof(float))                     == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_cand_ids, (size_t)g_phase_cam.max_cand * sizeof(uint32_t)) == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_cand_ids, (size_t)nr * sizeof(uint32_t))     == cudaSuccess &&
                     cudaMalloc(&g_phase_cam.d_cand_cnt, sizeof(uint32_t))                  == cudaSuccess;
                 if (alloc_ok) {
                     const uint32_t build_gx = (nr + 7u) / 8u;
@@ -1127,14 +1139,14 @@ void ggml_cuda_mul_mat_vec_q(
                 const uint32_t target_k = (nr * phase_cam_pct) / 100u > 128u ? (nr * phase_cam_pct) / 100u : 128u;
                 vmem_q8_to_phase_cam_sm75<<<1, 256, 0, stream>>>(
                     (const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
-                    g_phase_cam.d_max_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
+                    g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
                 vmem_phase_cam_score_sm75<<<gx_256, 256, 0, stream>>>(
                     g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
-                    g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, nr);
+                    g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, nr);
                 vmem_phase_cam_hist_sm75<<<gx_256, 256, 0, stream>>>(
-                    g_phase_cam.d_scores, g_phase_cam.d_max_ord, g_phase_cam.d_x_norm, g_phase_cam.d_hist, nr);
+                    g_phase_cam.d_scores, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, nr);
                 vmem_phase_cam_pick_thresh_sm75<<<1, 1, 0, stream>>>(
-                    g_phase_cam.d_hist, g_phase_cam.d_max_ord, g_phase_cam.d_x_norm, g_phase_cam.d_thresh, target_k);
+                    g_phase_cam.d_hist, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_thresh, target_k);
                 vmem_phase_cam_compact_sm75<<<gx_256, 256, 0, stream>>>(
                     g_phase_cam.d_scores, g_phase_cam.d_thresh, g_phase_cam.d_cand_ids, g_phase_cam.d_cand_cnt,
                     nr, g_phase_cam.max_cand);
