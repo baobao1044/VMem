@@ -148,21 +148,20 @@ mod win32_tray_daemon {
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
         (b << 16) | (g << 8) | r
     }
-    const COL_BG: u32 = rgb(16, 18, 22);
-    const COL_CARD: u32 = rgb(25, 28, 35);
-    const COL_CARD_HOVER: u32 = rgb(40, 45, 56);
-    const COL_BORDER: u32 = rgb(48, 54, 66);
-    const COL_TEXT: u32 = rgb(245, 247, 250);
-    const COL_SUBTEXT: u32 = rgb(156, 165, 182);
+    const COL_BG: u32 = rgb(25, 26, 30);
+    const COL_CARD: u32 = rgb(34, 36, 42);
+    const COL_CARD_HOVER: u32 = rgb(46, 49, 57);
+    const COL_BORDER: u32 = rgb(52, 56, 66);
+    const COL_TEXT: u32 = rgb(243, 244, 246);
+    const COL_SUBTEXT: u32 = rgb(156, 163, 175);
     const COL_TM_BLUE: u32 = rgb(96, 205, 255);
-    const COL_TM_BLUE_FILL: u32 = rgb(23, 52, 82);
-    const COL_TM_GRID: u32 = rgb(38, 42, 52);
-    const COL_CYAN: u32 = rgb(52, 224, 246);
-    const COL_CYAN_DARK: u32 = rgb(19, 66, 82);
-    const COL_GREEN: u32 = rgb(72, 218, 134);
-    const COL_GREEN_BG: u32 = rgb(20, 62, 42);
-    const COL_AMBER: u32 = rgb(246, 188, 68);
-    const COL_TRACK: u32 = rgb(12, 14, 18);
+    const COL_TM_BLUE_FILL: u32 = rgb(28, 53, 71);
+    const COL_TM_GRID: u32 = rgb(42, 46, 54);
+    const COL_CYAN: u32 = rgb(96, 205, 255);
+    const COL_CYAN_DARK: u32 = rgb(28, 53, 71);
+    const COL_GREEN: u32 = rgb(76, 195, 138);
+    const COL_AMBER: u32 = rgb(234, 179, 80);
+    const COL_TRACK: u32 = rgb(22, 23, 27);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -368,6 +367,15 @@ mod win32_tray_daemon {
         ) -> i32;
         fn CreateSolidBrush(color: u32) -> HgdiObj;
         fn CreatePen(i_style: i32, c_width: i32, color: u32) -> HgdiObj;
+        fn RoundRect(
+            hdc: Hdc,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
         fn MoveToEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
         fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
         fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
@@ -694,6 +702,21 @@ mod win32_tray_daemon {
         SelectObject(hdc, old);
     }
 
+    unsafe fn draw_panel(hdc: Hdc, rc: Rect, fill: u32, border: u32, radius: i32) {
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let br = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_br = SelectObject(hdc, br);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+
     unsafe fn draw_button(
         hdc: Hdc,
         ctx: &mut TrayDaemonCtx,
@@ -707,24 +730,24 @@ mod win32_tray_daemon {
         let hov = ctx.hover_idx == Some(idx);
         let bg = if active_fill {
             if hov {
-                accent
+                COL_CARD_HOVER
             } else {
-                COL_GREEN_BG
+                COL_TM_BLUE_FILL
             }
         } else if hov {
             COL_CARD_HOVER
         } else {
-            COL_BG
+            COL_CARD
         };
-        let fg = if active_fill && hov {
-            COL_BG
-        } else if active_fill || hov {
+        let fg = if active_fill || hov { accent } else { COL_TEXT };
+        let brd = if active_fill {
             accent
+        } else if hov {
+            COL_SUBTEXT
         } else {
-            COL_TEXT
+            COL_BORDER
         };
-        fill_rc(hdc, rc, bg);
-        border_rc(hdc, rc, if active_fill || hov { accent } else { COL_BORDER }, 1);
+        draw_panel(hdc, rc, bg, brd, 6);
         text_rc(hdc, ctx.font_bold, fg, rc, DT_CENTER | DT_VCENTER, label);
         ctx.hits.push(HitZone { rc, action });
     }
@@ -867,8 +890,7 @@ mod win32_tray_daemon {
     }
 
     unsafe fn draw_zram_flow_and_composition(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
-        fill_rc(hdc, rc, COL_CARD);
-        border_rc(hdc, rc, COL_CYAN, 1);
+        draw_panel(hdc, rc, COL_CARD, COL_BORDER, 8);
 
         let view = ctx.zram_view.clone();
         let ks = &view.kernel_snap;
@@ -879,7 +901,7 @@ mod win32_tray_daemon {
         text_rc(
             hdc,
             ctx.font_section,
-            COL_CYAN,
+            COL_TEXT,
             Rect {
                 left: rc.left + 14,
                 top: rc.top + 8,
@@ -887,14 +909,14 @@ mod win32_tray_daemon {
                 bottom: rc.top + 28,
             },
             DT_LEFT | DT_VCENTER,
-            "LUỒNG CHUYỂN ĐỔI NGẦM HYPERDIMM V2 (KHÔNG DÙNG ZRAM)",
+            "Trạng thái HyperDIMM v2 (Ring-3)",
         );
 
-        // 1. 3-Step Visual Pipeline Boxes: [App Gốc] -> [HyperDIMM v2] -> [Hệ Thống Nhẹ]
+        // 1. 3-Step Summary Tiles
         let flow_y = rc.top + 34;
         let flow_h = 52;
         let pad_x = 14;
-        let arrow_w = 22;
+        let arrow_w = 18;
         let total_box_w = (rc.right - rc.left) - 2 * pad_x - 2 * arrow_w;
         let box_w = (total_box_w / 3).max(90);
 
@@ -919,24 +941,24 @@ mod win32_tray_daemon {
                 hs.effective_ratio()
             )
         } else {
-            format!("8-Codec • Rút {:.2}G", shift_off_gb)
+            format!("Rút {:.2} GB", shift_off_gb)
         };
 
         let nodes = [
             (
-                COL_TM_BLUE,
-                "1. App Đang Chạy",
-                format!("{:.2} GB Gốc", app_tot_gb),
+                COL_SUBTEXT,
+                "1. Tiến trình gốc",
+                format!("{:.2} GB", app_tot_gb),
             ),
             (
-                COL_CYAN,
+                COL_TM_BLUE,
                 "2. HyperDIMM v2",
                 box2_val,
             ),
             (
                 COL_GREEN,
-                "3. Hệ Thống Nhẹ",
-                format!("-{:.0}% | Trống {:.1}G", app_pct_saved, sys_avail_gb),
+                "3. RAM khả dụng",
+                format!("-{:.0}% | {:.1} GB", app_pct_saved, sys_avail_gb),
             ),
         ];
 
@@ -948,8 +970,7 @@ mod win32_tray_daemon {
                 right: bx + box_w,
                 bottom: flow_y + flow_h,
             };
-            fill_rc(hdc, brc, COL_TRACK);
-            border_rc(hdc, brc, *col, 1);
+            draw_panel(hdc, brc, COL_TRACK, COL_BORDER, 6);
             text_rc(
                 hdc,
                 ctx.font_small,
@@ -982,7 +1003,7 @@ mod win32_tray_daemon {
                     brc.right + 3,
                     brc.right + arrow_w - 3,
                     flow_y + flow_h / 2,
-                    if i == 0 { COL_CYAN } else { COL_GREEN },
+                    COL_BORDER,
                 );
             }
         }
@@ -1034,7 +1055,7 @@ mod win32_tray_daemon {
         let active_gb = active_phys as f64 / 1_073_741_824.0;
         let shifted_gb = shift_off_gb;
         let leg_str = format!(
-            "■ App Nóng: {:.1}G   ■ Đã Chuyển HyperShift: {:.2}G   □ RAM Trống: {:.1}G",
+            "Đang dùng: {:.1} GB   •   HyperShift: {:.2} GB   •   Trống: {:.1} GB",
             active_gb, shifted_gb, sys_avail_gb
         );
         text_rc(
@@ -1058,37 +1079,36 @@ mod win32_tray_daemon {
             right: rc.right - 14,
             bottom: rc.bottom - 10,
         };
-        fill_rc(hdc, eng_rc, COL_TRACK);
-        border_rc(hdc, eng_rc, COL_GREEN, 1);
+        draw_panel(hdc, eng_rc, COL_TRACK, COL_BORDER, 6);
 
         let drv_busy = ctx.driver_busy.load(Ordering::Relaxed);
-        let btn_w = 166;
+        let btn_w = 152;
         let eng_text_r = eng_rc.right - btn_w - 10;
 
         let status_line = if drv_busy {
-            "Đang chạy kiểm chứng đồng hóa tiến trình sống sang HyperDIMM v2...".to_string()
-        } else if !view.last_receipt.is_empty() && view.last_receipt.starts_with("★") {
+            "Đang chạy kiểm chứng HyperShift...".to_string()
+        } else if !view.last_receipt.is_empty() && view.last_receipt.starts_with("PASS") {
             view.last_receipt.clone()
         } else if hs.assimilated_pids > 0 {
             format!(
-                "● HyperShift Active: Đồng hóa {} tt • Tiết kiệm {:.0}M Commit • Dedup {} • 0% ZRAM",
+                "HyperShift: {} tiến trình • Giảm {:.0} MB Commit • {} Dedup",
                 hs.assimilated_pids,
                 hs.total_commit_saved_bytes as f64 / 1_048_576.0,
                 hs.total_auto_dedup_hits
             )
         } else if ks.cumulative_cow_pages_combined > 0 {
             format!(
-                "● HyperShift 64-Stripe • CoW gộp {} trang • 8-Codec Ready • 0% ZRAM",
+                "64-Stripe HyperDIMM • CoW {} trang • 0% ZRAM",
                 ks.cumulative_cow_pages_combined
             )
         } else {
-            "● HyperShift 64-Stripe Active • 8-Codec + Auto-CoW Dedup • 0% ZRAM • 0% SSD".to_string()
+            "64-Stripe HyperDIMM v2 • 0% ZRAM • 0% ghi SSD".to_string()
         };
 
         text_rc(
             hdc,
             ctx.font_small,
-            if drv_busy { COL_AMBER } else { COL_GREEN },
+            if drv_busy { COL_AMBER } else { COL_SUBTEXT },
             Rect {
                 left: eng_rc.left + 10,
                 top: eng_rc.top + 4,
@@ -1109,19 +1129,18 @@ mod win32_tray_daemon {
                 bottom: eng_rc.bottom - 6,
             },
             if drv_busy {
-                "Đang đồng hóa..."
+                "Đang kiểm tra..."
             } else {
-                "⚡ Test Đồng Hóa Sống"
+                "Kiểm chứng sống"
             },
-            COL_CYAN,
-            true,
+            COL_TM_BLUE,
+            false,
             UiAction::RunHyperShiftLiveProof,
         );
     }
 
     unsafe fn draw_app_zram_table(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
-        fill_rc(hdc, rc, COL_CARD);
-        border_rc(hdc, rc, COL_BORDER, 1);
+        draw_panel(hdc, rc, COL_CARD, COL_BORDER, 8);
 
         let view = ctx.zram_view.clone();
         let tot_log_gb = view.total_app_logical_bytes as f64 / 1_073_741_824.0;
@@ -1147,7 +1166,7 @@ mod win32_tray_daemon {
                 bottom: rc.top + 28,
             },
             DT_LEFT | DT_VCENTER,
-            "ỨNG DỤNG ĐANG CHẠY — HYPERSHIFT ÂM THẦM CHUYỂN ĐỔI (KHÔNG DÙNG ZRAM)",
+            "Tiến trình đang chạy (HyperShift Ring-3)",
         );
 
         text_rc(
@@ -1162,7 +1181,7 @@ mod win32_tray_daemon {
             },
             DT_RIGHT | DT_VCENTER,
             &format!(
-                "Gốc: {:.2} GB → RAM thật: {:.2} GB  (-{:.2} GB / -{:.0}%)",
+                "Gốc: {:.2} GB -> Thực tế: {:.2} GB (-{:.2} GB / -{:.0}%)",
                 tot_log_gb, tot_ws_gb, tot_off_gb, tot_pct
             ),
         );
@@ -1201,7 +1220,7 @@ mod win32_tray_daemon {
                 bottom: hdr_y + 18,
             },
             DT_LEFT | DT_VCENTER,
-            "Thanh Trực Quan (Xanh dương: RAM Gốc  •  Ngọc lam: Đã chuyển qua HyperShift)",
+            "Phân bổ bộ nhớ (Xanh: Đang dùng • Lục: HyperShift)",
         );
         text_rc(
             hdc,
@@ -1261,19 +1280,7 @@ mod win32_tray_daemon {
                 right: inner_r,
                 bottom: ry + row_h,
             };
-            fill_rc(hdc, rrc, COL_TRACK);
-            border_rc(
-                hdc,
-                rrc,
-                if app.user_locked {
-                    COL_AMBER
-                } else if app.reduction_pct() >= 20 {
-                    COL_CYAN
-                } else {
-                    COL_BORDER
-                },
-                1,
-            );
+            draw_panel(hdc, rrc, COL_TRACK, COL_BORDER, 5);
 
             // Col 1: App Name (n tt) + Live Status
             let name_lbl = if app.total_pids > 1 {
@@ -1352,7 +1359,7 @@ mod win32_tray_daemon {
                         right: bar_track.right - 1,
                         bottom: bar_track.bottom - 1,
                     },
-                    COL_CYAN,
+                    COL_GREEN,
                 );
             }
             border_rc(hdc, bar_track, COL_BORDER, 1);
@@ -1426,8 +1433,7 @@ mod win32_tray_daemon {
     }
 
     unsafe fn draw_slot2_strip(ctx: &mut TrayDaemonCtx, hdc: Hdc, rc: Rect) {
-        fill_rc(hdc, rc, COL_CARD);
-        border_rc(hdc, rc, COL_BORDER, 1);
+        draw_panel(hdc, rc, COL_CARD, COL_BORDER, 8);
 
         let (busy, busy_lbl, cal_opt, pinned_stats, app_line, bench_line): (
             bool,
@@ -1469,7 +1475,7 @@ mod win32_tray_daemon {
         text_rc(
             hdc,
             ctx.font_bold,
-            COL_CYAN,
+            COL_TEXT,
             Rect {
                 left: rc.left + 16,
                 top: rc.top + 5,
@@ -1478,7 +1484,7 @@ mod win32_tray_daemon {
             },
             DT_LEFT | DT_VCENTER,
             &format!(
-                "THANH RAM LOGIC SLOT-2 (+{}.0 GB Khả Dụng • {} • Kéo-Thả .exe / Thư mục)",
+                "Bộ nhớ mở rộng Slot-2 (+{}.0 GB • {} • Kéo-thả .exe / thư mục)",
                 SLOT2_DEFAULT_LOGICAL_GIB + 8,
                 isa_lbl
             ),
@@ -1486,7 +1492,7 @@ mod win32_tray_daemon {
         text_rc(
             hdc,
             ctx.font_bold,
-            COL_GREEN,
+            COL_TM_BLUE,
             Rect {
                 left: rc.right - 350,
                 top: rc.top + 5,
@@ -1549,7 +1555,7 @@ mod win32_tray_daemon {
                 bottom: by1,
             },
             "+ Chạy .exe (+24G)",
-            COL_GREEN,
+            COL_TM_BLUE,
             true,
             UiAction::LaunchAcceleratedExe,
         );
@@ -1564,8 +1570,8 @@ mod win32_tray_daemon {
                 right: bx + b2_w,
                 bottom: by1,
             },
-            "+ Ghim File RAM",
-            COL_CYAN,
+            "Ghim thư mục",
+            COL_TEXT,
             false,
             UiAction::PinFileToSlot2,
         );
@@ -1582,7 +1588,7 @@ mod win32_tray_daemon {
                     right: bx + rel_w,
                     bottom: by1,
                 },
-                "Bỏ Ghim",
+                "Bỏ ghim",
                 COL_AMBER,
                 false,
                 UiAction::ReleasePinnedSlot2,
@@ -1599,8 +1605,8 @@ mod win32_tray_daemon {
                 right: rc.right - 16,
                 bottom: by1,
             },
-            "⚡ Test 4 GB Logic",
-            COL_TM_BLUE,
+            "Kiểm tra 4 GB",
+            COL_TEXT,
             false,
             UiAction::Run4GbLogicalBench,
         );
@@ -1612,7 +1618,7 @@ mod win32_tray_daemon {
             let tot = self.os_total_bytes as f64 / 1_073_741_824.0;
             let off_gb = self.zram_view.total_zram_offloaded_bytes as f64 / 1_073_741_824.0;
             format!(
-                "VMem v5.4 HyperShift • RAM: {:.1}/{:.1} GB ({}%) • Chuyển đổi: {:.2} GB (0% ZRAM)",
+                "VMem v5.5 • RAM: {:.1}/{:.1} GB ({}%) • HyperShift: {:.2} GB",
                 used, tot, self.os_load_pct, off_gb
             )
         }
@@ -1651,15 +1657,15 @@ mod win32_tray_daemon {
 
                     let hs_pids = eng.hypershift.latest_summary.assimilated_pids;
                     let cow_mb = (combined_pages * 4096) as f64 / 1_048_576.0;
-                    if !eng.view.last_receipt.starts_with("★") {
+                    if !eng.view.last_receipt.starts_with("PASS") {
                         eng.view.last_receipt = if combined_pages > 0 {
                             format!(
-                                "● HyperShift đồng hóa {} tt + rút {} tt ngủ lạnh • CoW gộp {:.1} MB • 0% ZRAM",
+                                "HyperShift: {} tt + rút {} tt ngủ • CoW {:.1} MB • 0% ZRAM",
                                 hs_pids, rec.sleeping_pids_trimmed, cow_mb
                             )
                         } else {
                             format!(
-                                "● HyperShift đồng hóa {} tt + chuyển {} tt ngủ lạnh (Bảo vệ {} tt nóng) • 0% ZRAM",
+                                "HyperShift: {} tt + chuyển {} tt ngủ (Bảo vệ {} tt nóng) • 0% ZRAM",
                                 hs_pids, rec.sleeping_pids_trimmed, rec.hot_pids_protected
                             )
                         };
@@ -1696,7 +1702,7 @@ mod win32_tray_daemon {
                             let cm0 = r.commit_before_bytes as f64 / 1_048_576.0;
                             let cm1 = r.commit_after_bytes as f64 / 1_048_576.0;
                             format!(
-                                "★ PASS PID {}: RAM {:.0}→{:.0}M • Commit {:.0}→{:.0}M (0B ZRAM, {:.1}x CR, {} Dedup)",
+                                "PASS PID {}: RAM {:.0}->{:.0} MB • Commit {:.0}->{:.0} MB ({:.1}x CR, {} Dedup)",
                                 r.target_pid,
                                 ws0,
                                 ws1,
@@ -2221,7 +2227,7 @@ mod win32_tray_daemon {
                 bottom: 40,
             },
             DT_LEFT | DT_VCENTER,
-            "VMem v5.4",
+            "VMem v5.5",
         );
 
         let on_zram = ctx.active_tab == ActiveTab::ZRam;
@@ -2234,8 +2240,8 @@ mod win32_tray_daemon {
                 right: pad + 314,
                 bottom: 38,
             },
-            "1. HyperShift Âm Thầm",
-            if on_zram { COL_CYAN } else { COL_SUBTEXT },
+            "Bộ nhớ (HyperShift)",
+            if on_zram { COL_TM_BLUE } else { COL_SUBTEXT },
             on_zram,
             UiAction::SwitchTab(ActiveTab::ZRam),
         );
@@ -2245,11 +2251,11 @@ mod win32_tray_daemon {
             Rect {
                 left: pad + 322,
                 top: 10,
-                right: pad + 538,
+                right: pad + 510,
                 bottom: 38,
             },
-            "2. Tích Hợp Explorer ⚡ (WinRAR)",
-            if !on_zram { COL_GREEN } else { COL_SUBTEXT },
+            "Tích hợp Explorer",
+            if !on_zram { COL_TM_BLUE } else { COL_SUBTEXT },
             !on_zram,
             UiAction::SwitchTab(ActiveTab::ExplorerShell),
         );
@@ -2265,11 +2271,11 @@ mod win32_tray_daemon {
                 bottom: 38,
             },
             if sweep_busy {
-                "Đang HyperShift..."
+                "Đang xử lý..."
             } else {
-                "⚡ Chuyển Đổi Ngay"
+                "Chuyển đổi ngay"
             },
-            if sweep_busy { COL_AMBER } else { COL_CYAN },
+            if sweep_busy { COL_AMBER } else { COL_TEXT },
             false,
             UiAction::SweepZRamNow,
         );
@@ -2284,11 +2290,11 @@ mod win32_tray_daemon {
                 bottom: 38,
             },
             if active {
-                "● TỰ ĐỘNG: ĐANG BẬT"
+                "Tự động: Bật"
             } else {
-                "○ TỰ ĐỘNG: TẠM DỪNG"
+                "Tự động: Tắt"
             },
-            if active { COL_GREEN } else { COL_SUBTEXT },
+            if active { COL_TM_BLUE } else { COL_SUBTEXT },
             active,
             UiAction::ToggleAutoDaemon,
         );
@@ -2318,8 +2324,7 @@ mod win32_tray_daemon {
             bottom: top_b,
         };
 
-        fill_rc(hdc, c1, COL_CARD);
-        border_rc(hdc, c1, COL_BORDER, 1);
+        draw_panel(hdc, c1, COL_CARD, COL_BORDER, 8);
 
         let used_gb = gib(ctx.os_used_bytes);
         let total_gb = gib(ctx.os_total_bytes);
@@ -2350,7 +2355,7 @@ mod win32_tray_daemon {
                 bottom: c1.top + 24,
             },
             DT_LEFT | DT_VCENTER,
-            "RAM HỆ THỐNG (ĐỒNG BỘ 1:1 TASK MANAGER • XANH: RAM GỐC • NGỌC: HYPERMIMM V2 • 0% ZRAM)",
+            "Bộ nhớ hệ thống (Task Manager 1:1)",
         );
 
         let hero_str = format!("{:.1} / {:.1} GB ({}%)", used_gb, total_gb, ctx.os_load_pct);
@@ -2372,12 +2377,12 @@ mod win32_tray_daemon {
             gib(ctx.zram_view.total_zram_offloaded_bytes + ctx.zram_view.hs_summary.combined_logical_bytes());
         let right_stat = if net_freed >= 20 * 1_048_576 {
             format!(
-                "▼ -{:.2} GB  •  HyperShift: {:.2}G",
+                "Giảm {:.2} GB  •  HyperShift: {:.2} GB",
                 gib(net_freed),
                 hs_migrated_gb
             )
         } else {
-            format!("HyperShift: {:.2}G • Trống: {:.1}G", hs_migrated_gb, avail_gb)
+            format!("HyperShift: {:.2} GB • Trống: {:.1} GB", hs_migrated_gb, avail_gb)
         };
         text_rc(
             hdc,
@@ -2583,18 +2588,12 @@ mod win32_tray_daemon {
             right: w - pad,
             bottom: 192,
         };
-        fill_rc(hdc, top_rc, COL_CARD);
-        border_rc(
-            hdc,
-            top_rc,
-            if st.menu_installed { COL_GREEN } else { COL_CYAN },
-            1,
-        );
+        draw_panel(hdc, top_rc, COL_CARD, COL_BORDER, 8);
 
         text_rc(
             hdc,
             ctx.font_section,
-            if st.menu_installed { COL_GREEN } else { COL_CYAN },
+            COL_TEXT,
             Rect {
                 left: top_rc.left + 16,
                 top: top_rc.top + 10,
@@ -2602,7 +2601,7 @@ mod win32_tray_daemon {
                 bottom: top_rc.top + 32,
             },
             DT_LEFT | DT_VCENTER,
-            "TÍCH HỢP TRỰC TIẾP VÀO WINDOWS EXPLORER GỐC (KIỂU WINRAR / 7-ZIP — 0 ADMIN, 0 TIÊM DLL)",
+            "Tích hợp menu chuột phải Windows Explorer (Ring-3)",
         );
         text_rc(
             hdc,
@@ -2616,9 +2615,9 @@ mod win32_tray_daemon {
             },
             DT_RIGHT | DT_VCENTER,
             if st.menu_installed {
-                "● ĐÃ TÍCH HỢP VÀO EXPLORER"
+                "Đã cài đặt"
             } else {
-                "○ CHƯA CÀI MENU CHUỘT PHẢI"
+                "Chưa cài đặt"
             },
         );
 
@@ -2633,7 +2632,7 @@ mod win32_tray_daemon {
                 bottom: top_rc.top + 58,
             },
             DT_LEFT | DT_VCENTER,
-            "Cách dùng: Nhấn Ctrl+C / Ctrl+X ngay trong Windows Explorer như bình thường → Chuột phải vào nơi cần dán → VMem Turbo → ⚡ Dán Siêu Tốc!",
+            "Cách dùng: Nhấn Ctrl+C / Ctrl+X trong Explorer, sau đó chuột phải -> VMem Turbo -> Dán siêu tốc.",
         );
         text_rc(
             hdc,
@@ -2667,11 +2666,11 @@ mod win32_tray_daemon {
             ctx,
             Rect { left: bx, top: by, right: bx + 244, bottom: bb },
             if st.menu_installed {
-                "↻ Cập Nhật Menu Chuột Phải"
+                "Cập nhật menu chuột phải"
             } else {
-                "+ Cài Menu Chuột Phải Explorer"
+                "Cài menu chuột phải"
             },
-            COL_GREEN,
+            COL_TM_BLUE,
             !st.menu_installed,
             UiAction::InstallExplorerMenu,
         );
@@ -2682,7 +2681,7 @@ mod win32_tray_daemon {
                 hdc,
                 ctx,
                 Rect { left: bx, top: by, right: bx + 150, bottom: bb },
-                "Gỡ Khỏi Explorer",
+                "Gỡ khỏi Explorer",
                 COL_AMBER,
                 false,
                 UiAction::UninstallExplorerMenu,
@@ -2695,11 +2694,11 @@ mod win32_tray_daemon {
             ctx,
             Rect { left: bx, top: by, right: bx + 276, bottom: bb },
             if st.win11_classic_menu {
-                "✓ Win11 Menu Đầy Đủ: ĐANG BẬT (Tắt)"
+                "Menu Win11 đầy đủ: Bật"
             } else {
-                "Bật Menu Đầy Đủ Win11 (Hiện cấp 1)"
+                "Menu Win11 đầy đủ: Tắt"
             },
-            if st.win11_classic_menu { COL_CYAN } else { COL_TM_BLUE },
+            if st.win11_classic_menu { COL_TM_BLUE } else { COL_SUBTEXT },
             st.win11_classic_menu,
             UiAction::ToggleWin11ClassicMenu,
         );
@@ -2709,7 +2708,7 @@ mod win32_tray_daemon {
             hdc,
             ctx,
             Rect { left: bx, top: by, right: (w - pad - 16).min(bx + 186), bottom: bb },
-            "📂 Mở Windows Explorer",
+            "Mở Explorer",
             COL_TEXT,
             false,
             UiAction::OpenWindowsExplorer,
@@ -2722,13 +2721,12 @@ mod win32_tray_daemon {
             right: w - pad,
             bottom: (h - 118).max(460),
         };
-        fill_rc(hdc, mid_rc, COL_CARD);
-        border_rc(hdc, mid_rc, COL_BORDER, 1);
+        draw_panel(hdc, mid_rc, COL_CARD, COL_BORDER, 8);
 
         text_rc(
             hdc,
             ctx.font_section,
-            COL_CYAN,
+            COL_TEXT,
             Rect {
                 left: mid_rc.left + 16,
                 top: mid_rc.top + 10,
@@ -2736,7 +2734,7 @@ mod win32_tray_daemon {
                 bottom: mid_rc.top + 32,
             },
             DT_LEFT | DT_VCENTER,
-            "6 TÁC VỤ TỐC ĐỘ CAO TRONG MENU CHUỘT PHẢI [ VMem Turbo ▶ ]",
+            "6 tác vụ trong menu chuột phải VMem Turbo",
         );
         draw_button(
             hdc,
@@ -2748,9 +2746,9 @@ mod win32_tray_daemon {
                 bottom: mid_rc.top + 36,
             },
             if bench_busy {
-                "Đang đua tốc độ SSD..."
+                "Đang kiểm tra SSD..."
             } else {
-                "🏁 Đua Tốc Độ Ổ Đĩa Thật"
+                "Kiểm tra tốc độ SSD"
             },
             if bench_busy { COL_AMBER } else { COL_TM_BLUE },
             false,
@@ -2759,39 +2757,39 @@ mod win32_tray_daemon {
 
         let rows: [(&str, &str, &str, u32); 6] = [
             (
-                "⚡ Dán Siêu Tốc (từ Ctrl+C / Ctrl+X)",
-                "Đọc thẳng CF_HDROP Clipboard của Explorer • Gom lô theo thư mục + gối đầu 4 MiB + SHChangeNotify",
+                "Dán siêu tốc (Ctrl+C / Ctrl+X)",
+                "Đọc CF_HDROP Clipboard, gom lô theo thư mục, gối đầu 4 MiB và cập nhật SHChangeNotify",
                 "3.2x nhanh hơn Copy gốc",
                 COL_GREEN,
             ),
             (
-                "⚡ Nhân bản O(1) tại đây (0B SSD)",
-                "Tự chọn ReFS Block Clone (O(1) kernel) hoặc NTFS Hardlink • Không ghi byte dữ liệu nào xuống ổ",
-                "6x–100x • Vượt bus SATA",
-                COL_CYAN,
-            ),
-            (
-                "📦 Đóng gói / Mở .vpk (WAF 1.000)",
-                "Gom hàng nghìn tệp nhỏ nén LZ4 đa nhân thành 1 luồng tuần tự (kiểm FNV-1a 64-bit) — trị bệnh lag USB/SATA",
-                "4.3x–50x trên tệp nhỏ",
-                COL_CYAN,
-            ),
-            (
-                "🗜 Nén đĩa Smart WOF (0% phình)",
-                "EntropyGate (AVX2) lọc bỏ file nén sẵn + gọi wof.sys chính chủ Microsoft • Giảm dung lượng vĩnh viễn",
-                "-25% đến -90% ổ C:/D:",
-                COL_GREEN,
-            ),
-            (
-                "🗜 Giải nén đĩa WOF về gốc",
-                "Gọi FSCTL_DELETE_EXTERNAL_BACKING khôi phục tệp/thư mục về định dạng NTFS gốc nguyên bản",
-                "Hoàn tác tức thì 100%",
+                "Nhân bản O(1) tại đây (0 B SSD)",
+                "Tự chọn ReFS Block Clone hoặc NTFS Hardlink, không ghi dữ liệu thừa xuống ổ đĩa",
+                "6x - 100x",
                 COL_TM_BLUE,
             ),
             (
-                "🗑 Xóa Siêu Tốc (NT POSIX Unlink)",
-                "NtSetInformationFile(64) DELETE|POSIX|IGNORE_READONLY song song từ đáy lên • Hộp thoại xác nhận an toàn",
-                "8,500+ tệp/s (trị node_modules)",
+                "Đóng gói / Mở .vpk (WAF 1.000)",
+                "Gom nhiều tệp nhỏ thành một luồng tuần tự nén LZ4 đa nhân kèm kiểm tổng FNV-1a 64-bit",
+                "4.3x - 50x tệp nhỏ",
+                COL_TM_BLUE,
+            ),
+            (
+                "Nén đĩa Smart WOF (0% phình)",
+                "Lọc tệp nén sẵn bằng EntropyGate AVX2 trước khi gọi wof.sys của Windows",
+                "-25% đến -90% dung lượng",
+                COL_GREEN,
+            ),
+            (
+                "Giải nén đĩa WOF về gốc",
+                "Gọi FSCTL_DELETE_EXTERNAL_BACKING khôi phục tệp/thư mục về NTFS nguyên bản",
+                "Hoàn tác 100%",
+                COL_SUBTEXT,
+            ),
+            (
+                "Xóa siêu tốc (NT POSIX Unlink)",
+                "NtSetInformationFile(64) DELETE|POSIX|IGNORE_READONLY song song kèm hộp thoại xác nhận",
+                "8,500+ tệp/s",
                 COL_AMBER,
             ),
         ];
@@ -2806,8 +2804,7 @@ mod win32_tray_daemon {
         for (i, (title, desc, badge, col)) in rows.iter().enumerate() {
             let ry = list_top + (i as i32) * (row_h + row_gap);
             let rrc = Rect { left: il, top: ry, right: ir, bottom: ry + row_h };
-            fill_rc(hdc, rrc, COL_TRACK);
-            border_rc(hdc, rrc, if st.menu_installed { COL_BORDER } else { COL_TM_GRID }, 1);
+            draw_panel(hdc, rrc, COL_TRACK, COL_BORDER, 5);
             text_rc(
                 hdc,
                 ctx.font_bold,
@@ -2841,8 +2838,7 @@ mod win32_tray_daemon {
             right: w - pad,
             bottom: h - 12,
         };
-        fill_rc(hdc, foot_rc, COL_CARD);
-        border_rc(hdc, foot_rc, rec_col, 1);
+        draw_panel(hdc, foot_rc, COL_CARD, COL_BORDER, 8);
 
         text_rc(
             hdc,
@@ -2875,8 +2871,8 @@ mod win32_tray_daemon {
         if menu.is_null() {
             return;
         }
-        let s_open = wide_null("Mở bảng trực quan VMem v5.4 HyperShift");
-        let s_recl = wide_null("⚡ Chuyển đổi sang HyperDIMM v2 ngay (0% ZRAM)");
+        let s_open = wide_null("Mở bảng điều khiển VMem v5.5");
+        let s_recl = wide_null("Chuyển đổi sang HyperDIMM v2 ngay");
         let s_exit = wide_null("Thoát hoàn toàn VMem");
         let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_OPEN, s_open.as_ptr());
         let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_RECLAIM_NOW, s_recl.as_ptr());

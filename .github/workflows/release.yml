@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v5.4.0)"
+        description: "Release tag (e.g. v5.5.0)"
         required: true
-        default: "v5.4.0"
+        default: "v5.5.0"
 
 permissions:
   contents: write
@@ -51,7 +51,7 @@ jobs:
       - name: Build pure-std VMem release binaries & shared libraries (0 external crates)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release -p vmem-dimm -p vmem-gguf -p hyperram-v3 -p flashstream-engine -p hyperram-engine
+        run: cargo build --release -p vmem-dimm -p vmem-ai -p vmem-gguf -p hyperram-v3 -p flashstream-engine -p hyperram-engine
 
       - name: Package & verify release archive (${{ matrix.target }})
         shell: bash
@@ -59,7 +59,7 @@ jobs:
           TAG="${{ steps.tag.outputs.name }}"
           STAGE="vmem-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE/include" "$STAGE/sdk/python"
-          for bin in vmem-dimm vmem-shell vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
+          for bin in vmem-dimm vmem-shell vmem-ai vmem-gguf hyperram-v3 flashstream-engine hyperram-engine; do
             cp "target/release/${bin}${{ matrix.ext }}" "$STAGE/"
           done
           if [ "${{ matrix.target }}" = "x86_64-windows" ]; then
