@@ -951,9 +951,65 @@ fn test_hyperdimm_v2_multimodal_codecs_auto_dedup_3way_dma_and_tier4_flash_spill
     assert!(crate::hypershift::is_denylisted_for_live_attach("valorant.exe"));
     assert!(crate::hypershift::is_denylisted_for_live_attach("system"));
     assert!(crate::hypershift::is_denylisted_for_live_attach("chrome.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("uv.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("uvx.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("colab.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("colab-mcp.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("vmem_dimm-test.exe"));
     assert!(!crate::hypershift::is_denylisted_for_live_attach("python.exe"));
     let mut coord = crate::HyperShiftCoordinator::new();
     let empty_locks = std::collections::HashSet::new();
     let summary = coord.poll_and_assimilate(false, &empty_locks, false);
     assert_eq!(summary.effective_ratio(), 1.0);
+}
+
+#[cfg(windows)]
+#[test]
+fn test_hypershift_vma_transmute_heap_concurrency() {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    const LEN: usize = 2 * 1024 * 1024;
+    let raw = unsafe { VirtualAlloc(core::ptr::null_mut(), LEN, 0x3000, 0x04) } as *mut u8;
+    assert!(!raw.is_null(), "VirtualAlloc 2 MiB must succeed");
+    let slice = unsafe { core::slice::from_raw_parts_mut(raw, LEN) };
+    for (i, b) in slice.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let s = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let mut v = Vec::with_capacity(4096);
+                v.extend(0u64..512);
+                std::hint::black_box(&v);
+            }
+        }));
+    }
+
+    let _ = crate::hypershift::win_hypershift::transmute_existing_process_vmas(0, 0, 8);
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    for off in (0..LEN).step_by(4096) {
+        let expected = ((off.wrapping_mul(31)) ^ (off >> 8)) as u8;
+        assert_eq!(slice[off], expected, "bit-exact mismatch at offset {off}");
+    }
+
+    crate::hypershift::notify_virtual_free_release(raw as usize);
+    unsafe {
+        assert_ne!(VirtualFree(raw as *mut c_void, 0, 0x8000), 0);
+    }
 }

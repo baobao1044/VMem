@@ -827,23 +827,31 @@ pub mod win_hypershift {
         }
     }
 
+    const MAX_PAUSE_THREADS: usize = 256;
+
     struct SuspendedSiblings {
-        handles: Vec<Handle>,
-        stack_addrs: Vec<usize>,
+        handles: [Handle; MAX_PAUSE_THREADS],
+        handle_count: usize,
+        stack_addrs: [usize; MAX_PAUSE_THREADS + 1],
+        stack_count: usize,
+        overflowed: bool,
     }
 
     impl SuspendedSiblings {
         unsafe fn capture_current_process() -> Self {
             let my_pid = GetCurrentProcessId();
             let my_tid = GetCurrentThreadId();
-            let mut handles = Vec::new();
-            let mut stack_addrs = Vec::new();
-            // Record current thread's own stack pointer too
+            let mut handles = [null_mut(); MAX_PAUSE_THREADS];
+            let mut handle_count = 0usize;
+            let mut stack_addrs = [0usize; MAX_PAUSE_THREADS + 1];
+            // Record current thread's own stack pointer without heap allocation
             let local_anchor: u64 = 0;
-            stack_addrs.push((&local_anchor as *const u64) as usize);
+            stack_addrs[0] = (&local_anchor as *const u64) as usize;
+            let mut stack_count = 1usize;
+            let mut overflowed = false;
 
-            // Also protect worker threads inside `SpinParkPool` from being suspended so we can use
-            // single-threaded encoding while siblings are paused (sub-millisecond pause!).
+            // Pause siblings ONLY with stack-local storage (`0` ProcessHeap/CRT locks held while
+            // sibling threads are suspended, preventing SuspendThread heap-lock deadlocks).
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
                 let mut te: ThreadEntry32 = zeroed();
@@ -851,6 +859,10 @@ pub mod win_hypershift {
                 if Thread32First(snap, &mut te) != 0 {
                     loop {
                         if te.th32_owner_process_id == my_pid && te.th32_thread_id != my_tid {
+                            if handle_count >= MAX_PAUSE_THREADS {
+                                overflowed = true;
+                                break;
+                            }
                             let ht = OpenThread(
                                 THREAD_SUSPEND_RESUME
                                     | THREAD_GET_CONTEXT
@@ -863,10 +875,15 @@ pub mod win_hypershift {
                                     let mut ctx: Context64 = zeroed();
                                     // CONTEXT_AMD64 (0x00100000) | CONTEXT_CONTROL (0x01)
                                     ctx.context_flags = 0x0010_0001;
-                                    if GetThreadContext(ht, &mut ctx) != 0 && ctx.rsp != 0 {
-                                        stack_addrs.push(ctx.rsp as usize);
+                                    if GetThreadContext(ht, &mut ctx) != 0
+                                        && ctx.rsp != 0
+                                        && stack_count < stack_addrs.len()
+                                    {
+                                        stack_addrs[stack_count] = ctx.rsp as usize;
+                                        stack_count += 1;
                                     }
-                                    handles.push(ht);
+                                    handles[handle_count] = ht;
+                                    handle_count += 1;
                                 } else {
                                     let _ = CloseHandle(ht);
                                 }
@@ -881,7 +898,10 @@ pub mod win_hypershift {
             }
             Self {
                 handles,
+                handle_count,
                 stack_addrs,
+                stack_count,
+                overflowed,
             }
         }
     }
@@ -889,9 +909,12 @@ pub mod win_hypershift {
     impl Drop for SuspendedSiblings {
         fn drop(&mut self) {
             unsafe {
-                for h in self.handles.drain(..) {
-                    let _ = ResumeThread(h);
-                    let _ = CloseHandle(h);
+                for i in 0..self.handle_count {
+                    let h = self.handles[i];
+                    if !h.is_null() {
+                        let _ = ResumeThread(h);
+                        let _ = CloseHandle(h);
+                    }
                 }
             }
         }
@@ -1017,61 +1040,78 @@ pub mod win_hypershift {
                 continue;
             }
 
-            // Pause sibling threads briefly while snapshotting & decommitting this buffer so no
-            // concurrent user write races between `encode_auto` and `MEM_DECOMMIT`.
-            let paused = unsafe { SuspendedSiblings::capture_current_process() };
-
-            // Re-verify region is still intact and contains NO thread's `RSP` stack pointer!
-            let contains_stack = paused
-                .stack_addrs
-                .iter()
-                .any(|&sp| sp >= base.saturating_sub(65_536) && sp < base + aligned_bytes + 65_536);
-            if contains_stack {
-                drop(paused);
-                continue;
-            }
-            unsafe {
-                let mut mbi: MemoryBasicInformation = zeroed();
-                let got = VirtualQuery(
-                    base as *const c_void,
-                    &mut mbi,
-                    size_of::<MemoryBasicInformation>(),
-                );
-                if got == 0
-                    || (mbi.base_address as usize) != base
-                    || (mbi.allocation_base as usize) != base
-                    || mbi.state != MEM_COMMIT
-                    || mbi.protect != PAGE_READWRITE
-                    || mbi.region_size < aligned_bytes
-                {
-                    drop(paused);
-                    continue;
-                }
-            }
-
-            // Encode granules `1..=payload_granules` directly on the current thread (fast SIMD, zero pool lock!)
-            // while keeping granule `0` (`[base .. base + 64 KiB)`) resident in RAM.
+            // Pre-allocate BTree/Vec slots and hold `overlay_mutex()` BEFORE pausing siblings so
+            // zero heap allocations or mutex acquisitions occur while sibling threads are suspended.
             let mut st = overlay_mutex().lock().unwrap_or_else(|p| p.into_inner());
             if st.regions.contains_key(&base) {
-                drop(st);
-                drop(paused);
+                continue;
+            }
+            let zero_template = Arc::clone(&st.zero_arc);
+            let mut placeholder_grans = Vec::with_capacity(payload_granules);
+            for _ in 0..payload_granules {
+                placeholder_grans.push(ParasiticGranule {
+                    residency: GranuleResidency::HotClean,
+                    clock_ref: false,
+                    backing: Arc::clone(&zero_template),
+                });
+            }
+            st.regions.insert(
+                base,
+                ParasiticRegion {
+                    total_bytes: aligned_bytes,
+                    granules: placeholder_grans,
+                },
+            );
+
+            // Micro-pause siblings ONLY across stack check + VirtualQuery + `VirtualProtect(PAGE_READONLY)`.
+            let mut ro_ok = false;
+            {
+                let paused = unsafe { SuspendedSiblings::capture_current_process() };
+                if !paused.overflowed {
+                    let contains_stack = paused.stack_addrs[..paused.stack_count].iter().any(|&sp| {
+                        sp >= base.saturating_sub(65_536) && sp < base + aligned_bytes + 65_536
+                    });
+                    if !contains_stack {
+                        unsafe {
+                            let mut mbi: MemoryBasicInformation = zeroed();
+                            let got = VirtualQuery(
+                                base as *const c_void,
+                                &mut mbi,
+                                size_of::<MemoryBasicInformation>(),
+                            );
+                            if got > 0
+                                && (mbi.base_address as usize) == base
+                                && (mbi.allocation_base as usize) == base
+                                && mbi.state == MEM_COMMIT
+                                && mbi.protect == PAGE_READWRITE
+                                && mbi.region_size >= aligned_bytes
+                            {
+                                ro_ok = os_protect_ro(
+                                    (base + GRANULE_BYTES) as *mut u8,
+                                    payload_granules * GRANULE_BYTES,
+                                )
+                                .is_ok();
+                            }
+                        }
+                    }
+                }
+            } // All sibling threads resumed BEFORE any encoding, `HashMap`, or `BTree` heap ops.
+
+            if !ro_ok {
+                st.regions.remove(&base);
                 continue;
             }
 
-            let mut grans = Vec::with_capacity(payload_granules);
+            // Encode granules safely while `[base + 64 KiB .. base + aligned_bytes)` is `PAGE_READONLY`
+            // and siblings are running (`overlay_mutex()` serializes any concurrent write-upgrade VEH).
+            let mut encoded_arcs = Vec::with_capacity(payload_granules);
             for k in 0..payload_granules {
                 let g_addr = base + (k + 1) * GRANULE_BYTES;
                 let raw_ref = unsafe { &*(g_addr as *const [u8; GRANULE_BYTES]) };
-                let arc = encode_dedup_locked(&mut st, raw_ref);
-                grans.push(ParasiticGranule {
-                    residency: GranuleResidency::Cold,
-                    clock_ref: false,
-                    backing: arc,
-                });
+                encoded_arcs.push(encode_dedup_locked(&mut st, raw_ref));
             }
 
-            // Decommit all payload granules `[base + 64 KiB .. base + aligned_bytes)` in one NT syscall:
-            // releases BOTH physical RAM AND Windows Commit Charge immediately (`0 B` in ZRAM!).
+            // Decommit all payload granules in one NT syscall: releases BOTH physical RAM and Commit Charge.
             unsafe {
                 os_decommit(
                     (base + GRANULE_BYTES) as *mut u8,
@@ -1079,15 +1119,17 @@ pub mod win_hypershift {
                 );
             }
 
-            st.regions.insert(
-                base,
-                ParasiticRegion {
-                    total_bytes: aligned_bytes,
-                    granules: grans,
-                },
-            );
-            drop(st);
-            drop(paused);
+            if let Some(reg) = st.regions.get_mut(&base) {
+                for (k, arc) in encoded_arcs.into_iter().enumerate() {
+                    if k < reg.granules.len() {
+                        reg.granules[k] = ParasiticGranule {
+                            residency: GranuleResidency::Cold,
+                            clock_ref: false,
+                            backing: arc,
+                        };
+                    }
+                }
+            }
             transmuted_now += 1;
         }
 
@@ -1621,7 +1663,10 @@ pub mod win_hypershift {
 /// Strict safety denylist preventing live DLL attach on OS core services, anti-cheat games,
 /// sandboxed browsers, and the active host IDE.
 pub fn is_denylisted_for_live_attach(exe_lower: &str) -> bool {
-    if crate::smart_reclaim::is_background_service_exe(exe_lower) {
+    if exe_lower.starts_with("vmem-")
+        || exe_lower.starts_with("vmem_")
+        || crate::smart_reclaim::is_background_service_exe(exe_lower)
+    {
         return true;
     }
     matches!(
@@ -1678,6 +1723,14 @@ pub fn is_denylisted_for_live_attach(exe_lower: &str) -> bool {
             | "pwsh.exe"
             | "cmd.exe"
             | "rtk.exe"
+            // Package managers, MCP agent servers & Colab CLI bridges
+            | "uv.exe"
+            | "uvx.exe"
+            | "colab.exe"
+            | "colab-mcp.exe"
+            | "mcp-obsidian.exe"
+            | "mcp-for-blender.exe"
+            | "pip.exe"
             // Anti-cheat & competitive games (zero injection tolerance!)
             | "robloxplayerbeta.exe"
             | "robloxstudio.exe"
