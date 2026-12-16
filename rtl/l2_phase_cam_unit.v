@@ -42,7 +42,8 @@ module l2_phase_cam_unit #(
     reg [15:0]          s1_norm;
     reg [IDX_WIDTH-1:0] s1_idx;
 
-    localparam [7:0] HALF_BITS = (SIG_BITS >> 1) & 8'hFF;
+    localparam [31:0] SIG_BITS_U32 = SIG_BITS;
+    localparam [7:0] HALF_BITS = SIG_BITS_U32[8:1];
     wire [7:0] pos_margin = (popcnt_stage1 > HALF_BITS) ? (popcnt_stage1 - HALF_BITS) : 8'd0;
 
     always @(posedge clk or negedge rst_n) begin

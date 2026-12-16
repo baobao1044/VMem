@@ -43,8 +43,8 @@ module colslab_gate_abort_pe #(
     wire signed [15:0] sig_num = gate_exact_score + 16'sd1024; // g + 4.0 in Q8.8 (4 * 256)
     wire signed [15:0] sig_clamp = (sig_num <= 16'sd0) ? 16'sd0 :
                                    (sig_num >= 16'sd2048) ? 16'sd256 : (sig_num >>> 3);
-    wire signed [31:0] silu_prod = $signed(gate_exact_score) * $signed(sig_clamp);
     /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [31:0] silu_prod = $signed(gate_exact_score) * $signed(sig_clamp);
     wire signed [15:0] silu_q8 = silu_prod[23:8];
 
     wire gate_exact_dead = (gate_exact_score <= gate_abort_thresh) || (silu_q8 == 16'sd0);
