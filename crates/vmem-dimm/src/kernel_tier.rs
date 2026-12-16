@@ -260,6 +260,7 @@ mod win_kernel_nt {
             }
             let mut any_ok = false;
             for priv_name in [
+                "SeDebugPrivilege",
                 "SeProfileSingleProcessPrivilege",
                 "SeIncreaseQuotaPrivilege",
                 "SeSystemEnvironmentPrivilege",

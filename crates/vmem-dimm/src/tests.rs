@@ -580,6 +580,40 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert!(crate::hypershift::is_denylisted_for_live_attach("rustc.exe"));
     assert!(crate::hypershift::is_denylisted_for_live_attach("svchost.exe"));
     assert!(crate::hypershift::is_denylisted_for_live_attach("warp-svc.exe"));
+    assert!(crate::smart_reclaim::is_core_os_exe("msmpeng.exe"));
+    assert!(crate::smart_reclaim::is_core_os_exe("nissrv.exe"));
+    assert!(crate::smart_reclaim::is_core_os_exe("mpdefendercoreservice.exe"));
+
+    #[cfg(windows)]
+    {
+        let cfg = crate::config::HyperDimmUserConfig::default();
+        let mut reclaimer = crate::smart_reclaim::SmartMemoryReclaimer::new(&cfg);
+        let svc_before = reclaimer
+            .app_rows
+            .iter()
+            .find(|r| r.exe_key == "__vmem_win_services__")
+            .cloned();
+        let receipt = reclaimer.sweep_sleeping_subprocesses(true);
+        let svc_after = reclaimer
+            .app_rows
+            .iter()
+            .find(|r| r.exe_key == "__vmem_win_services__")
+            .cloned();
+        if let (Some(b), Some(a)) = (svc_before, svc_after) {
+            eprintln!(
+                "[LIVE SERVICE SWEEP] Services ({} PIDs): {:.1} MB -> {:.1} MB (-{}% | trimmed={} PIDs)",
+                a.total_pids,
+                b.current_ws_bytes as f64 / 1_048_576.0,
+                a.current_ws_bytes as f64 / 1_048_576.0,
+                a.reduction_pct(),
+                receipt.sleeping_pids_trimmed
+            );
+            assert!(
+                a.current_ws_bytes < b.current_ws_bytes || a.reduction_pct() >= 25,
+                "Expected live service working set reduction after SeDebugPrivilege sweep"
+            );
+        }
+    }
     let mut kctl = crate::KernelTierController::new();
     let _ = kctl.flush_modified_and_combine_cow(false, false);
     if cfg!(windows) {

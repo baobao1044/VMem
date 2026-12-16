@@ -2,6 +2,17 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [v5.5.2] — 2026-12-16 (Session-0 Windows Services Compression via `SeDebugPrivilege` & Deep Boot Sweep)
+
+### Fixed & Added
+- **Enabled `SeDebugPrivilege` for Session-0 Service Working-Set Compression ([`crates/vmem-dimm/src/kernel_tier.rs`](crates/vmem-dimm/src/kernel_tier.rs), [`crates/vmem-dimm/src/smart_reclaim.rs`](crates/vmem-dimm/src/smart_reclaim.rs)):**
+  - Added `"SeDebugPrivilege"` to `enable_kernel_memory_privileges()` and self-enabled `SeDebugPrivilege` + `SeIncreaseQuotaPrivilege` inside `SmartMemoryReclaimer::new()` and `sweep_sleeping_subprocesses()` before sampling process handles (`OpenProcess(PROCESS_SET_QUOTA)`), unlocking all non-PPL Session-0 `SYSTEM`/`LOCAL SERVICE`/`NETWORK SERVICE` `svchost.exe` and vendor services (`~1.27+ GiB` previously blocked with `ERROR_ACCESS_DENIED`).
+  - Added `msmpeng.exe`, `nissrv.exe`, and `mpdefendercoreservice.exe` to `is_core_os_exe` to avoid probing Defender PPL processes.
+  - Lowered sweep floors to `1 MiB` (`manual_deep`) / `2 MiB` (auto), raised per-sweep PID budgets to `384` / `192`, initialized startup `idle_since` to `-10s` for already-idle processes, and re-probed `access_denied` handles on deep sweeps.
+- **Deep Boot Sweep, 1-Click UAC Admin Relaunch & Clean Strings ([`crates/vmem-dimm/src/gui.rs`](crates/vmem-dimm/src/gui.rs)):**
+  - Switched startup `TIMER_AUTO_BOOT_ID` sweep to `spawn_zram_sweep(true, true)` and periodic `heartbeat` sweeps to `combine_cow = true`.
+  - Added `UiAction::ElevateToAdmin` (`"Chạy quyền Admin"` button when `!is_elevated_admin`) and cleaned remaining legacy symbols/title strings.
+
 ## [v5.5.1] — 2026-12-16 (Windows Background Service Aggregation & Compiler Attach Guard)
 
 ### Added & Fixed

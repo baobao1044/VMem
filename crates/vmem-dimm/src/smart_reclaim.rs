@@ -143,7 +143,7 @@ fn friendly_name(exe_key: &str) -> String {
 /// Critical OS/session/compositor executables that must never be trimmed or grouped.
 /// Note: `svchost.exe` hosts user/system services that Windows routinely trims when idle;
 /// Protected/System-owned `svchost.exe` PIDs are still skipped cleanly by `can_trim_pid_quota`.
-fn is_core_os_exe(lower: &str) -> bool {
+pub(crate) fn is_core_os_exe(lower: &str) -> bool {
     matches!(
         lower,
         "system"
@@ -162,6 +162,9 @@ fn is_core_os_exe(lower: &str) -> bool {
             | "explorer.exe"
             | "audiodg.exe"
             | "fontdrvhost.exe"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "mpdefendercoreservice.exe"
             | "vmem-dimm.exe"
             | "vmem-dimm"
             | "vmem-shell.exe"
@@ -296,6 +299,87 @@ mod win_os_ops {
         fn K32EmptyWorkingSet(h_process: Handle) -> i32;
     }
 
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct LuidAndAttributes {
+        luid: Luid,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenPrivileges {
+        privilege_count: u32,
+        privileges: [LuidAndAttributes; 1],
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: Handle, access: u32, tok_out: *mut Handle) -> i32;
+        fn LookupPrivilegeValueW(sys: *const u16, name: *const u16, luid: *mut Luid) -> i32;
+        fn AdjustTokenPrivileges(
+            tok: Handle,
+            disable_all: i32,
+            new_state: *const TokenPrivileges,
+            buf_len: u32,
+            prev: *mut TokenPrivileges,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+
+    pub fn enable_trim_privileges() -> bool {
+        unsafe {
+            let mut tok: Handle = core::ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut tok,
+            ) == 0
+            {
+                return false;
+            }
+            let mut any_ok = false;
+            for priv_name in ["SeDebugPrivilege", "SeIncreaseQuotaPrivilege"] {
+                let mut wname: Vec<u16> = priv_name.encode_utf16().collect();
+                wname.push(0);
+                let mut luid = Luid {
+                    low_part: 0,
+                    high_part: 0,
+                };
+                if LookupPrivilegeValueW(core::ptr::null(), wname.as_ptr(), &mut luid) != 0 {
+                    let tp = TokenPrivileges {
+                        privilege_count: 1,
+                        privileges: [LuidAndAttributes {
+                            luid,
+                            attributes: SE_PRIVILEGE_ENABLED,
+                        }],
+                    };
+                    if AdjustTokenPrivileges(
+                        tok,
+                        0,
+                        &tp,
+                        core::mem::size_of::<TokenPrivileges>() as u32,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    ) != 0
+                    {
+                        any_ok = true;
+                    }
+                }
+            }
+            let _ = CloseHandle(tok);
+            any_ok
+        }
+    }
+
     #[inline]
     pub fn current_pid() -> u32 {
         unsafe { GetCurrentProcessId() }
@@ -420,6 +504,9 @@ mod win_os_ops {
     pub fn eco_trim_sleeping_pid(_pid: u32) -> bool {
         false
     }
+    pub fn enable_trim_privileges() -> bool {
+        false
+    }
 }
 
 pub use win_os_ops::trim_own_process_working_set;
@@ -443,6 +530,7 @@ pub struct SmartMemoryReclaimer {
 
 impl SmartMemoryReclaimer {
     pub fn new(cfg: &HyperDimmUserConfig) -> Self {
+        let _ = win_os_ops::enable_trim_privileges();
         let init_used = query_system_ram()
             .map(|r| r.total_phys_bytes.saturating_sub(r.avail_phys_bytes))
             .unwrap_or(0);
@@ -556,8 +644,8 @@ impl SmartMemoryReclaimer {
         }
 
         let mut seen_pids = HashSet::with_capacity(procs.len());
-        // Group: `exe_key -> (total_ws, total_priv_commit, total_pids, trimmable_sleep_pids, denied_sleep_pids, has_fg)`
-        let mut grouped: BTreeMap<String, (u64, u64, usize, usize, usize, bool)> = BTreeMap::new();
+        // Group: `exe_key -> (total_ws, total_priv_commit, total_pids, trimmable_sleep_pids, denied_sleep_pids, denied_ws_bytes, has_fg)`
+        let mut grouped: BTreeMap<String, (u64, u64, usize, usize, usize, u64, bool)> = BTreeMap::new();
         let mut sleeping_bytes_sum = 0u64;
         let mut sleeping_pids_sum = 0usize;
 
@@ -578,7 +666,7 @@ impl SmartMemoryReclaimer {
                 last_sample_at: now,
                 cpu_single_core_pct: 0.0,
                 cpu_ema_pct: 0.0,
-                idle_since: now,
+                idle_since: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
                 last_trimmed_at: None,
                 ws_after_last_trim: p.working_set_bytes,
                 refault_shield_until: None,
@@ -634,28 +722,29 @@ impl SmartMemoryReclaimer {
                 && !locked
                 && !st.access_denied
                 && st.refault_shield_until.is_none()
-                && p.working_set_bytes >= 3 * 1_048_576;
+                && p.working_set_bytes >= 2 * 1_048_576;
 
             if is_sleeping_candidate {
                 sleeping_bytes_sum = sleeping_bytes_sum
-                    .saturating_add(p.working_set_bytes.saturating_sub(2 * 1_048_576));
+                    .saturating_add(p.working_set_bytes.saturating_sub(1_048_576));
                 sleeping_pids_sum += 1;
             }
 
             let g = grouped
                 .entry(key)
-                .or_insert((0, 0, 0, 0, 0, false));
+                .or_insert((0, 0, 0, 0, 0, 0, false));
             g.0 = g.0.saturating_add(p.working_set_bytes);
             g.1 = g.1.saturating_add(p.private_commit_bytes);
             g.2 += 1;
             if !is_hot {
                 if st.access_denied {
                     g.4 += 1;
+                    g.5 = g.5.saturating_add(p.working_set_bytes);
                 } else {
                     g.3 += 1;
                 }
             }
-            g.5 |= p.is_foreground;
+            g.6 |= p.is_foreground;
         }
 
         self.pid_states.retain(|pid, _| seen_pids.contains(pid));
@@ -665,7 +754,7 @@ impl SmartMemoryReclaimer {
         let mut rows = Vec::with_capacity(grouped.len());
         let mut all_logical_sum = 0u64;
         let mut all_ws_sum = 0u64;
-        for (exe_key, (cur_ws, priv_commit, total_pids, sleep_pids, denied_pids, has_fg)) in grouped {
+        for (exe_key, (cur_ws, priv_commit, total_pids, sleep_pids, denied_pids, denied_ws, has_fg)) in grouped {
             // Record initial (or high-water pre-trim) baseline per app so `Trước -> Hiện tại` is 100% genuine!
             let base_entry = self.app_baselines.entry(exe_key.clone()).or_insert(cur_ws);
             if cur_ws > *base_entry {
@@ -696,7 +785,13 @@ impl SmartMemoryReclaimer {
             } else if sleep_pids == 0 && denied_pids > 0 && offloaded_mb < 20.0 {
                 "Sandbox / Hệ thống bảo vệ (0% ZRAM)".to_string()
             } else if exe_key == SERVICES_GROUP_KEY {
-                if offloaded_mb >= 20.0 {
+                if denied_pids > sleep_pids && offloaded_mb < 60.0 {
+                    format!(
+                        "Cần quyền Admin để nén thêm {} service hệ thống ({:.0} MB)",
+                        denied_pids,
+                        denied_ws as f64 / 1_048_576.0
+                    )
+                } else if offloaded_mb >= 20.0 {
                     format!("Đã rút {offloaded_mb:.0} MB từ các service nền rảnh (0% ZRAM)")
                 } else {
                     format!("Đang gom {total_pids} service nền ({sleep_pids} service chờ nén)")
@@ -749,6 +844,7 @@ impl SmartMemoryReclaimer {
     /// Executes a coordinated Stealth ZRAM cold-page sweep across ALL CPU-idle (`< 1.2%` or
     /// sustained low-CPU `< 2.2%` aged background) sub-processes while shielding foreground apps.
     pub fn sweep_sleeping_subprocesses(&mut self, manual_deep: bool) -> SmartSweepReceipt {
+        let _ = win_os_ops::enable_trim_privileges();
         self.refresh_telemetry();
         let now = Instant::now();
         let own_pid = win_os_ops::current_pid();
@@ -757,16 +853,16 @@ impl SmartMemoryReclaimer {
             .unwrap_or(0);
 
         let min_ws_bytes = if manual_deep {
-            2 * 1_048_576
+            1 * 1_048_576
         } else {
-            4 * 1_048_576
+            2 * 1_048_576
         };
         let cooldown = if manual_deep {
             Duration::from_secs(3)
         } else {
             Duration::from_secs(16)
         };
-        let max_pids = if manual_deep { 256usize } else { 96usize };
+        let max_pids = if manual_deep { 384usize } else { 192usize };
 
         let procs = top_ram_processes(PROCESS_SCAN_LIMIT);
         let mut candidates: Vec<(u64, u32)> = Vec::new();
@@ -804,18 +900,30 @@ impl SmartMemoryReclaimer {
             if p.working_set_bytes < min_ws_bytes {
                 continue;
             }
-            if let Some(st) = self.pid_states.get(&p.pid) {
+            let mut skip_pid = false;
+            if let Some(st) = self.pid_states.get_mut(&p.pid) {
                 if st.access_denied {
-                    continue;
-                }
-                if !manual_deep && st.refault_shield_until.is_some() {
-                    continue;
-                }
-                if let Some(prev_t) = st.last_trimmed_at {
-                    if now.duration_since(prev_t) < cooldown {
-                        continue;
+                    if manual_deep {
+                        let still_denied = !win_os_ops::can_trim_pid_quota(p.pid);
+                        st.access_denied = still_denied;
+                        skip_pid = still_denied;
+                    } else {
+                        skip_pid = true;
                     }
                 }
+                if !skip_pid && !manual_deep && st.refault_shield_until.is_some() {
+                    skip_pid = true;
+                }
+                if !skip_pid {
+                    if let Some(prev_t) = st.last_trimmed_at {
+                        if now.duration_since(prev_t) < cooldown {
+                            skip_pid = true;
+                        }
+                    }
+                }
+            }
+            if skip_pid {
+                continue;
             }
             candidates.push((p.working_set_bytes, p.pid));
         }

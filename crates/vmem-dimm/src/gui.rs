@@ -440,6 +440,7 @@ mod win32_tray_daemon {
         SwitchTab(ActiveTab),
         ToggleAutoDaemon,
         SweepZRamNow,
+        ElevateToAdmin,
         RunHyperShiftLiveProof,
         ToggleAppLock(usize),
         LaunchAcceleratedExe,
@@ -521,7 +522,7 @@ mod win32_tray_daemon {
                     "Kéo-thả trực tiếp `.exe` hoặc Thư mục / Tệp lớn vào cửa sổ để chạy qua Slot-2 +24 GB!"
                         .to_string(),
                 last_bench_receipt:
-                    "Sẵn sàng +24.0 GB RAM Logic • Bấm [⚡ Test 4 GB Logic] để đo thực tế"
+                    "Sẵn sàng +24.0 GB RAM Logic • Bấm [Kiểm tra 4 GB] để đo thực tế"
                         .to_string(),
             }
         }
@@ -539,13 +540,13 @@ mod win32_tray_daemon {
             let status = query_explorer_integration_status();
             let (receipt, receipt_accent) = if status.menu_installed {
                 (
-                    "✓ Đã tích hợp vào Windows Explorer gốc! Nhấn chuột phải vào bất kỳ tệp/thư mục nào -> chọn `VMem Turbo`."
+                    "Đã tích hợp vào Windows Explorer gốc. Nhấn chuột phải vào bất kỳ tệp/thư mục nào -> chọn `VMem Turbo`."
                         .to_string(),
                     COL_GREEN,
                 )
             } else {
                 (
-                    "Bấm [+ Cài Menu Chuột Phải Explorer] để gắn `VMem Turbo` thẳng vào Windows Explorer gốc (0 Admin, 0 tiêm DLL)."
+                    "Bấm [Cài menu chuột phải] để gắn `VMem Turbo` thẳng vào Windows Explorer gốc (0 Admin, 0 tiêm DLL)."
                         .to_string(),
                     COL_CYAN,
                 )
@@ -1882,7 +1883,7 @@ mod win32_tray_daemon {
                     let phys_mb = inj.physical_ram_bytes as f64 / 1_048_576.0;
                     let amp = if phys_mb > 0.05 { peak_mb / phys_mb } else { 1.0 };
                     self.live_hook_line = Some(format!(
-                        "● ĐANG TĂNG TỐC `{}` (PID {}) • {:.1} MB Logic -> {:.1} MB RAM ({:.1}x)",
+                        "Đang tăng tốc `{}` (PID {}) • {:.1} MB Logic -> {:.1} MB RAM ({:.1}x)",
                         inj.exe_name(),
                         inj.target_pid,
                         peak_mb,
@@ -1934,7 +1935,7 @@ mod win32_tray_daemon {
                 if due_auto_sweep && (self.ticks % 10 == 0) {
                     self.spawn_zram_sweep(
                         self.governor.config.profile == RuntimeProfile::CapacityPriority,
-                        false,
+                        true,
                     );
                 }
 
@@ -1971,7 +1972,7 @@ mod win32_tray_daemon {
                 }
                 st.bench_busy = true;
                 st.receipt =
-                    "🏁 Đang đua thực tế trên SSD thật (600 tệp + 32 MiB): Windows gốc vs VMem TurboFS..."
+                    "Đang kiểm tra thực tế trên SSD (600 tệp + 32 MiB): Windows gốc vs VMem TurboFS..."
                         .to_string();
                 st.receipt_accent = COL_AMBER;
             }
@@ -1982,7 +1983,7 @@ mod win32_tray_daemon {
                     match res {
                         Ok(b) => {
                             st.receipt = format!(
-                                "🏁 PASS ({} tệp / {:.0} MiB): TurboCopy {:.0} MiB/s ({:.1}x) • Clone O(1): {:.0} MiB/s ({:.1}x) • .vpk: {:.0} MiB/s ({:.1}x, nén {:.0}x) • Xóa: {:.0} tệp/s • WOF: -{:.0}%",
+                                "PASS ({} tệp / {:.0} MiB): TurboCopy {:.0} MiB/s ({:.1}x) • Clone O(1): {:.0} MiB/s ({:.1}x) • .vpk: {:.0} MiB/s ({:.1}x, nén {:.0}x) • Xóa: {:.0} tệp/s • WOF: -{:.0}%",
                                 b.workload_files,
                                 b.workload_mib,
                                 b.turbo_copy_mib_s,
@@ -2027,7 +2028,7 @@ mod win32_tray_daemon {
                             if let Ok(mut st) = self.shell_panel.lock() {
                                 st.status = st_new;
                                 st.receipt =
-                                    "✓ Đã cài menu chuột phải `VMem Turbo` vào Windows Explorer gốc (HKCU, 0 Admin)! Chuột phải tệp/thư mục -> VMem Turbo."
+                                    "Đã cài menu chuột phải `VMem Turbo` vào Windows Explorer gốc (HKCU, 0 Admin)."
                                         .to_string();
                                 st.receipt_accent = COL_GREEN;
                             }
@@ -2048,7 +2049,7 @@ mod win32_tray_daemon {
                             if let Ok(mut st) = self.shell_panel.lock() {
                                 st.status = st_new;
                                 st.receipt =
-                                    "✓ Đã gỡ sạch toàn bộ mục `VMem Turbo` khỏi Windows Explorer gốc (0 dấu vết Registry)."
+                                    "Đã gỡ sạch toàn bộ mục `VMem Turbo` khỏi Windows Explorer gốc."
                                         .to_string();
                                 st.receipt_accent = COL_CYAN;
                             }
@@ -2075,10 +2076,10 @@ mod win32_tray_daemon {
                             if let Ok(mut st) = self.shell_panel.lock() {
                                 st.status = st_new;
                                 st.receipt = if target {
-                                    "✓ Đã bật Menu chuột phải Đầy đủ Win11 & làm mới Explorer — `VMem Turbo` hiện thẳng ngay lần chuột phải đầu tiên!"
+                                    "Đã bật Menu chuột phải Đầy đủ Win11 & làm mới Explorer."
                                         .to_string()
                                 } else {
-                                    "✓ Đã khôi phục Menu chuột phải mặc định Win11 (`VMem Turbo` nằm ở Show more options / Shift+Chuột phải)."
+                                    "Đã khôi phục Menu chuột phải mặc định Win11."
                                         .to_string()
                                 };
                                 st.receipt_accent = COL_GREEN;
@@ -2111,6 +2112,25 @@ mod win32_tray_daemon {
                 }
                 UiAction::SweepZRamNow => {
                     self.spawn_zram_sweep(true, true);
+                }
+                UiAction::ElevateToAdmin => {
+                    if let Ok(exe_path) = std::env::current_exe() {
+                        let op = wide_null("runas");
+                        let exe = wide_null(&exe_path.to_string_lossy());
+                        let res = ShellExecuteW(
+                            self.hwnd,
+                            op.as_ptr(),
+                            exe.as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOW,
+                        );
+                        if (res as usize) > 32 {
+                            tray_update(self.hwnd, NIM_DELETE, null_mut(), "");
+                            let _ = DestroyWindow(self.hwnd);
+                            return;
+                        }
+                    }
                 }
                 UiAction::RunHyperShiftLiveProof => {
                     self.spawn_hypershift_live_proof();
@@ -2259,6 +2279,23 @@ mod win32_tray_daemon {
             !on_zram,
             UiAction::SwitchTab(ActiveTab::ExplorerShell),
         );
+
+        if !ks.is_elevated_admin {
+            draw_button(
+                hdc,
+                ctx,
+                Rect {
+                    left: w - pad - 488,
+                    top: 10,
+                    right: w - pad - 352,
+                    bottom: 38,
+                },
+                "Chạy quyền Admin",
+                COL_AMBER,
+                false,
+                UiAction::ElevateToAdmin,
+            );
+        }
 
         let sweep_busy = ctx.sweep_busy.load(Ordering::Relaxed);
         draw_button(
@@ -2999,7 +3036,7 @@ mod win32_tray_daemon {
                             }
                         });
                         if ctx.governor.config.governor_enabled {
-                            ctx.spawn_zram_sweep(false, true);
+                            ctx.spawn_zram_sweep(true, true);
                         }
                         trim_own_process_working_set();
                         ctx.heartbeat(false, true);
@@ -3102,7 +3139,7 @@ mod win32_tray_daemon {
             let h_inst = GetModuleHandleW(null());
             let cls_name = wide_null("VMemVisualZRamStudioClass");
             let win_title = wide_null(
-                "VMem v5.4 — HyperShift Âm Thầm (Chuyển Đổi Ngầm Sang HyperDIMM v2 • 0% ZRAM) & Tích Hợp Explorer",
+                "VMem v5.5 — Quản lý Bộ nhớ HyperDIMM v2 & Tích hợp Explorer",
             );
             let icon = LoadIconW(null_mut(), IDI_APPLICATION);
 
