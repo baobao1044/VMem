@@ -569,6 +569,17 @@ fn test_control_center_config_profiles_ipc_cruncher_and_arena() {
     assert_eq!(row.logical_ref_bytes(), 3_000 * 1_048_576);
     assert_eq!(row.zram_offloaded_bytes(), 2_100 * 1_048_576);
     assert_eq!(row.reduction_pct(), 70);
+
+    // 8b. Background Windows & vendor services aggregate cleanly into `__vmem_win_services__`
+    assert!(crate::smart_reclaim::is_background_service_exe("svchost.exe"));
+    assert!(crate::smart_reclaim::is_background_service_exe("warp-svc.exe"));
+    assert!(crate::smart_reclaim::is_background_service_exe("net_updater64.exe"));
+    assert!(crate::smart_reclaim::is_background_service_exe("runtimebroker.exe"));
+    assert!(!crate::smart_reclaim::is_background_service_exe("language_server_windows_x64.exe"));
+    assert!(!crate::smart_reclaim::is_background_service_exe("chrome.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("rustc.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("svchost.exe"));
+    assert!(crate::hypershift::is_denylisted_for_live_attach("warp-svc.exe"));
     let mut kctl = crate::KernelTierController::new();
     let _ = kctl.flush_modified_and_combine_cow(false, false);
     if cfg!(windows) {

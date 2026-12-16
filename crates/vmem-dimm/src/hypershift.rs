@@ -1621,10 +1621,14 @@ pub mod win_hypershift {
 /// Strict safety denylist preventing live DLL attach on OS core services, anti-cheat games,
 /// sandboxed browsers, and the active host IDE.
 pub fn is_denylisted_for_live_attach(exe_lower: &str) -> bool {
+    if crate::smart_reclaim::is_background_service_exe(exe_lower) {
+        return true;
+    }
     matches!(
         exe_lower,
         "system"
             | "registry"
+            | "secure system"
             | "memcompression"
             | "memcompression.exe"
             | "smss.exe"
@@ -1649,6 +1653,23 @@ pub fn is_denylisted_for_live_attach(exe_lower: &str) -> bool {
             | "vmem-dimm"
             | "vmem-shell.exe"
             | "vmem-shell"
+            // Compilers, linkers & short-lived build tools (multi-threaded LLVM/MinGW heaps)
+            | "rustc.exe"
+            | "cargo.exe"
+            | "rust-analyzer.exe"
+            | "lld.exe"
+            | "ld.exe"
+            | "gcc.exe"
+            | "g++.exe"
+            | "cc1.exe"
+            | "collect2.exe"
+            | "as.exe"
+            | "ar.exe"
+            | "link.exe"
+            | "cl.exe"
+            | "nvcc.exe"
+            | "ninja.exe"
+            | "cmake.exe"
             // Host IDE & active agent shell protection
             | "antigravity.exe"
             | "language_server_windows_x64.exe"

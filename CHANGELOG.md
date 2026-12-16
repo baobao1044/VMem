@@ -2,6 +2,15 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [v5.5.1] — 2026-12-16 (Windows Background Service Aggregation & Compiler Attach Guard)
+
+### Added & Fixed
+- **Windows & Vendor Background Service Aggregation & Sweep ([`crates/vmem-dimm/src/smart_reclaim.rs`](crates/vmem-dimm/src/smart_reclaim.rs)):**
+  - Unblocked user/service-session `svchost.exe`, `spoolsv.exe`, `sihost.exe`, and `ctfmon.exe` from `is_core_os_exe` (while keeping kernel/compositor/audio processes `csrss.exe`, `lsass.exe`, `dwm.exe`, `audiodg.exe`, `services.exe`, `wininit.exe`, `smss.exe`, `Memory Compression` strictly protected, and skipping PPL/System PIDs gracefully via `can_trim_pid_quota`).
+  - Added `is_background_service_exe` + `group_key_for_exe` aggregating `svchost.exe`, Windows host/broker/indexer helpers (`RuntimeBroker`, `SearchIndexer`, `WUDFHost`, `backgroundTaskHost`, `dllhost`, etc.), and vendor service/updater daemons into the **`Dịch vụ Windows & Nền`** row (`__vmem_win_services__`), raising scan limit to `512` processes, lowering idle sweep floor to `4 MiB` (`2 MiB` manual deep), and raising per-sweep PID budget to `96` (`256` manual deep).
+- **`HyperShift` Compiler/Service Attach Denylist ([`crates/vmem-dimm/src/hypershift.rs`](crates/vmem-dimm/src/hypershift.rs)):**
+  - Added `rustc.exe`, `cargo.exe`, `lld.exe`, `ld.exe`, `gcc.exe`, `g++.exe`, `link.exe`, `cl.exe`, `nvcc.exe`, and `is_background_service_exe` to `is_denylisted_for_live_attach` so `HyperShift` never injects `vmem_dimm.dll` into compilers/linkers or background services (which remain managed strictly via zero-injection OS working-set trimming).
+
 ## [v5.5.0] — 2026-12-15 (`VMem ApexAI` Lossless `1M` / `TW-DF11`, Turing `SM75+` `v6` `>105 tok/s` T4 Accelerator & Linux Atomic `mremap` Demand-Paging)
 
 ### Added

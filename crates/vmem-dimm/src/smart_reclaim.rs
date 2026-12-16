@@ -101,8 +101,12 @@ struct PidTrackState {
     access_denied: bool,
 }
 
+const SERVICES_GROUP_KEY: &str = "__vmem_win_services__";
+const PROCESS_SCAN_LIMIT: usize = 512;
+
 fn friendly_name(exe_key: &str) -> String {
     match exe_key {
+        SERVICES_GROUP_KEY => "Dịch vụ Windows & Nền".to_string(),
         "chrome.exe" => "Google Chrome".to_string(),
         "msedge.exe" => "Microsoft Edge".to_string(),
         "msedgewebview2.exe" => "Edge WebView2 (Nền)".to_string(),
@@ -136,11 +140,15 @@ fn friendly_name(exe_key: &str) -> String {
     }
 }
 
+/// Critical OS/session/compositor executables that must never be trimmed or grouped.
+/// Note: `svchost.exe` hosts user/system services that Windows routinely trims when idle;
+/// Protected/System-owned `svchost.exe` PIDs are still skipped cleanly by `can_trim_pid_quota`.
 fn is_core_os_exe(lower: &str) -> bool {
     matches!(
         lower,
         "system"
             | "registry"
+            | "secure system"
             | "memcompression"
             | "memcompression.exe"
             | "smss.exe"
@@ -150,17 +158,88 @@ fn is_core_os_exe(lower: &str) -> bool {
             | "lsass.exe"
             | "winlogon.exe"
             | "dwm.exe"
-            | "svchost.exe"
             | "taskmgr.exe"
             | "explorer.exe"
             | "audiodg.exe"
-            | "spoolsv.exe"
             | "fontdrvhost.exe"
-            | "sihost.exe"
-            | "ctfmon.exe"
             | "vmem-dimm.exe"
             | "vmem-dimm"
+            | "vmem-shell.exe"
+            | "vmem-shell"
     )
+}
+
+pub(crate) fn is_background_service_exe(lower: &str) -> bool {
+    if lower.starts_with("language_server") || lower.starts_with("vmem-") {
+        return false;
+    }
+    if matches!(
+        lower,
+        "svchost.exe"
+            | "wudfhost.exe"
+            | "searchindexer.exe"
+            | "searchhost.exe"
+            | "searchprotocolhost.exe"
+            | "searchfilterhost.exe"
+            | "runtimebroker.exe"
+            | "backgroundtaskhost.exe"
+            | "dllhost.exe"
+            | "wmiprvse.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "spoolsv.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "shellhost.exe"
+            | "aggregatorhost.exe"
+            | "securityhealthservice.exe"
+            | "smartscreen.exe"
+            | "tiworker.exe"
+            | "trustedinstaller.exe"
+            | "wuauclt.exe"
+            | "usoclient.exe"
+            | "compattelrunner.exe"
+            | "dashost.exe"
+            | "taskhostw.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+            | "applicationframehost.exe"
+            | "lockapp.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "phoneexperiencehost.exe"
+            | "crossdeviceresume.exe"
+            | "onedrive.exe"
+            | "onedrive.sync.service.exe"
+            | "officeclicktorun.exe"
+            | "amdrsserv.exe"
+            | "amdow.exe"
+            | "amdrssrcext.exe"
+            | "nvcontainer.exe"
+            | "rtk.exe"
+    ) {
+        return true;
+    }
+    let stem = lower.strip_suffix(".exe").unwrap_or(lower);
+    stem.ends_with("svc")
+        || stem.ends_with("service")
+        || stem.ends_with("services")
+        || stem.ends_with("daemon")
+        || stem.ends_with("updater")
+        || stem.ends_with("updater64")
+        || stem.ends_with("helper")
+        || stem.ends_with("agent")
+        || stem.ends_with("broker")
+        || stem.ends_with("telemetry")
+        || stem.ends_with("srv")
+        || stem.ends_with("crashhandler")
+        || stem.ends_with("crashreporter")
+        || stem.contains("_svc")
+        || stem.contains("-svc")
+        || stem.contains("service")
+        || stem.contains("updater")
+        || stem.starts_with("igfx")
 }
 
 #[cfg(windows)]
@@ -406,10 +485,10 @@ impl SmartMemoryReclaimer {
             self.locked_apps.insert(key.clone());
             cfg.app_policies
                 .insert(key.clone(), AppMemoryPolicy::Excluded);
-            // Restore normal memory priority for all PIDs of this newly protected app!
-            let procs = top_ram_processes(256);
+            // Restore normal memory priority for all PIDs matching this app or service group!
+            let procs = top_ram_processes(PROCESS_SCAN_LIMIT);
             for p in procs {
-                if Self::normalize_exe_key(&p.name) == key {
+                if Self::group_key_for_exe(&Self::normalize_exe_key(&p.name)) == key {
                     let _ = win_os_ops::set_pid_memory_priority(
                         p.pid,
                         win_os_ops::MEMORY_PRIORITY_NORMAL,
@@ -425,11 +504,24 @@ impl SmartMemoryReclaimer {
         let mut k = raw_name.trim().to_ascii_lowercase();
         if k == "steamwebhelper.exe" {
             k = "steam.exe".to_string();
-        } else if !k.ends_with(".exe") && k != "system" && k != "registry" && k != "memcompression"
+        } else if !k.ends_with(".exe")
+            && k != "system"
+            && k != "registry"
+            && k != "memcompression"
+            && k != "secure system"
         {
             k.push_str(".exe");
         }
         k
+    }
+
+    #[inline]
+    pub(crate) fn group_key_for_exe(exe_key: &str) -> String {
+        if is_background_service_exe(exe_key) {
+            SERVICES_GROUP_KEY.to_string()
+        } else {
+            exe_key.to_string()
+        }
     }
 
     #[inline]
@@ -450,7 +542,7 @@ impl SmartMemoryReclaimer {
     ) {
         let now = Instant::now();
         let own_pid = win_os_ops::current_pid();
-        let procs = top_ram_processes(256);
+        let procs = top_ram_processes(PROCESS_SCAN_LIMIT);
 
         if let Ok(ram) = query_system_ram() {
             let cur_used = ram.total_phys_bytes.saturating_sub(ram.avail_phys_bytes);
@@ -473,10 +565,11 @@ impl SmartMemoryReclaimer {
             if p.pid == 0 || p.pid == own_pid {
                 continue;
             }
-            let key = Self::normalize_exe_key(&p.name);
-            if is_core_os_exe(&key) {
+            let exe_key = Self::normalize_exe_key(&p.name);
+            if is_core_os_exe(&exe_key) {
                 continue;
             }
+            let key = Self::group_key_for_exe(&exe_key);
             seen_pids.insert(p.pid);
 
             let cpu_ticks = win_os_ops::query_pid_cpu_100ns(p.pid).unwrap_or(0);
@@ -541,11 +634,11 @@ impl SmartMemoryReclaimer {
                 && !locked
                 && !st.access_denied
                 && st.refault_shield_until.is_none()
-                && p.working_set_bytes >= 6 * 1_048_576;
+                && p.working_set_bytes >= 3 * 1_048_576;
 
             if is_sleeping_candidate {
-                sleeping_bytes_sum =
-                    sleeping_bytes_sum.saturating_add(p.working_set_bytes.saturating_sub(4 * 1_048_576));
+                sleeping_bytes_sum = sleeping_bytes_sum
+                    .saturating_add(p.working_set_bytes.saturating_sub(2 * 1_048_576));
                 sleeping_pids_sum += 1;
             }
 
@@ -592,16 +685,22 @@ impl SmartMemoryReclaimer {
             {
                 if mig_log >= 1_048_576 {
                     format!(
-                        "● HyperDIMM v2 đồng hóa {} tt ({:.0}->{:.0} MB • 8-Codec, 0% ZRAM)",
+                        "HyperDIMM v2 đồng hóa {} tt ({:.0}->{:.0} MB • 0% ZRAM)",
                         hs_pids,
                         mig_log as f64 / 1_048_576.0,
                         mig_phys as f64 / 1_048_576.0
                     )
                 } else {
-                    format!("● HyperDIMM v2 đã đồng hóa trực tiếp ({hs_pids} tt • 0% ZRAM)")
+                    format!("HyperDIMM v2 đã đồng hóa ({hs_pids} tt • 0% ZRAM)")
                 }
             } else if sleep_pids == 0 && denied_pids > 0 && offloaded_mb < 20.0 {
-                "Sandbox / Anti-Cheat bảo vệ (0% tiêm DLL • 0% ZRAM)".to_string()
+                "Sandbox / Hệ thống bảo vệ (0% ZRAM)".to_string()
+            } else if exe_key == SERVICES_GROUP_KEY {
+                if offloaded_mb >= 20.0 {
+                    format!("Đã rút {offloaded_mb:.0} MB từ các service nền rảnh (0% ZRAM)")
+                } else {
+                    format!("Đang gom {total_pids} service nền ({sleep_pids} service chờ nén)")
+                }
             } else if has_fg && total_pids > 1 && sleep_pids > 0 {
                 if offloaded_mb >= 20.0 {
                     format!("Bảo vệ chính • HyperShift đã rút {sleep_pids} tt ngủ lạnh")
@@ -658,18 +757,18 @@ impl SmartMemoryReclaimer {
             .unwrap_or(0);
 
         let min_ws_bytes = if manual_deep {
-            6 * 1_048_576
+            2 * 1_048_576
         } else {
-            10 * 1_048_576
+            4 * 1_048_576
         };
         let cooldown = if manual_deep {
             Duration::from_secs(3)
         } else {
             Duration::from_secs(16)
         };
-        let max_pids = if manual_deep { 112usize } else { 40usize };
+        let max_pids = if manual_deep { 256usize } else { 96usize };
 
-        let procs = top_ram_processes(256);
+        let procs = top_ram_processes(PROCESS_SCAN_LIMIT);
         let mut candidates: Vec<(u64, u32)> = Vec::new();
         let mut hot_protected = 0usize;
 
@@ -677,8 +776,12 @@ impl SmartMemoryReclaimer {
             if p.pid == 0 || p.pid == own_pid {
                 continue;
             }
-            let key = Self::normalize_exe_key(&p.name);
-            if is_core_os_exe(&key) || self.locked_apps.contains(&key) {
+            let exe_key = Self::normalize_exe_key(&p.name);
+            let group_key = Self::group_key_for_exe(&exe_key);
+            if is_core_os_exe(&exe_key)
+                || self.locked_apps.contains(&exe_key)
+                || self.locked_apps.contains(&group_key)
+            {
                 continue;
             }
             let (cpu_pct, cpu_ema, idle_secs) = self
@@ -732,7 +835,7 @@ impl SmartMemoryReclaimer {
             }
         }
 
-        let post_procs = top_ram_processes(256);
+        let post_procs = top_ram_processes(PROCESS_SCAN_LIMIT);
         for p in &post_procs {
             if let Some(st) = self.pid_states.get_mut(&p.pid) {
                 if st.last_trimmed_at == Some(now) {
