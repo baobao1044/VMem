@@ -2,6 +2,19 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [Unreleased] — 2026-12-16 (`Resonant-ColSlab` `v7` + CMOS RTL & `HyperShift` Deadlock Fix)
+
+### Added & Verified
+- **`Resonant-ColSlab` (`crates/vmem-ai/src/resonant_colslab.rs`, `rtl/`, `crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu` v7, [`scripts/run_colab_resonant_v7.sh`](scripts/run_colab_resonant_v7.sh)):**
+  - Added L2-resident `128`-bit `FWHT` Sign `Phase-CAM` (`XOR+POPCNT`) and `ColSlabDeltaFfn` (`2`-bit MSB Cauchy-Schwarz Gate-Abort + `128 B` Column-Slab `DeltaWave`) across `CUDA-PTX-sm75`, OpenCL `1.2`, and CPU AVX2 (`bench-resonant` & `bench-resonant-real` on real `Qwen4-35B-A3B` `output.weight` `248320x2048`: `16.3530 -> 0.8555 ms` = **`19.12x`**, **`336.71 GB/s`**, **`Top5=100.0%`**, `OpenCL ColSlab` **`1.43x`**, `cos=0.988766`).
+  - Added synthesizable CMOS Verilog RTL ([`rtl/l2_phase_cam_unit.v`](rtl/l2_phase_cam_unit.v), [`rtl/colslab_gate_abort_pe.v`](rtl/colslab_gate_abort_pe.v), [`rtl/resonant_colslab_top.v`](rtl/resonant_colslab_top.v), [`rtl/tb_resonant_colslab.cpp`](rtl/tb_resonant_colslab.cpp)) verified clean with **`Verilator 5.020 -Wall`** (`0` warnings: `cam_pruned=96.88%`, `ffn_burst_reduction=9.60x`) and **`Yosys 0.33 cmos2`** (`11,660` std cells, `0` memories).
+  - Extended `vmem_sm75_iq_smem.cu` to **`v7`** (`0 bytes` stack/spill across all compiled kernels, `<= 64` regs): added `VMEM_GATE_ABORT=1` (`tau=0.025`) + `VMEM_DOWN_ZERO_SKIP=1` (lossless default: **`+18.1% pp8`** at `1590 MHz P0`, `100%` character-exact greedy `llama-server` parity vs Stock, **`60.43 pred / 122.52 prompt tok/s`** with external `mtp-Q4_K`) and opt-in GPU `128`-bit L2 `Phase-CAM` (`d_min_ord` + `128`-bin histogram across exact `[gmin, gmax]`, `max_cand = nrows`; `phase_cam_pct = 15` coherent default, cutting `output.weight` `1,356.5 -> 153.98 us/tok` = **`8.81x`** under `nsys` and lifting `-lm dio` `1590 MHz P0` `llama-bench` to `166.86 pp8 / 60.13 tg64` @ `10%` and `156.59 pp8 / 57.23 tg64` @ `15%`).
+  - Appended Section 6 Colab T4 verification & parity findings to [`docs/VMEM_APEXAI_SM75_ARCHITECTURE.md`](docs/VMEM_APEXAI_SM75_ARCHITECTURE.md) and updated `README.md`, `PAPER.md`, `PAPER_VI.md`, and `Codebase.md`.
+
+### Fixed
+- **Prevented `SuspendThread` + `ProcessHeap` Deadlock & Expanded MCP/Colab Denylist ([`crates/vmem-dimm/src/hypershift.rs`](crates/vmem-dimm/src/hypershift.rs), [`crates/vmem-dimm/src/tests.rs`](crates/vmem-dimm/src/tests.rs)):**
+  - Replaced heap-allocating `Vec`s in `SuspendedSiblings` with stack arrays (`MAX_PAUSE_THREADS = 256`), pre-allocated `BTreeMap`/`Vec` placeholder slots and locked `overlay_mutex()` before pausing threads so micro-pauses perform only `VirtualQuery`/`VirtualProtect`, added `uv.exe`/`uvx.exe`/`colab.exe`/`colab-mcp.exe`/`mcp-obsidian.exe`/`mcp-for-blender.exe`/`pip.exe` and `vmem-`/`vmem_` to `is_denylisted_for_live_attach` (keeping `python.exe` allowed), and added `test_hypershift_vma_transmute_heap_concurrency`.
+
 ## [v5.5.2] — 2026-12-16 (Session-0 Windows Services Compression via `SeDebugPrivilege` & Deep Boot Sweep)
 
 ### Fixed & Added
