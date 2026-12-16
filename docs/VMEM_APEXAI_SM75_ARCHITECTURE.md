@@ -223,3 +223,29 @@ Runtime environment overrides supported by `libvmem_sm75_iq_smem.so`:
    - `v5.1` single-CTA `m <= 8` coalescing (`cap_x = 11`): created `595 us` hot-expert 2-pass stragglers; fixed by `VMEM_GROUP_MAX = 3` (`rank % 3 == 0`) + `eff_cap >= 16`.
    - `v6.1` extending `vmem_q_b1_sy_persist` to narrow `512`-row `Q5_K`/`Q8_0`: regressed `3.3–8.1 tok/s` vs `v6` because stock split-K wins narrow matrices.
 5. **`H-B&B` Exact `1M` Attention Worst-Case Bound:** `H-B&B`'s `99.93%` page skip (`63.94x` speedup) relies on natural attention sparsity (peaked softmax mass / needle retrieval). Under an adversarial uniform-logit distribution where all `1,048,576` keys produce identical inner products with `q`, `H-B&B` gracefully visits every page (`0%` skipped) and preserves `100%` mathematical exactness at `~1.0x` full-scan cost.
+
+
+---
+
+## 6. Resonant-ColSlab (`v7` + RTL + `128`-Bit L2 Phase-CAM) Colab T4 Verification
+
+Hardware and runtime verification on Google Colab `NVIDIA Tesla T4` (`sm_75`), `Verilator 5.020`, `Yosys 0.33`, and `llama.cpp b13267` (`fe1563f`, CUDA `13.0.88`) using `unsloth/Qwen4-35B-A3B-GGUF` (`56.38B` params, `UD-IQ1_M`, `20.80 GiB`), orchestrated by [`scripts/run_colab_resonant_v7.sh`](../scripts/run_colab_resonant_v7.sh):
+
+### 6.1 Synthesizable RTL (`rtl/`) & Standalone Kernels (`crates/vmem-ai`)
+- **RTL Simulation (`Verilator 5.020 -Wall`, `0` warnings / `0` errors):** `rtl/resonant_colslab_top.v`, `rtl/l2_phase_cam_unit.v`, `rtl/colslab_gate_abort_pe.v`, and `rtl/tb_resonant_colslab.cpp` passed with:
+  `VERILATOR_RTL_PASS cam_scanned=4096 cam_hits_rtl=128 expected_hits=128 cam_pruned=96.88% | pe_total=1024 msb2_aborted=896 gate_aborted=0 delta_aborted=960 down_issued=64 ffn_burst_reduction=9.60x`.
+- **Standard-Cell Synthesis (`Yosys 0.33`, `synth -top resonant_colslab_top; abc -g cmos2; opt_clean; stat`):** `0` memories, `11,660` logic cells (`344 $_DFFE_PN0P_`, `47 $_DFF_PN0_`, `4,620 $_NAND_`, `4,867 $_NOR_`, `1,782 $_NOT_`).
+- **`vmem-ai` Test Suite (`cargo test -p vmem-ai --release -- --test-threads=1`):** `8 passed; 0 failed` (`4.57s`).
+- **Standalone Phase-CAM + ColSlab Benchmarks (Tesla T4):**
+  - `bench-resonant --vocab 65536 --dim 1024 --ffn 2048 --bits 128 --topk-pct 4`: `CUDA-PTX-sm75` Phase-CAM `2.9445 -> 0.1411 ms` (**`20.87x`**, **`271.26 GB/s`**, `Screen=0.0163 ms`, `Top-1=true`, `Top-5=40.0%`); `OpenCL-1.2` `19.19x` (`132.06 GB/s`, `Top-5=60.0%`); `CPU FWHT+POPCNT` `15.71x` (`5.97 GB/s`); `OpenCL ColSlab` `0.4805 -> 0.2543 ms` (`1.89x`, `GateAbort=75.1%`, `DownSkip=79.5%`, `Bus=1.57x`, `cos=0.999713`).
+  - `bench-resonant-real Qwen4-35B-A3B-UD-IQ1_M` (`output.weight 248320x2048`, `--bits 128 --topk-pct 5`): `CUDA-PTX-sm75` `16.3530 -> 0.8555 ms` (**`19.12x`**, **`336.71 GB/s`**, **`Top1=true`**, **`Top5=100.0%`**, `12,416` candidates); `OpenCL-1.2` `30.0909 -> 1.8083 ms` (`16.64x`, `159.30 GB/s`, `Top5=100.0%`); `CPU FWHT+POPCNT` `1600.8089 -> 132.9501 ms` (`12.04x`, `Top5=100.0%`); `OpenCL ColSlab` `0.1363 -> 0.0952 ms` (`1.43x`, `GateAbort=35.7%`, `DownSkip=96.5%`, `Bus=1.41x`, `cos=0.988766`).
+
+### 6.2 Live `vmem_sm75_iq_smem.cu` `v7` Profiling, Clocks & Greedy Parity (`Qwen4-35B-A3B-UD-IQ1_M`)
+- **Compiler & Register Discipline (`nvcc -O3 -arch=sm_75 --ptxas-options=-v`):** `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` across every compiled kernel (`<= 64` registers on MoE kernels, `55` on `vmem_q4k_b1_sy_persist`, `9..62` on Phase-CAM kernels).
+- **`nsys --cuda-graph-trace=node` (`-p 0 -n 16`, `17` tokens, `165` `cudaGraphLaunch` calls):** Exact-bounds `128`-bin `[gmin, gmax]` `128`-bit L2 Phase-CAM reduced `vmem_q4k_b1_sy_persist` from `101.71 ms` to `78.65 ms` (`1,356.5 us/tok` saved on `output.weight`); all `6` Phase-CAM runtime kernels totaled `153.98 us/tok` (**`8.81x` speedup on `output.weight`**).
+- **End-to-End `llama-bench` (`-lm dio -lzm on -ngl 99 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 8 -n 64`):**
+  - *Controlled interleaved `1590 MHz P0`*: Stock `pp8=116.46 / 129.97`, `tg64=52.17 / 52.84`; `v6` `pp8=134.86 / 133.77`, `tg64=56.11 / 54.41`; lossless default **`v7-GA`** (`VMEM_GATE_ABORT=1 VMEM_GATE_TAU=0.025 VMEM_DOWN_ZERO_SKIP=1 VMEM_PHASE_CAM=0`) **`pp8=140.02 / 151.12` (`+18.1%` vs Stock)**, `tg64=54.89 / 54.82`; opt-in `v7 + Phase-CAM` hit `pp8=166.86±18.58 / tg64=60.13±0.32` at `10%`, `pp8=156.59±19.09 / tg64=57.23±0.25` at `15%`, and `pp8=147.25±5.87 / tg64=60.15±0.03` at `5%`.
+  - *Variance note:* Under unboosted idle/585 MHz clocks or DirectIO Engram jitter (e.g. cold `-r 1` `-n 32` post-edit smoke), throughput drops to `56.60 pp8 / 39.06 tg32` (`v7` default) and `56.02 pp8 / 39.01 tg32` (`v7 + Phase-CAM 15%`), while `-lm mmap -lzm on` thrashes `20.8 GiB` in `12 GiB` Colab RAM (`40.37` Stock -> `41.59` `v7-GA` -> `43.30` `v7-CAM15`).
+- **Greedy Parity & External `mtp-Q4_K` (`llama-server`, `--temp 0 -n 128`, `-lm dio -lzm on`):**
+  - Built-in `draft-mtp --spec-draft-n-max 6 --spec-draft-p-min 0.55`: **`v7-GA` (`VMEM_PHASE_CAM=0`) matched Stock character-for-character across all 3 prompts** (`Warmup-Python`, `Warm-Coding`, `Warm-Math`). Under `128`-bit `Phase-CAM`, `5%` degenerated (`"WHY WHY"`) on real hidden states whereas **`15%` stayed coherent** (`prompt_tok/s=112.16` vs `63.81`, exact Rust match, slight variation + `88/191` vs `97/130` draft accept on Python/Math), so `enable_phase_cam` defaults to `false` (lossless) and `phase_cam_pct` defaults to `15` when `VMEM_PHASE_CAM=1` is opted in.
+  - External `-md mtp-Qwen4-35B-A3B-Q4_K.gguf` (`--spec-draft-n-max 3 --spec-draft-p-min 0.55`, throttled `585 MHz P0`, `32.8–33.0 W`): `v6` scored `45.13 / 51.16 / 60.05 pred_tok/s` (`20.93 / 69.05 / 99.66 prompt_tok/s`, `89/96`, `89/99`, `89/94` draft acc) vs `v7-GA` **`55.29 / 60.43 / 56.65 pred_tok/s`** (**`30.13 / 122.52 / 99.63 prompt_tok/s`**, `87/99`, `89/98`, `88/95` draft acc).

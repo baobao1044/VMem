@@ -1049,7 +1049,7 @@ void ggml_cuda_mul_mat_vec_q(
     static uint32_t max_grid_x = 64;
     static uint32_t nwarps = 8;
     static bool enable_phase_cam = false;
-    static uint32_t phase_cam_pct = 5;
+    static uint32_t phase_cam_pct = 15; // 15% keeps 128-bit L2 Phase-CAM coherent when VMEM_PHASE_CAM=1; 5% can degenerate
     static bool gate_abort_on = true;
     static float gate_abort_tau = 0.025f;
     static bool down_zero_skip = true;

@@ -3,7 +3,7 @@
 # End-to-End Colab / Linux CUDA Verification for VMem Resonant-ColSlab (`v7` + RTL + `vmem-ai`):
 #   1. Verilator (-Wall) cycle-accurate RTL simulation + Yosys standard-cell silicon synthesis
 #   2. Pure-Rust `vmem-ai` tests + CUDA `sm_75` PTX `bench-resonant` & `bench-resonant-real` on Qwen4-35B-A3B
-#   3. Zero-spill `nvcc --ptxas-options=-v` build of `vmem_sm75_iq_smem.cu` (`v7`) + `-mmp 0` `llama-bench` (`v6` vs `v7`)
+#   3. Zero-spill `nvcc --ptxas-options=-v` build of `vmem_sm75_iq_smem.cu` (`v7`) + `-lm dio -lzm on` `llama-bench` (`v6` vs `v7`)
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-/content/VMem}"
@@ -40,17 +40,17 @@ g++ -shared -o /tmp/libvmem_sm75_v7.so /tmp/vmem_sm75_v7.o \
 
 if [ -f "$MODEL_GGUF" ] && [ -x "$LLAMA_BIN/llama-bench" ]; then
   export LD_LIBRARY_PATH="$LLAMA_BIN:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
-  echo "=== [4/4] Real Qwen4-35B-A3B End-to-End llama-bench (-mmp 0 prevents 12.7 GiB OOM!) ==="
+  echo "=== [4/4] Real Qwen4-35B-A3B End-to-End llama-bench (-lm dio -lzm on prevents 12 GiB host OOM) ==="
   echo "--- Baseline v6 behavior (Gate-Abort=0, Phase-CAM=0) ---"
   VMEM_GATE_ABORT=0 VMEM_DOWN_ZERO_SKIP=0 VMEM_PHASE_CAM=0 \
     LD_PRELOAD=/tmp/libvmem_sm75_v7.so "$LLAMA_BIN/llama-bench" \
-    -m "$MODEL_GGUF" -mmp 0 -ngl 99 -ncmoe 11 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 6,8 -n 32 -r 2
+    -m "$MODEL_GGUF" -lm dio -lzm on -ngl 99 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 8 -n 64 -r 2
   echo "--- Resonant-ColSlab v7 (Gate-Abort=1 + DownZeroSkip=1) ---"
   VMEM_GATE_ABORT=1 VMEM_GATE_TAU=0.025 VMEM_DOWN_ZERO_SKIP=1 VMEM_PHASE_CAM=0 \
     LD_PRELOAD=/tmp/libvmem_sm75_v7.so "$LLAMA_BIN/llama-bench" \
-    -m "$MODEL_GGUF" -mmp 0 -ngl 99 -ncmoe 11 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 6,8 -n 32 -r 2
-  echo "--- Resonant-ColSlab v7 (+ L2 Phase-CAM=1 5%) ---"
-  VMEM_GATE_ABORT=1 VMEM_GATE_TAU=0.025 VMEM_DOWN_ZERO_SKIP=1 VMEM_PHASE_CAM=1 VMEM_CAM_PCT=5 \
+    -m "$MODEL_GGUF" -lm dio -lzm on -ngl 99 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 8 -n 64 -r 2
+  echo "--- Resonant-ColSlab v7 (+ L2 Phase-CAM=1 15%) ---"
+  VMEM_GATE_ABORT=1 VMEM_GATE_TAU=0.025 VMEM_DOWN_ZERO_SKIP=1 VMEM_PHASE_CAM=1 VMEM_CAM_PCT=15 \
     LD_PRELOAD=/tmp/libvmem_sm75_v7.so "$LLAMA_BIN/llama-bench" \
-    -m "$MODEL_GGUF" -mmp 0 -ngl 99 -ncmoe 11 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 6,8 -n 32 -r 2
+    -m "$MODEL_GGUF" -lm dio -lzm on -ngl 99 -ot per_layer_token_embd=CPU -fa 1 -ctk q4_0 -ctv q4_0 -p 8 -n 64 -r 2
 fi
