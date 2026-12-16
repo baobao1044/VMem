@@ -7,8 +7,9 @@ use std::path::Path;
 use std::process;
 
 use vmem_ai::{
-    bench_real_frontier_checkpoint, inspect_and_prepare_real_gguf, run_1m_exact_attention_benchmark,
-    run_exact_tree_spec_benchmark, run_out_of_vram_pingpong_benchmark, run_tw_df11_benchmark,
+    bench_real_frontier_checkpoint, bench_resonant_on_real_gguf, inspect_and_prepare_real_gguf,
+    run_1m_exact_attention_benchmark, run_exact_tree_spec_benchmark,
+    run_out_of_vram_pingpong_benchmark, run_resonant_colslab_benchmark, run_tw_df11_benchmark,
 };
 
 fn arg_usize(args: &[String], flag: &str, default: usize) -> usize {
@@ -26,6 +27,8 @@ fn print_usage() {
     eprintln!("  vmem-ai bench-twdf11 [--rows 2048] [--cols 4096] [--batches 1,8,16]");
     eprintln!("  vmem-ai bench-stream [--layers 16] [--rows 1024] [--cols 4096] [--batch 8]");
     eprintln!("  vmem-ai bench-tree [--steps 48] [--nodes 16]");
+    eprintln!("  vmem-ai bench-resonant [--vocab 65536] [--dim 1024] [--ffn 4096] [--bits 128] [--topk-pct 4]");
+    eprintln!("  vmem-ai bench-resonant-real <checkpoint.gguf> [--bits 128] [--topk-pct 4]");
     eprintln!("  vmem-ai bench-all");
     eprintln!("  vmem-ai inspect-gguf <first_shard.gguf>");
     eprintln!("  vmem-ai bench-real <checkpoint.gguf_or_safetensors>");
@@ -197,6 +200,93 @@ fn main() {
         "bench-twdf11" => run_tw_cmd(&args),
         "bench-stream" => run_stream_cmd(&args),
         "bench-tree" => run_tree_cmd(&args),
+        "bench-resonant" => {
+            let vocab = arg_usize(&args, "--vocab", 65536);
+            let dim = arg_usize(&args, "--dim", 1024);
+            let ffn = arg_usize(&args, "--ffn", 4096);
+            let bits = arg_usize(&args, "--bits", 128);
+            let topk_pct = arg_usize(&args, "--topk-pct", 4) as f64;
+            match run_resonant_colslab_benchmark(vocab, dim, ffn, bits, topk_pct) {
+                Ok(rep) => {
+                    println!("========================================================================================");
+                    println!("  VMEM RESONANT-COLSLAB — L2 PHASE-CAM [{vocab}x{dim}, {bits}-bit] + COLSLAB [{ffn}x{dim}]");
+                    println!("========================================================================================");
+                    println!("| Device | Backend | L2 CAM | Dense (ms) | Screen (ms) | Sparse (ms) | Total (ms) | Speedup | Log BW | Cands | Top-1 | Top-5 Recall |");
+                    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|");
+                    for r in &rep.cam_rows {
+                        println!(
+                            "| {} | {} | {:.2} MiB | {:.4} | {:.4} | {:.4} | {:.4} | {:.2}x | {:.2} GB/s | {} | {} | {:.1}% |",
+                            r.device_name,
+                            r.backend,
+                            r.l2_index_mib,
+                            r.dense_ms,
+                            r.cam_screen_ms,
+                            r.cam_sparse_ms,
+                            r.cam_total_ms,
+                            r.speedup_vs_dense,
+                            r.logical_bw_gbps,
+                            r.candidates_evaluated,
+                            r.top1_exact_match,
+                            r.top5_recall * 100.0
+                        );
+                    }
+                    println!("\n| Device | ColSlab Mode | MSB2 Abort | Gate Abort | Down Skip | ms | Speedup | Bus Reduction | Cosine |");
+                    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+                    for r in &rep.colslab_rows {
+                        println!(
+                            "| {} | {} | {:.1}% | {:.1}% | {:.1}% | {:.4} | {:.2}x | {:.2}x | {:.6} |",
+                            r.device_name,
+                            r.mode_name,
+                            r.msb2_abort_pct,
+                            r.gate_abort_pct,
+                            r.down_skip_pct,
+                            r.kernel_ms,
+                            r.speedup_vs_dense,
+                            r.bus_reduction_x,
+                            r.cosine_vs_dense
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bench-resonant failed: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "bench-resonant-real" => {
+            let Some(p) = args.get(2) else {
+                eprintln!("Usage: vmem-ai bench-resonant-real <checkpoint.gguf> [--bits 128] [--topk-pct 4]");
+                process::exit(2);
+            };
+            let bits = arg_usize(&args, "--bits", 128);
+            let topk_pct = arg_usize(&args, "--topk-pct", 4) as f64;
+            match bench_resonant_on_real_gguf(Path::new(p), bits, topk_pct) {
+                Ok(rep) => {
+                    println!("========================================================================================");
+                    println!(
+                        "  VMEM RESONANT-COLSLAB REAL GGUF AUDIT (`{}` [{}, {}x{}])",
+                        rep.lm_head_name, rep.gguf_path, rep.lm_head_rows, rep.lm_head_cols
+                    );
+                    println!("========================================================================================");
+                    for r in &rep.lm_head_cam_results {
+                        println!(
+                            "  [{} | {}] CAM={:.2} MiB ({}-bit) | Dense={:.4} ms -> CAM+Sparse={:.4} ms ({:.2}x, {:.2} GB/s) | Top1={} Top5={:.1}% ({} cands)",
+                            r.device_name, r.backend, r.l2_index_mib, r.sig_bits, r.dense_ms, r.cam_total_ms, r.speedup_vs_dense, r.logical_bw_gbps, r.top1_exact_match, r.top5_recall * 100.0, r.candidates_evaluated
+                        );
+                    }
+                    for r in &rep.ffn_bench_results {
+                        println!(
+                            "  [{} | {}] ms={:.4} ({:.2}x) | MSB2={:.1}% GateAbort={:.1}% DownSkip={:.1}% Bus={:.2}x cos={:.6}",
+                            r.device_name, r.mode_name, r.kernel_ms, r.speedup_vs_dense, r.msb2_abort_pct, r.gate_abort_pct, r.down_skip_pct, r.bus_reduction_x, r.cosine_vs_dense
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bench-resonant-real failed: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         "bench-all" => {
             run_1m_cmd(&args);
             run_tw_cmd(&args);

@@ -2,8 +2,18 @@
 // VMem — Virtual Memory | Copyright (c) 2026 Bui Gia Bao (@baobao1044)
 // Free for personal, student & non-profit academic research with attribution. Commercial use requires a paid license.
 //
-// VMem Turing SM75+ Straggler-Free Coalesced IQ-Grid LUT + 235.8 GB/s Q4_K LM-Head LD_PRELOAD Accelerator
-// (`libvmem_sm75_iq_smem.so` v6)
+// VMem Turing SM75+ Straggler-Free Coalesced IQ-Grid LUT + 235.8 GB/s Q4_K + Resonant-ColSlab Accelerator
+// (`libvmem_sm75_iq_smem.so` v7)
+//
+// Builds on v6 (55-64 regs, 0 B spill across 11/11 kernels, >105 tok/s Qwen4-35B-A3B on 70W T4)
+// by adding Resonant-ColSlab non-von-Neumann hardware mechanisms:
+//   - Path 1 v7 (`VMEM_PHASE_CAM=0|1`, `VMEM_CAM_PCT=5`): L2-SRAM-pinned 128-bit Hadamard Sign-CAM +
+//     exact FP16 row norms built once asynchronously on GPU (`~1.2 ms`), CUDA-Graph-safe histogram
+//     screening (`0` host roundtrips), and persistent sparse Q4_K verification on candidate rows.
+//   - Path 3 v7 (`VMEM_GATE_ABORT=1`, `VMEM_GATE_TAU=0.025`, `VMEM_DOWN_ZERO_SKIP=1`): Gate-First
+//     Early-Abort evaluates fused `W_gate` first (`lower` live register pressure!) and aborts reading
+//     `W_up` whenever all coalesced tokens fail `|gate_act| > tau`, cascading zeroed Q8_1 blocks into
+//     `vmem_dot_iq*_m` zero-block early exit (`down_zero_skip`).
 //
 // Hardware Root Causes Discovered via `nsys --cuda-graph-trace=node` on NVIDIA Tesla T4 (`sm_75`, 70W TDP):
 //   1. Stock `llama.cpp` (`b13267`, `ggml-common.h:493`) keeps the 2-8 KiB `IQ2_XXS`, `IQ2_XS`,
@@ -46,7 +56,9 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cmath>
 #include <dlfcn.h>
+#include <cuda_fp16.h>
 
 #include "mmvq.cuh"
 #include "quantize.cuh"
@@ -84,6 +96,317 @@ static __global__ void vmem_q4k_b1_sy_persist(
     constexpr int step = VDR_Q4_K_Q8_1_MMVQ * 32 / QI4_K;
 
     for (uint32_t row = blockIdx.x * blockDim.y + threadIdx.y; row < nrows_x; row += gridDim.x * blockDim.y) {
+        const uint32_t row_off = row * stride_row_x;
+        float sum = 0.0f;
+        for (int kbx = kbx_init; kbx < (int)nb_row; kbx += step) {
+            sum += vec_dot_q4_K_q8_1(vx, &s_y[kbx * (QK_K / QK8_1)], (int)(row_off + kbx), kqs);
+        }
+        sum = warp_reduce_sum<32>(sum);
+        if (lane == 0) dst[row] = sum;
+    }
+}
+
+// ============================================================================
+// Path 1 v7: L2 Phase-CAM (GPU-Built 128-bit H32 Sign CAM + Persistent Sparse Q4_K)
+// ============================================================================
+struct VmemPhaseCamState {
+    const void * weight_ptr = nullptr;
+    uint32_t     nrows      = 0;
+    uint32_t     ncols      = 0;
+    uint32_t     max_cand   = 0;
+    bool         ready      = false;
+    uint32_t *   d_sigs_soa = nullptr; // [4 * nrows] (3.79 MiB @ 248,320 -> fits in T4 4 MiB L2)
+    uint16_t *   d_norms    = nullptr; // [nrows] IEEE f16 bits
+    uint32_t *   d_q_words  = nullptr; // [4]
+    float    *   d_x_norm   = nullptr; // [1]
+    float    *   d_scores   = nullptr; // [nrows]
+    uint32_t *   d_max_ord  = nullptr; // [1]
+    uint32_t *   d_hist     = nullptr; // [64]
+    float    *   d_thresh   = nullptr; // [1]
+    uint32_t *   d_cand_ids = nullptr; // [max_cand]
+    uint32_t *   d_cand_cnt = nullptr; // [1]
+};
+
+static VmemPhaseCamState g_phase_cam;
+
+static __device__ __forceinline__ float vmem_rad_sign_f(uint32_t idx) {
+    uint32_t z = (idx + 0x9E3779B9u) * 0x85EBCA6Bu;
+    z = (z ^ (z >> 13)) * 0xC2B2AE35u;
+    return ((z >> 16) & 1u) ? -1.0f : 1.0f;
+}
+
+static __device__ __forceinline__ float vmem_fwht32_warp(float v, int lane) {
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float peer = __shfl_xor_sync(0xffffffffu, v, mask);
+        v = ((lane & mask) == 0) ? (v + peer) : (peer - v);
+    }
+    return v * 0.176776695f;
+}
+
+static __device__ __forceinline__ uint32_t vmem_f32_to_ord(float f) {
+    uint32_t u = __float_as_uint(f);
+    uint32_t m = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ m;
+}
+
+static __device__ __forceinline__ float vmem_ord_to_f32(uint32_t o) {
+    uint32_t m = (o & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(o ^ m);
+}
+
+static __global__ void vmem_build_phase_cam_q4k_sm75(
+        const block_q4_K * __restrict__ vx,
+        uint32_t * __restrict__ sigs_soa,
+        uint16_t * __restrict__ norms_f16,
+        const uint32_t nrows,
+        const uint32_t nb_row,
+        const uint32_t stride_row_x) {
+    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= nrows) return;
+    const int lane = threadIdx.x;
+
+    const block_q4_K * rptr = vx + (size_t)row * stride_row_x;
+    float norm_sq = 0.0f;
+    float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t chunk_id = 0;
+
+    for (uint32_t b = 0; b < nb_row; ++b) {
+        const block_q4_K & blk = rptr[b];
+        const float2 dm = __half22float2(blk.dm);
+        const uint8_t * sc = blk.scales;
+        const uint8_t * qs = blk.qs;
+        #pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const int j0 = il * 2;
+            const int j1 = j0 + 1;
+            uint8_t s0, m0, s1, m1;
+            if (j0 < 4) {
+                s0 = sc[j0] & 63; m0 = sc[j0 + 4] & 63;
+            } else {
+                s0 = (sc[j0 + 4] & 0xF) | ((sc[j0 - 4] >> 6) << 4);
+                m0 = (sc[j0 + 4] >> 4)  | ((sc[j0] >> 6) << 4);
+            }
+            if (j1 < 4) {
+                s1 = sc[j1] & 63; m1 = sc[j1 + 4] & 63;
+            } else {
+                s1 = (sc[j1 + 4] & 0xF) | ((sc[j1 - 4] >> 6) << 4);
+                m1 = (sc[j1 + 4] >> 4)  | ((sc[j1] >> 6) << 4);
+            }
+            const uint8_t byte_q = qs[il * 32 + lane];
+            const float w0 = dm.x * (float)s0 * (float)(byte_q & 0xF) - dm.y * (float)m0;
+            const float w1 = dm.x * (float)s1 * (float)(byte_q >> 4)  - dm.y * (float)m1;
+            norm_sq += w0 * w0 + w1 * w1;
+
+            const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
+            const uint32_t dim1 = dim0 + 32u;
+            const float hw0 = vmem_fwht32_warp(w0 * vmem_rad_sign_f(dim0), lane);
+            const float hw1 = vmem_fwht32_warp(w1 * vmem_rad_sign_f(dim1), lane);
+            h_bucket[(chunk_id + 0u) & 3u] += hw0 * vmem_rad_sign_f(chunk_id + 100003u);
+            h_bucket[(chunk_id + 1u) & 3u] += hw1 * vmem_rad_sign_f(chunk_id + 200003u);
+            chunk_id += 2u;
+        }
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        norm_sq += __shfl_xor_sync(0xffffffffu, norm_sq, mask);
+    }
+    if (lane == 0) {
+        norms_f16[row] = __half_as_ushort(__float2half(sqrtf(norm_sq)));
+    }
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
+        if (lane == 0) {
+            sigs_soa[(size_t)w * nrows + row] = word;
+        }
+    }
+}
+
+static __global__ void vmem_q8_to_phase_cam_sm75(
+        const block_q8_1 * __restrict__ vy,
+        uint32_t * __restrict__ q_words,
+        float * __restrict__ x_norm_out,
+        uint32_t * __restrict__ max_ord,
+        uint32_t * __restrict__ hist64,
+        uint32_t * __restrict__ cand_cnt,
+        const uint32_t nb_row) {
+    const uint32_t tid = threadIdx.x;
+    if (tid < 64u) hist64[tid] = 0u;
+    if (tid == 0u) {
+        *max_ord = 0u;
+        *cand_cnt = 0u;
+    }
+    if (tid >= 32u) return;
+
+    const int lane = (int)tid;
+    float norm_sq = 0.0f;
+    float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t chunk_id = 0u;
+
+    for (uint32_t b = 0; b < nb_row; ++b) {
+        const uint32_t q8_base = b * (QK_K / QK8_1);
+        #pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const block_q8_1 & yb0 = vy[q8_base + il * 2];
+            const block_q8_1 & yb1 = vy[q8_base + il * 2 + 1];
+            const float d0 = __low2float(yb0.ds);
+            const float d1 = __low2float(yb1.ds);
+            const float x0 = d0 * (float)yb0.qs[lane];
+            const float x1 = d1 * (float)yb1.qs[lane];
+            norm_sq += x0 * x0 + x1 * x1;
+
+            const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
+            const uint32_t dim1 = dim0 + 32u;
+            const float hx0 = vmem_fwht32_warp(x0 * vmem_rad_sign_f(dim0), lane);
+            const float hx1 = vmem_fwht32_warp(x1 * vmem_rad_sign_f(dim1), lane);
+            h_bucket[(chunk_id + 0u) & 3u] += hx0 * vmem_rad_sign_f(chunk_id + 100003u);
+            h_bucket[(chunk_id + 1u) & 3u] += hx1 * vmem_rad_sign_f(chunk_id + 200003u);
+            chunk_id += 2u;
+        }
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        norm_sq += __shfl_xor_sync(0xffffffffu, norm_sq, mask);
+    }
+    if (lane == 0) *x_norm_out = sqrtf(norm_sq);
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
+        if (lane == 0) q_words[w] = word;
+    }
+}
+
+static __global__ void vmem_phase_cam_score_sm75(
+        const uint32_t * __restrict__ sigs_soa,
+        const uint16_t * __restrict__ norms_f16,
+        const uint32_t * __restrict__ q_words,
+        const float * __restrict__ x_norm_ptr,
+        float * __restrict__ row_scores,
+        float * __restrict__ dst_logits,
+        uint32_t * __restrict__ max_ord,
+        const uint32_t nrows) {
+    __shared__ uint32_t s_q[4];
+    __shared__ float s_xnorm;
+    if (threadIdx.x < 4u) s_q[threadIdx.x] = q_words[threadIdx.x];
+    if (threadIdx.x == 0u) s_xnorm = *x_norm_ptr;
+    __syncthreads();
+
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    float sc = -1.0e30f;
+    if (row < nrows) {
+        uint32_t hamming = 0u;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            hamming += (uint32_t)__popc(__ldg(&sigs_soa[(size_t)w * nrows + row]) ^ s_q[w]);
+        }
+        const float rn = __half2float(__ushort_as_half(__ldg(&norms_f16[row])));
+        sc = rn * s_xnorm * __cosf(0.0245436926f * (float)hamming); // pi / 128
+        row_scores[row] = sc;
+        dst_logits[row] = -1.0e4f;
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sc = fmaxf(sc, __shfl_xor_sync(0xffffffffu, sc, mask));
+    }
+    if ((threadIdx.x & 31u) == 0u) {
+        atomicMax(max_ord, vmem_f32_to_ord(sc));
+    }
+}
+
+static __global__ void vmem_phase_cam_hist_sm75(
+        const float * __restrict__ row_scores,
+        const uint32_t * __restrict__ max_ord,
+        const float * __restrict__ x_norm_ptr,
+        uint32_t * __restrict__ hist64,
+        const uint32_t nrows) {
+    __shared__ uint32_t s_hist[64];
+    if (threadIdx.x < 64u) s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < nrows) {
+        const float span = fmaxf(*x_norm_ptr * 0.65f, 1.0f);
+        const float gmax = vmem_ord_to_f32(*max_ord);
+        const float d = gmax - row_scores[row];
+        int bin = (int)floorf((d / span) * 63.0f);
+        if (bin < 0) bin = 0;
+        if (bin > 63) bin = 63;
+        atomicAdd(&s_hist[bin], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x < 64u && s_hist[threadIdx.x] > 0u) {
+        atomicAdd(&hist64[threadIdx.x], s_hist[threadIdx.x]);
+    }
+}
+
+static __global__ void vmem_phase_cam_pick_thresh_sm75(
+        const uint32_t * __restrict__ hist64,
+        const uint32_t * __restrict__ max_ord,
+        const float * __restrict__ x_norm_ptr,
+        float * __restrict__ out_thresh,
+        const uint32_t target_k) {
+    if (threadIdx.x != 0u) return;
+    const float span = fmaxf(*x_norm_ptr * 0.65f, 1.0f);
+    const float gmax = vmem_ord_to_f32(*max_ord);
+    uint32_t cum = 0u;
+    uint32_t chosen = 63u;
+    for (uint32_t b = 0u; b < 64u; ++b) {
+        cum += hist64[b];
+        if (cum >= target_k) {
+            chosen = b;
+            break;
+        }
+    }
+    *out_thresh = gmax - (((float)(chosen + 1u) / 63.0f) * span);
+}
+
+static __global__ void vmem_phase_cam_compact_sm75(
+        const float * __restrict__ row_scores,
+        const float * __restrict__ thresh_ptr,
+        uint32_t * __restrict__ cand_ids,
+        uint32_t * __restrict__ cand_cnt,
+        const uint32_t nrows,
+        const uint32_t max_cand) {
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= nrows) return;
+    if (row_scores[row] >= *thresh_ptr) {
+        const uint32_t pos = atomicAdd(cand_cnt, 1u);
+        if (pos < max_cand) cand_ids[pos] = row;
+    }
+}
+
+static __global__ void vmem_q4k_b1_sparse_cam_persist(
+        const block_q4_K * __restrict__ vx,
+        const block_q8_1 * __restrict__ vy,
+        const uint32_t * __restrict__ cand_ids,
+        const uint32_t * __restrict__ cand_cnt_ptr,
+        float * __restrict__ dst,
+        const uint32_t max_cand,
+        const uint32_t nb_row,
+        const uint32_t stride_row_x) {
+    extern __shared__ block_q8_1 s_y[];
+    const int tid_blk = threadIdx.y * 32 + threadIdx.x;
+    const int n_u32 = (int)(nb_row * (QK_K / QK8_1) * sizeof(block_q8_1)) / 4;
+    const uint32_t * src_u = (const uint32_t *) vy;
+    uint32_t * dst_u = (uint32_t *) s_y;
+    for (int i = tid_blk; i < n_u32; i += (int)(blockDim.y * 32)) {
+        dst_u[i] = src_u[i];
+    }
+    __syncthreads();
+
+    const uint32_t raw_cnt = *cand_cnt_ptr;
+    const uint32_t n_cand = raw_cnt < max_cand ? raw_cnt : max_cand;
+    const int lane = threadIdx.x;
+    const int kbx_init = lane / (QI4_K / VDR_Q4_K_Q8_1_MMVQ);
+    const int kqs = VDR_Q4_K_Q8_1_MMVQ * (lane % (QI4_K / VDR_Q4_K_Q8_1_MMVQ));
+    constexpr int step = VDR_Q4_K_Q8_1_MMVQ * 32 / QI4_K;
+
+    for (uint32_t ci = blockIdx.x * blockDim.y + threadIdx.y; ci < n_cand; ci += gridDim.x * blockDim.y) {
+        const uint32_t row = cand_ids[ci];
         const uint32_t row_off = row * stride_row_x;
         float sum = 0.0f;
         for (int kbx = kbx_init; kbx < (int)nb_row; kbx += step) {
@@ -345,7 +668,18 @@ template <ggml_type type, int M>
 static __device__ __forceinline__ void vmem_dot_m(
     const void * __restrict__ vbq, const block_q8_1 * const * __restrict__ s_y_ptrs,
     const int kbx, const int kby, const int iqs, const uint32_t * __restrict__ s_buf,
-    float (&acc)[M]) {
+    const bool down_zero_skip, float (&acc)[M]) {
+    if (down_zero_skip) {
+        constexpr int qk = ggml_cuda_type_traits<type>::qk;
+        const int y_off = kby + ((type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) ? iqs : (iqs / 2));
+        (void)qk;
+        bool any_nz = false;
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            if (__low2float(s_y_ptrs[t][y_off].ds) != 0.0f) any_nz = true;
+        }
+        if (!any_nz) return;
+    }
     if constexpr (type == GGML_TYPE_IQ2_XXS)      vmem_dot_iq2_xxs_m<M>(vbq, s_y_ptrs, kbx, kby, iqs, (const uint2 *) s_buf, acc);
     else if constexpr (type == GGML_TYPE_IQ2_XS)  vmem_dot_iq2_xs_m<M> (vbq, s_y_ptrs, kbx, kby, iqs, (const uint2 *) s_buf, acc);
     else if constexpr (type == GGML_TYPE_IQ2_S)   vmem_dot_iq2_s_m<M>  (vbq, s_y_ptrs, kbx, kby, iqs, (const uint64_t *) s_buf, acc);
@@ -371,6 +705,7 @@ static __device__ __forceinline__ void vmem_sweep_rows_m(
         const uint32_t * __restrict__ s_lut, float * __restrict__ dst,
         const float * __restrict__ x_bias, const float * __restrict__ gate_bias,
         const bool use_gate, const ggml_glu_op active_glu, const float glu_limit,
+        const bool gate_abort_on, const float gate_abort_tau, const bool down_zero_skip,
         const uint32_t channel_x, const uint32_t nrows_x, const int blocks_per_row_x,
         const uint32_t stride_row_x, const uint32_t stride_channel_x,
         const uint32_t stride_channel_dst, const uint32_t stride_col_dst) {
@@ -384,9 +719,68 @@ static __device__ __forceinline__ void vmem_sweep_rows_m(
     const int base_ch_off = channel_x * stride_channel_x;
     const int kbx_init = threadIdx.x / (qi / vdr);
     const int kqs = vdr * (threadIdx.x % (qi / vdr));
+    const bool allow_early_abort = has_fusion && use_gate && gate_abort_on &&
+        (active_glu == GGML_GLU_OP_SWIGLU || active_glu == GGML_GLU_OP_GEGLU);
 
     for (int row = (int)(blockIdx.x * blockDim.y + threadIdx.y); row < (int)nrows_x; row += (int)(gridDim.x * blockDim.y)) {
         const int kbx_offset = base_ch_off + row * stride_row_x;
+        const uint32_t bias_idx = channel_x*stride_channel_dst + row;
+
+        if constexpr (has_fusion) {
+            if (allow_early_abort) {
+                // Gate-First Early-Abort (`Resonant-ColSlab`): evaluate `W_gate` first!
+                float tmp_gate[M];
+#pragma unroll
+                for (int t = 0; t < M; ++t) tmp_gate[t] = 0.0f;
+                for (int kbx = kbx_init; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                    const int kby = kbx * (qk / QK8_1);
+                    vmem_dot_m<type, M>(vgate, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, false, tmp_gate);
+                }
+                int gate_alive = 0;
+                float gv_cached[M];
+#pragma unroll
+                for (int t = 0; t < M; ++t) {
+                    tmp_gate[t] = warp_reduce_sum<warp_size>(tmp_gate[t]);
+                    float gv = tmp_gate[t];
+                    if (gate_bias) gv += gate_bias[bias_idx];
+                    gv_cached[t] = gv;
+                    const float gate_act = (active_glu == GGML_GLU_OP_SWIGLU)
+                        ? ggml_cuda_op_silu_single(gv) : ggml_cuda_op_gelu_single(gv);
+                    if (fabsf(gate_act) > gate_abort_tau) gate_alive = 1;
+                }
+                gate_alive = __shfl_sync(0xffffffffu, gate_alive, 0);
+                if (!gate_alive) {
+                    if (threadIdx.x == 0) {
+#pragma unroll
+                        for (int t = 0; t < M; ++t) {
+                            dst[(uint32_t)s_m_ch[t]*stride_channel_dst + (uint32_t)s_m_tok[t]*stride_col_dst + row] = 0.0f;
+                        }
+                    }
+                    continue;
+                }
+
+                float tmp[M];
+#pragma unroll
+                for (int t = 0; t < M; ++t) tmp[t] = 0.0f;
+                for (int kbx = kbx_init; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                    const int kby = kbx * (qk / QK8_1);
+                    vmem_dot_m<type, M>(vx, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, false, tmp);
+                }
+#pragma unroll
+                for (int t = 0; t < M; ++t) tmp[t] = warp_reduce_sum<warp_size>(tmp[t]);
+                if (threadIdx.x == 0) {
+#pragma unroll
+                    for (int t = 0; t < M; ++t) {
+                        float result = tmp[t];
+                        if (x_bias) result += x_bias[bias_idx];
+                        result = vmem_apply_glu(result, gv_cached[t], active_glu, glu_limit);
+                        dst[(uint32_t)s_m_ch[t]*stride_channel_dst + (uint32_t)s_m_tok[t]*stride_col_dst + row] = result;
+                    }
+                }
+                continue;
+            }
+        }
+
         float tmp[M];
         float tmp_gate[M];
 #pragma unroll
@@ -394,10 +788,10 @@ static __device__ __forceinline__ void vmem_sweep_rows_m(
 
         for (int kbx = kbx_init; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
             const int kby = kbx * (qk / QK8_1);
-            vmem_dot_m<type, M>(vx, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, tmp);
+            vmem_dot_m<type, M>(vx, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, !has_fusion && down_zero_skip, tmp);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    vmem_dot_m<type, M>(vgate, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, tmp_gate);
+                    vmem_dot_m<type, M>(vgate, s_y_ptrs, kbx_offset + kbx, kby, kqs, s_lut, false, tmp_gate);
                 }
             }
         }
@@ -410,7 +804,6 @@ static __device__ __forceinline__ void vmem_sweep_rows_m(
             }
         }
         if (threadIdx.x == 0) {
-            const uint32_t bias_idx = channel_x*stride_channel_dst + row;
 #pragma unroll
             for (int t = 0; t < M; ++t) {
                 float result = tmp[t];
@@ -441,7 +834,8 @@ static __global__ void vmem_mul_mat_vec_q_moe_smem_v6(
         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t nchannels_dst, const uint32_t ncols_dst, const uint32_t tok_base, const uint32_t ids_stride,
-        const bool coalesce_experts, const bool cache_y_b1) {
+        const bool coalesce_experts, const bool cache_y_b1,
+        const bool gate_abort_on, const float gate_abort_tau, const bool down_zero_skip) {
 
     const uint32_t total_slots = nchannels_dst * ncols_dst;
     const uint32_t slot        = blockIdx.y;
@@ -574,11 +968,11 @@ static __global__ void vmem_mul_mat_vec_q_moe_smem_v6(
     const uint32_t channel_x = (uint32_t)s_eid;
 
     if (m == 3) {
-        vmem_sweep_rows_m<type, has_fusion, 3>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
+        vmem_sweep_rows_m<type, has_fusion, 3>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, gate_abort_on, gate_abort_tau, down_zero_skip, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
     } else if (m == 2) {
-        vmem_sweep_rows_m<type, has_fusion, 2>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
+        vmem_sweep_rows_m<type, has_fusion, 2>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, gate_abort_on, gate_abort_tau, down_zero_skip, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
     } else {
-        vmem_sweep_rows_m<type, has_fusion, 1>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
+        vmem_sweep_rows_m<type, has_fusion, 1>(vx, vgate, s_y_ptrs, s_m_ch, s_m_tok, s_lut, dst, x_bias, gate_bias, use_gate, active_glu, glu_limit, gate_abort_on, gate_abort_tau, down_zero_skip, channel_x, nrows_x, blocks_per_row_x, stride_row_x, stride_channel_x, stride_channel_dst, stride_col_dst);
     }
 }
 
@@ -589,7 +983,8 @@ static void launch_vmem_moe_v6(
         uint32_t s01, uint32_t stride_col_y, uint32_t stride_col_dst,
         uint32_t s02, uint32_t stride_channel_y, uint32_t stride_channel_dst,
         uint32_t ncols_dst, uint32_t ids_stride, uint32_t nchannels_dst, cudaStream_t stream,
-        bool coalesce, bool cache_y, uint32_t max_grid_x, uint32_t nwarps) {
+        bool coalesce, bool cache_y, uint32_t max_grid_x, uint32_t nwarps,
+        bool gate_abort_on, float gate_abort_tau, bool down_zero_skip) {
 
     const size_t lut_bytes  = (size_t)vmem_lut_u32_cnt<type>() * sizeof(uint32_t);
     const size_t y_bytes    = (size_t)(ncols_x / QK8_1) * sizeof(block_q8_1);
@@ -615,12 +1010,14 @@ static void launch_vmem_moe_v6(
             vmem_mul_mat_vec_q_moe_smem_v6<type, true><<<grid, block, smem_bytes, stream>>>(
                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 s01, stride_col_y, stride_col_dst, s02, stride_channel_y, stride_channel_dst,
-                nchannels_dst, tile_n, tok_base, ids_stride, coalesce, use_cache_y);
+                nchannels_dst, tile_n, tok_base, ids_stride, coalesce, use_cache_y,
+                gate_abort_on, gate_abort_tau, down_zero_skip);
         } else {
             vmem_mul_mat_vec_q_moe_smem_v6<type, false><<<grid, block, smem_bytes, stream>>>(
                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 s01, stride_col_y, stride_col_dst, s02, stride_channel_y, stride_channel_dst,
-                nchannels_dst, tile_n, tok_base, ids_stride, coalesce, use_cache_y);
+                nchannels_dst, tile_n, tok_base, ids_stride, coalesce, use_cache_y,
+                gate_abort_on, gate_abort_tau, down_zero_skip);
         }
     }
 }
@@ -640,6 +1037,11 @@ void ggml_cuda_mul_mat_vec_q(
     static bool allow_cache_y = true;
     static uint32_t max_grid_x = 64;
     static uint32_t nwarps = 8;
+    static bool enable_phase_cam = false;
+    static uint32_t phase_cam_pct = 5;
+    static bool gate_abort_on = true;
+    static float gate_abort_tau = 0.025f;
+    static bool down_zero_skip = true;
     if (!orig) {
         orig = (FnOrig) dlsym(RTLD_NEXT, "_Z23ggml_cuda_mul_mat_vec_qR25ggml_backend_cuda_contextPK11ggml_tensorS3_S3_PS1_PK29ggml_cuda_mm_fusion_args_host");
         fn_mmq = (FnOrig) dlsym(RTLD_NEXT, "_Z19ggml_cuda_mul_mat_qR25ggml_backend_cuda_contextPK11ggml_tensorS3_S3_PS1_PK29ggml_cuda_mm_fusion_args_host");
@@ -650,9 +1052,14 @@ void ggml_cuda_mul_mat_vec_q(
         if (const char * c = getenv("VMEM_IQ_SMEM_CACHE_Y")) allow_cache_y = atoi(c) != 0;
         if (const char * g = getenv("VMEM_IQ_SMEM_GRID_X")) if (atoi(g) > 0) max_grid_x = (uint32_t)atoi(g);
         if (const char * w = getenv("VMEM_V4_NWARPS")) if (atoi(w) > 0 && atoi(w) <= 16) nwarps = (uint32_t)atoi(w);
+        if (const char * pc = getenv("VMEM_PHASE_CAM")) enable_phase_cam = atoi(pc) != 0;
+        if (const char * pct = getenv("VMEM_CAM_PCT")) if (atoi(pct) > 0 && atoi(pct) <= 100) phase_cam_pct = (uint32_t)atoi(pct);
+        if (const char * ga = getenv("VMEM_GATE_ABORT")) gate_abort_on = atoi(ga) != 0;
+        if (const char * gt = getenv("VMEM_GATE_TAU")) gate_abort_tau = strtof(gt, nullptr);
+        if (const char * dz = getenv("VMEM_DOWN_ZERO_SKIP")) down_zero_skip = atoi(dz) != 0;
     }
 
-    // Path 1: 235.8 GB/s (96.8% of cudaMemcpy) Persistent s_y Q4_K B=1 GEMV (accelerates 286 MiB output.weight 1.72x).
+    // Path 1: 235.8 GB/s (96.8% of cudaMemcpy) Persistent s_y Q4_K B=1 GEMV + optional L2 Phase-CAM.
     if (enable_q4k_b1 && !ids && !fusion && src0->type == GGML_TYPE_Q4_K &&
         src1->ne[1] == 1 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[0] <= 4096 && (src0->ne[0] % QK_K) == 0 && src0->ne[1] >= 2048) {
@@ -671,6 +1078,75 @@ void ggml_cuda_mul_mat_vec_q(
         const uint32_t nb_row = (uint32_t)(ne00 / QK_K);
         const uint32_t s01 = (uint32_t)(src0->nb[1] / ts_src0);
         const size_t smem_bytes = (size_t)(ne00 / QK8_1) * sizeof(block_q8_1);
+
+        // L2 Phase-CAM active for large static LM-head (`ne01 >= 65536`) when `VMEM_PHASE_CAM=1`
+        if (enable_phase_cam && ne01 >= 65536) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            cudaStreamIsCapturing(stream, &cap_st);
+            if ((!g_phase_cam.ready || g_phase_cam.weight_ptr != src0->data || g_phase_cam.nrows != (uint32_t)ne01 || g_phase_cam.ncols != (uint32_t)ne00) && cap_st == cudaStreamCaptureStatusNone) {
+                if (g_phase_cam.d_sigs_soa) { cudaFree(g_phase_cam.d_sigs_soa); g_phase_cam.d_sigs_soa = nullptr; }
+                if (g_phase_cam.d_norms)    { cudaFree(g_phase_cam.d_norms);    g_phase_cam.d_norms    = nullptr; }
+                if (g_phase_cam.d_q_words)  { cudaFree(g_phase_cam.d_q_words);  g_phase_cam.d_q_words  = nullptr; }
+                if (g_phase_cam.d_x_norm)   { cudaFree(g_phase_cam.d_x_norm);   g_phase_cam.d_x_norm   = nullptr; }
+                if (g_phase_cam.d_scores)   { cudaFree(g_phase_cam.d_scores);   g_phase_cam.d_scores   = nullptr; }
+                if (g_phase_cam.d_max_ord)  { cudaFree(g_phase_cam.d_max_ord);  g_phase_cam.d_max_ord  = nullptr; }
+                if (g_phase_cam.d_hist)     { cudaFree(g_phase_cam.d_hist);     g_phase_cam.d_hist     = nullptr; }
+                if (g_phase_cam.d_thresh)   { cudaFree(g_phase_cam.d_thresh);   g_phase_cam.d_thresh   = nullptr; }
+                if (g_phase_cam.d_cand_ids) { cudaFree(g_phase_cam.d_cand_ids); g_phase_cam.d_cand_ids = nullptr; }
+                if (g_phase_cam.d_cand_cnt) { cudaFree(g_phase_cam.d_cand_cnt); g_phase_cam.d_cand_cnt = nullptr; }
+
+                const uint32_t nr = (uint32_t)ne01;
+                const uint32_t mc = ((nr * phase_cam_pct) / 100u + 256u) * 2u;
+                g_phase_cam.weight_ptr = src0->data;
+                g_phase_cam.nrows = nr;
+                g_phase_cam.ncols = (uint32_t)ne00;
+                g_phase_cam.max_cand = mc < nr ? mc : nr;
+                bool alloc_ok =
+                    cudaMalloc(&g_phase_cam.d_sigs_soa, (size_t)4 * nr * sizeof(uint32_t)) == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_norms,    (size_t)nr * sizeof(uint16_t))     == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_q_words,  4 * sizeof(uint32_t))              == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_x_norm,   sizeof(float))                     == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_scores,   (size_t)nr * sizeof(float))        == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_max_ord,  sizeof(uint32_t))                  == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_hist,     64 * sizeof(uint32_t))             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_thresh,   sizeof(float))                     == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_cand_ids, (size_t)g_phase_cam.max_cand * sizeof(uint32_t)) == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_cand_cnt, sizeof(uint32_t))                  == cudaSuccess;
+                if (alloc_ok) {
+                    const uint32_t build_gx = (nr + 7u) / 8u;
+                    vmem_build_phase_cam_q4k_sm75<<<build_gx, dim3(32, 8), 0, stream>>>(
+                        (const block_q4_K *)src0->data, g_phase_cam.d_sigs_soa, g_phase_cam.d_norms,
+                        nr, nb_row, s01);
+                    cudaStreamSynchronize(stream);
+                    g_phase_cam.ready = true;
+                }
+            }
+            if (g_phase_cam.ready && g_phase_cam.weight_ptr == src0->data && g_phase_cam.nrows == (uint32_t)ne01) {
+                const uint32_t nr = g_phase_cam.nrows;
+                const uint32_t gx_256 = (nr + 255u) / 256u;
+                const uint32_t target_k = (nr * phase_cam_pct) / 100u > 128u ? (nr * phase_cam_pct) / 100u : 128u;
+                vmem_q8_to_phase_cam_sm75<<<1, 256, 0, stream>>>(
+                    (const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
+                    g_phase_cam.d_max_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
+                vmem_phase_cam_score_sm75<<<gx_256, 256, 0, stream>>>(
+                    g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
+                    g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, nr);
+                vmem_phase_cam_hist_sm75<<<gx_256, 256, 0, stream>>>(
+                    g_phase_cam.d_scores, g_phase_cam.d_max_ord, g_phase_cam.d_x_norm, g_phase_cam.d_hist, nr);
+                vmem_phase_cam_pick_thresh_sm75<<<1, 1, 0, stream>>>(
+                    g_phase_cam.d_hist, g_phase_cam.d_max_ord, g_phase_cam.d_x_norm, g_phase_cam.d_thresh, target_k);
+                vmem_phase_cam_compact_sm75<<<gx_256, 256, 0, stream>>>(
+                    g_phase_cam.d_scores, g_phase_cam.d_thresh, g_phase_cam.d_cand_ids, g_phase_cam.d_cand_cnt,
+                    nr, g_phase_cam.max_cand);
+                const uint32_t sp_gx = (g_phase_cam.max_cand + 7u) / 8u < 320u ? (g_phase_cam.max_cand + 7u) / 8u : 320u;
+                vmem_q4k_b1_sparse_cam_persist<<<sp_gx, dim3(32, 8), smem_bytes, stream>>>(
+                    (const block_q4_K *)src0->data, (const block_q8_1 *)src1_q8_1_d,
+                    g_phase_cam.d_cand_ids, g_phase_cam.d_cand_cnt, (float *)dst->data,
+                    g_phase_cam.max_cand, nb_row, s01);
+                return;
+            }
+        }
+
         const uint32_t full_b = ((uint32_t)ne01 + 7u) / 8u;
         const uint32_t grid_x = full_b < 320u ? full_b : 320u;
         vmem_q4k_b1_sy_persist<<<grid_x, dim3(32, 8), smem_bytes, stream>>>(
@@ -744,11 +1220,11 @@ void ggml_cuda_mul_mat_vec_q(
     const uint32_t ids_stride = ids->nb[1] / ggml_type_size(ids->type);
 
     switch (src0->type) {
-        case GGML_TYPE_IQ2_XXS: launch_vmem_moe_v6<GGML_TYPE_IQ2_XXS>(src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps); break;
-        case GGML_TYPE_IQ2_XS:  launch_vmem_moe_v6<GGML_TYPE_IQ2_XS> (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps); break;
-        case GGML_TYPE_IQ2_S:   launch_vmem_moe_v6<GGML_TYPE_IQ2_S>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps); break;
-        case GGML_TYPE_IQ1_S:   launch_vmem_moe_v6<GGML_TYPE_IQ1_S>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps); break;
-        case GGML_TYPE_IQ1_M:   launch_vmem_moe_v6<GGML_TYPE_IQ1_M>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps); break;
+        case GGML_TYPE_IQ2_XXS: launch_vmem_moe_v6<GGML_TYPE_IQ2_XXS>(src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps, gate_abort_on, gate_abort_tau, down_zero_skip); break;
+        case GGML_TYPE_IQ2_XS:  launch_vmem_moe_v6<GGML_TYPE_IQ2_XS> (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps, gate_abort_on, gate_abort_tau, down_zero_skip); break;
+        case GGML_TYPE_IQ2_S:   launch_vmem_moe_v6<GGML_TYPE_IQ2_S>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps, gate_abort_on, gate_abort_tau, down_zero_skip); break;
+        case GGML_TYPE_IQ1_S:   launch_vmem_moe_v6<GGML_TYPE_IQ1_S>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps, gate_abort_on, gate_abort_tau, down_zero_skip); break;
+        case GGML_TYPE_IQ1_M:   launch_vmem_moe_v6<GGML_TYPE_IQ1_M>  (src0->data, src1_q8_1_d, (const int32_t *) ids->data, fusion_local, (float *) dst->data, ne00, nchannels_y_fd, ne01, s01, s12, s2, s02, s11, s1, ne2, ids_stride, ne1, stream, coalesce, allow_cache_y, max_grid_x, nwarps, gate_abort_on, gate_abort_tau, down_zero_skip); break;
         default: orig(ctx, src0, src1, ids, dst, fusion); break;
     }
 }

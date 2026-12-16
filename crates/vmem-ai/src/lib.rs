@@ -15,6 +15,7 @@ pub mod engine;
 pub mod exact_1m_attn;
 pub mod exact_spec_tree;
 pub mod multi_tier_stream;
+pub mod resonant_colslab;
 pub mod tw_df11;
 
 pub use engine::{
@@ -31,6 +32,11 @@ pub use exact_spec_tree::{
 };
 pub use multi_tier_stream::{
     run_out_of_vram_pingpong_benchmark, ExactMoeTierStore, PingPongStreamBenchReport,
+};
+pub use resonant_colslab::{
+    bench_resonant_on_real_gguf, emit_l2_phase_cam_ptx_sm75, run_resonant_colslab_benchmark,
+    ColSlabBenchRow, ColSlabDeltaFfn, ColSlabPassStats, L2PhaseCamIndex, ResonantCamBenchRow,
+    ResonantColSlabReport, ResonantRealGgufReport, RESONANT_COLSLAB_OPENCL_SOURCE,
 };
 pub use tw_df11::{
     bf16_bits_to_f32, cosine_f32, f32_to_bf16_round_nearest_even, run_tw_df11_benchmark,
@@ -252,6 +258,37 @@ mod tests {
         assert_eq!(store.sha256_restores, 4); // 2 prefetched + 2 synchronously restored on miss
 
         let _ = std::fs::remove_file(&tmp_fls);
+    }
+
+    #[test]
+    fn test_08_resonant_l2_phase_cam_and_colslab_gate_abort_delta_parity() {
+        let rep = run_resonant_colslab_benchmark(2048, 256, 256, 128, 8.0).unwrap();
+        assert!(!rep.cam_rows.is_empty());
+        for row in &rep.cam_rows {
+            assert!(
+                row.top1_exact_match,
+                "L2 Phase-CAM Top-1 mismatch on [{} / {}]",
+                row.device_name,
+                row.backend
+            );
+            assert!(
+                row.top5_recall >= 0.8,
+                "L2 Phase-CAM Top-5 recall too low ({:.2}) on [{} / {}]",
+                row.top5_recall,
+                row.device_name,
+                row.backend
+            );
+        }
+        assert!(!rep.colslab_rows.is_empty());
+        for row in &rep.colslab_rows {
+            assert!(
+                row.cosine_vs_dense > 0.992,
+                "ColSlab parity failed ({:.6}) on [{} / {}]",
+                row.cosine_vs_dense,
+                row.device_name,
+                row.mode_name
+            );
+        }
     }
 
     #[test]
