@@ -2,6 +2,14 @@
 
 All notable changes to **VMem — Virtual Memory** are documented in this file.
 
+## [Unreleased] — 2026-12-19 (`Resonant-ColSlab v8` Blackwell `sm_120a` & `512`/`1024`-Bit L2 `Phase-CAM`)
+
+### Added & Verified
+- **Blackwell `sm_120a`-Aware `vmem_sm75_iq_smem.cu` `v8` ([`crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu`](crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu)):**
+  - Auto-sizes persistent `Q4_K` CTAs (`q4k_grid_x = sm_count * 8` when `cc >= 9`, `320` on Turing; override `VMEM_Q4K_GRID_X`) and `Phase-CAM` width (`cam_words = 16` / `512`-bit on `>= 32 MiB` L2, `4` / `128`-bit on smaller L2; override `VMEM_CAM_BITS=128|512|1024`), plus optional `VMEM_MOE_MAX_B`.
+  - Added multi-pass full-dimension orthogonal `FWHT32` templates (`vmem_build_phase_cam_q4k_v8<4|16|32>`, `vmem_q8_to_phase_cam_v8<4|16|32>`, `vmem_phase_cam_score_v8<4|16|32>`) — **`0 bytes` stack/spill, `20–40` regs on `sm_120a`**.
+  - Verified live on **`NVIDIA RTX PRO 6000 Blackwell Server Edition`** (`94.97 GiB` VRAM, `188` SMs, `128 MiB` L2, `1,363.8–1,372.8 GB/s` D2D `R+W`, `Qwen4-35B-A3B` `UD-IQ1_M` `20.80 GiB` `100%` VRAM, `llama.cpp fe1563f36`): **`v8_CAM512_15` restored `draft-mtp n=6` accept (`146/176 -> 160/163`) and beat `Stock` on `4/4` prompts** (`JSON 355.35`, `Math 184.85`, `Edit 188.73 [+14.8%]`, `Code-Rust 271.60`), `v7+CAM10` hit **`tg128 174.55 tok/s` (`+5.2%` vs Stock `165.98`)**, `v7_GA` hit **`352.44 agg_tok/s` (`+4.0%`)** at `-np 32`, **`272.31` (`+26.2%` Rust)** with external `mtp-Q4_K`, and **`354.64 / 199.05`** with `dflash n=12` (full table in [`docs/VMEM_APEXAI_SM75_ARCHITECTURE.md`](docs/VMEM_APEXAI_SM75_ARCHITECTURE.md) §7).
+
 ## [Unreleased] — 2026-12-16 (`Resonant-ColSlab` `v7` + CMOS RTL & `HyperShift` Deadlock Fix)
 
 ### Added & Verified

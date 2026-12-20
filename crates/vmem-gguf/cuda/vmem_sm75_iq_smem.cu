@@ -107,17 +107,18 @@ static __global__ void vmem_q4k_b1_sy_persist(
 }
 
 // ============================================================================
-// Path 1 v7: L2 Phase-CAM (GPU-Built 128-bit H32 Sign CAM + Persistent Sparse Q4_K)
-// ============================================================================
+// Path 1 v8: Multi-Width L2 Phase-CAM (128b / 512b / 1024b full-dim FWHT32 Sign CAM)
+// Auto-selects 128b on <=16 MiB L2 (T4), 512b on >=32 MiB L2 (RTX PRO 6000 128 MiB L2).
 struct VmemPhaseCamState {
     const void * weight_ptr = nullptr;
     uint32_t     nrows      = 0;
     uint32_t     ncols      = 0;
+    uint32_t     cam_words  = 4;
     uint32_t     max_cand   = 0;
     bool         ready      = false;
-    uint32_t *   d_sigs_soa = nullptr; // [4 * nrows] (3.79 MiB @ 248,320 -> fits in T4 4 MiB L2)
+    uint32_t *   d_sigs_soa = nullptr; // [cam_words * nrows]
     uint16_t *   d_norms    = nullptr; // [nrows] IEEE f16 bits
-    uint32_t *   d_q_words  = nullptr; // [4]
+    uint32_t *   d_q_words  = nullptr; // [32] max
     float    *   d_x_norm   = nullptr; // [1]
     float    *   d_scores   = nullptr; // [nrows]
     uint32_t *   d_max_ord  = nullptr; // [1]
@@ -156,56 +157,62 @@ static __device__ __forceinline__ float vmem_ord_to_f32(uint32_t o) {
     return __uint_as_float(o ^ m);
 }
 
-static __global__ void vmem_build_phase_cam_q4k_sm75(
+template <int CAM_WORDS>
+static __global__ void vmem_build_phase_cam_q4k_v8(
         const block_q4_K * __restrict__ vx,
         uint32_t * __restrict__ sigs_soa,
         uint16_t * __restrict__ norms_f16,
         const uint32_t nrows,
         const uint32_t nb_row,
         const uint32_t stride_row_x) {
+    constexpr int PASSES = CAM_WORDS / 4;
     const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= nrows) return;
     const int lane = threadIdx.x;
 
     const block_q4_K * rptr = vx + (size_t)row * stride_row_x;
     float norm_sq = 0.0f;
-    float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint32_t chunk_id = 0;
+    // Sequential orthogonal passes keep registers <=40 with 0 B stack/spill on sm_120a.
+    for (int p = 0; p < PASSES; ++p) {
+        float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t chunk_id = 0;
+        const uint32_t p_dim_off = (uint32_t)p * 131071u;
+        const uint32_t p_chk_off = (uint32_t)p * 262147u;
 
-    for (uint32_t b = 0; b < nb_row; ++b) {
-        const block_q4_K & blk = rptr[b];
-        const float2 dm = __half22float2(blk.dm);
-        const uint8_t * sc = blk.scales;
-        const uint8_t * qs = blk.qs;
+        for (uint32_t b = 0; b < nb_row; ++b) {
+            const block_q4_K & blk = rptr[b];
+            const float2 dm = __half22float2(blk.dm);
+            const uint8_t * sc = blk.scales;
+            const uint8_t * qs = blk.qs;
+            #pragma unroll
+            for (int il = 0; il < 4; ++il) {
+                const int j0 = il * 2;
+                const int j1 = j0 + 1;
+                uint8_t s0, m0, s1, m1;
+                if (j0 < 4) { s0 = sc[j0] & 63; m0 = sc[j0 + 4] & 63; }
+                else { s0 = (sc[j0 + 4] & 0xF) | ((sc[j0 - 4] >> 6) << 4); m0 = (sc[j0 + 4] >> 4) | ((sc[j0] >> 6) << 4); }
+                if (j1 < 4) { s1 = sc[j1] & 63; m1 = sc[j1 + 4] & 63; }
+                else { s1 = (sc[j1 + 4] & 0xF) | ((sc[j1 - 4] >> 6) << 4); m1 = (sc[j1 + 4] >> 4) | ((sc[j1] >> 6) << 4); }
+                const uint8_t byte_q = qs[il * 32 + lane];
+                const float w0 = dm.x * (float)s0 * (float)(byte_q & 0xF) - dm.y * (float)m0;
+                const float w1 = dm.x * (float)s1 * (float)(byte_q >> 4)  - dm.y * (float)m1;
+                if (p == 0) norm_sq += w0 * w0 + w1 * w1;
+
+                const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
+                const uint32_t dim1 = dim0 + 32u;
+                const float hw0 = vmem_fwht32_warp(w0 * vmem_rad_sign_f(dim0 + p_dim_off), lane);
+                const float hw1 = vmem_fwht32_warp(w1 * vmem_rad_sign_f(dim1 + p_dim_off), lane);
+                h_bucket[(chunk_id + 0u) & 3u] += hw0 * vmem_rad_sign_f(chunk_id + 100003u + p_chk_off);
+                h_bucket[(chunk_id + 1u) & 3u] += hw1 * vmem_rad_sign_f(chunk_id + 200003u + p_chk_off);
+                chunk_id += 2u;
+            }
+        }
         #pragma unroll
-        for (int il = 0; il < 4; ++il) {
-            const int j0 = il * 2;
-            const int j1 = j0 + 1;
-            uint8_t s0, m0, s1, m1;
-            if (j0 < 4) {
-                s0 = sc[j0] & 63; m0 = sc[j0 + 4] & 63;
-            } else {
-                s0 = (sc[j0 + 4] & 0xF) | ((sc[j0 - 4] >> 6) << 4);
-                m0 = (sc[j0 + 4] >> 4)  | ((sc[j0] >> 6) << 4);
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
+            if (lane == 0) {
+                sigs_soa[(size_t)(p * 4 + w) * nrows + row] = word;
             }
-            if (j1 < 4) {
-                s1 = sc[j1] & 63; m1 = sc[j1 + 4] & 63;
-            } else {
-                s1 = (sc[j1 + 4] & 0xF) | ((sc[j1 - 4] >> 6) << 4);
-                m1 = (sc[j1 + 4] >> 4)  | ((sc[j1] >> 6) << 4);
-            }
-            const uint8_t byte_q = qs[il * 32 + lane];
-            const float w0 = dm.x * (float)s0 * (float)(byte_q & 0xF) - dm.y * (float)m0;
-            const float w1 = dm.x * (float)s1 * (float)(byte_q >> 4)  - dm.y * (float)m1;
-            norm_sq += w0 * w0 + w1 * w1;
-
-            const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
-            const uint32_t dim1 = dim0 + 32u;
-            const float hw0 = vmem_fwht32_warp(w0 * vmem_rad_sign_f(dim0), lane);
-            const float hw1 = vmem_fwht32_warp(w1 * vmem_rad_sign_f(dim1), lane);
-            h_bucket[(chunk_id + 0u) & 3u] += hw0 * vmem_rad_sign_f(chunk_id + 100003u);
-            h_bucket[(chunk_id + 1u) & 3u] += hw1 * vmem_rad_sign_f(chunk_id + 200003u);
-            chunk_id += 2u;
         }
     }
 
@@ -216,16 +223,10 @@ static __global__ void vmem_build_phase_cam_q4k_sm75(
     if (lane == 0) {
         norms_f16[row] = __half_as_ushort(__float2half(sqrtf(norm_sq)));
     }
-    #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
-        if (lane == 0) {
-            sigs_soa[(size_t)w * nrows + row] = word;
-        }
-    }
 }
 
-static __global__ void vmem_q8_to_phase_cam_sm75(
+template <int CAM_WORDS>
+static __global__ void vmem_q8_to_phase_cam_v8(
         const block_q8_1 * __restrict__ vy,
         uint32_t * __restrict__ q_words,
         float * __restrict__ x_norm_out,
@@ -234,6 +235,7 @@ static __global__ void vmem_q8_to_phase_cam_sm75(
         uint32_t * __restrict__ hist128,
         uint32_t * __restrict__ cand_cnt,
         const uint32_t nb_row) {
+    constexpr int PASSES = CAM_WORDS / 4;
     const uint32_t tid = threadIdx.x;
     if (tid < 128u) hist128[tid] = 0u;
     if (tid == 0u) {
@@ -245,28 +247,37 @@ static __global__ void vmem_q8_to_phase_cam_sm75(
 
     const int lane = (int)tid;
     float norm_sq = 0.0f;
-    float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint32_t chunk_id = 0u;
+    for (int p = 0; p < PASSES; ++p) {
+        float h_bucket[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t chunk_id = 0u;
+        const uint32_t p_dim_off = (uint32_t)p * 131071u;
+        const uint32_t p_chk_off = (uint32_t)p * 262147u;
 
-    for (uint32_t b = 0; b < nb_row; ++b) {
-        const uint32_t q8_base = b * (QK_K / QK8_1);
+        for (uint32_t b = 0; b < nb_row; ++b) {
+            const uint32_t q8_base = b * (QK_K / QK8_1);
+            #pragma unroll
+            for (int il = 0; il < 4; ++il) {
+                const block_q8_1 & yb0 = vy[q8_base + il * 2];
+                const block_q8_1 & yb1 = vy[q8_base + il * 2 + 1];
+                const float d0 = __low2float(yb0.ds);
+                const float d1 = __low2float(yb1.ds);
+                const float x0 = d0 * (float)yb0.qs[lane];
+                const float x1 = d1 * (float)yb1.qs[lane];
+                if (p == 0) norm_sq += x0 * x0 + x1 * x1;
+
+                const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
+                const uint32_t dim1 = dim0 + 32u;
+                const float hx0 = vmem_fwht32_warp(x0 * vmem_rad_sign_f(dim0 + p_dim_off), lane);
+                const float hx1 = vmem_fwht32_warp(x1 * vmem_rad_sign_f(dim1 + p_dim_off), lane);
+                h_bucket[(chunk_id + 0u) & 3u] += hx0 * vmem_rad_sign_f(chunk_id + 100003u + p_chk_off);
+                h_bucket[(chunk_id + 1u) & 3u] += hx1 * vmem_rad_sign_f(chunk_id + 200003u + p_chk_off);
+                chunk_id += 2u;
+            }
+        }
         #pragma unroll
-        for (int il = 0; il < 4; ++il) {
-            const block_q8_1 & yb0 = vy[q8_base + il * 2];
-            const block_q8_1 & yb1 = vy[q8_base + il * 2 + 1];
-            const float d0 = __low2float(yb0.ds);
-            const float d1 = __low2float(yb1.ds);
-            const float x0 = d0 * (float)yb0.qs[lane];
-            const float x1 = d1 * (float)yb1.qs[lane];
-            norm_sq += x0 * x0 + x1 * x1;
-
-            const uint32_t dim0 = b * 256u + il * 64u + (uint32_t)lane;
-            const uint32_t dim1 = dim0 + 32u;
-            const float hx0 = vmem_fwht32_warp(x0 * vmem_rad_sign_f(dim0), lane);
-            const float hx1 = vmem_fwht32_warp(x1 * vmem_rad_sign_f(dim1), lane);
-            h_bucket[(chunk_id + 0u) & 3u] += hx0 * vmem_rad_sign_f(chunk_id + 100003u);
-            h_bucket[(chunk_id + 1u) & 3u] += hx1 * vmem_rad_sign_f(chunk_id + 200003u);
-            chunk_id += 2u;
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
+            if (lane == 0) q_words[p * 4 + w] = word;
         }
     }
 
@@ -275,14 +286,10 @@ static __global__ void vmem_q8_to_phase_cam_sm75(
         norm_sq += __shfl_xor_sync(0xffffffffu, norm_sq, mask);
     }
     if (lane == 0) *x_norm_out = sqrtf(norm_sq);
-    #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        const uint32_t word = __ballot_sync(0xffffffffu, h_bucket[w] < 0.0f);
-        if (lane == 0) q_words[w] = word;
-    }
 }
 
-static __global__ void vmem_phase_cam_score_sm75(
+template <int CAM_WORDS>
+static __global__ void vmem_phase_cam_score_v8(
         const uint32_t * __restrict__ sigs_soa,
         const uint16_t * __restrict__ norms_f16,
         const uint32_t * __restrict__ q_words,
@@ -292,9 +299,9 @@ static __global__ void vmem_phase_cam_score_sm75(
         uint32_t * __restrict__ max_ord,
         uint32_t * __restrict__ min_ord,
         const uint32_t nrows) {
-    __shared__ uint32_t s_q[4];
+    __shared__ uint32_t s_q[CAM_WORDS];
     __shared__ float s_xnorm;
-    if (threadIdx.x < 4u) s_q[threadIdx.x] = q_words[threadIdx.x];
+    if (threadIdx.x < (uint32_t)CAM_WORDS) s_q[threadIdx.x] = q_words[threadIdx.x];
     if (threadIdx.x == 0u) s_xnorm = *x_norm_ptr;
     __syncthreads();
 
@@ -304,11 +311,12 @@ static __global__ void vmem_phase_cam_score_sm75(
     if (row < nrows) {
         uint32_t hamming = 0u;
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < CAM_WORDS; ++w) {
             hamming += (uint32_t)__popc(__ldg(&sigs_soa[(size_t)w * nrows + row]) ^ s_q[w]);
         }
         const float rn = __half2float(__ushort_as_half(__ldg(&norms_f16[row])));
-        const float sc = rn * s_xnorm * __cosf(0.0245436926f * (float)hamming); // pi / 128
+        const float inv_bits = 3.1415926535f / (float)(CAM_WORDS * 32);
+        const float sc = rn * s_xnorm * __cosf(inv_bits * (float)hamming);
         row_scores[row] = sc;
         dst_logits[row] = -1.0e4f;
         sc_max = sc;
@@ -1048,22 +1056,36 @@ void ggml_cuda_mul_mat_vec_q(
     static bool allow_cache_y = true;
     static uint32_t max_grid_x = 64;
     static uint32_t nwarps = 8;
+    static uint32_t q4k_grid_x = 320;
+    static uint32_t cam_words = 4;
+    static int moe_max_b = 0;
     static bool enable_phase_cam = false;
-    static uint32_t phase_cam_pct = 15; // 15% keeps 128-bit L2 Phase-CAM coherent when VMEM_PHASE_CAM=1; 5% can degenerate
+    static uint32_t phase_cam_pct = 15; // 15% keeps L2 Phase-CAM coherent when VMEM_PHASE_CAM=1; 512b restores draft-mtp accept on >=32 MiB L2
     static bool gate_abort_on = true;
     static float gate_abort_tau = 0.025f;
     static bool down_zero_skip = true;
     if (!orig) {
         orig = (FnOrig) dlsym(RTLD_NEXT, "_Z23ggml_cuda_mul_mat_vec_qR25ggml_backend_cuda_contextPK11ggml_tensorS3_S3_PS1_PK29ggml_cuda_mm_fusion_args_host");
         fn_mmq = (FnOrig) dlsym(RTLD_NEXT, "_Z19ggml_cuda_mul_mat_qR25ggml_backend_cuda_contextPK11ggml_tensorS3_S3_PS1_PK29ggml_cuda_mm_fusion_args_host");
+        int dev = 0; cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            if (prop.major >= 9) q4k_grid_x = (uint32_t)(prop.multiProcessorCount * 8);
+            if (prop.l2CacheSize >= 32 * 1024 * 1024) cam_words = 16; // 512b inside >=32 MiB L2
+        }
         if (const char * e = getenv("VMEM_MMQ_MIN_B")) mmq_min_b = atoi(e);
         if (const char * m = getenv("VMEM_MMQ_MODE"))  mmq_mode  = atoi(m);
         if (const char * co = getenv("VMEM_V5_COALESCE")) coalesce = atoi(co) != 0;
         if (const char * q4 = getenv("VMEM_Q4K_B1")) enable_q4k_b1 = atoi(q4) != 0;
+        if (const char * qg = getenv("VMEM_Q4K_GRID_X")) if (atoi(qg) > 0) q4k_grid_x = (uint32_t)atoi(qg);
         if (const char * c = getenv("VMEM_IQ_SMEM_CACHE_Y")) allow_cache_y = atoi(c) != 0;
         if (const char * g = getenv("VMEM_IQ_SMEM_GRID_X")) if (atoi(g) > 0) max_grid_x = (uint32_t)atoi(g);
+        if (const char * mb = getenv("VMEM_MOE_MAX_B")) moe_max_b = atoi(mb);
         if (const char * w = getenv("VMEM_V4_NWARPS")) if (atoi(w) > 0 && atoi(w) <= 16) nwarps = (uint32_t)atoi(w);
         if (const char * pc = getenv("VMEM_PHASE_CAM")) enable_phase_cam = atoi(pc) != 0;
+        if (const char * cb = getenv("VMEM_CAM_BITS")) {
+            int b = atoi(cb);
+            cam_words = (b >= 1024) ? 32u : (b >= 512 ? 16u : 4u);
+        }
         if (const char * pct = getenv("VMEM_CAM_PCT")) if (atoi(pct) > 0 && atoi(pct) <= 100) phase_cam_pct = (uint32_t)atoi(pct);
         if (const char * ga = getenv("VMEM_GATE_ABORT")) gate_abort_on = atoi(ga) != 0;
         if (const char * gt = getenv("VMEM_GATE_TAU")) gate_abort_tau = strtof(gt, nullptr);
@@ -1111,24 +1133,28 @@ void ggml_cuda_mul_mat_vec_q(
                 g_phase_cam.weight_ptr = src0->data;
                 g_phase_cam.nrows = nr;
                 g_phase_cam.ncols = (uint32_t)ne00;
+                g_phase_cam.cam_words = cam_words;
                 g_phase_cam.max_cand = nr;
                 bool alloc_ok =
-                    cudaMalloc(&g_phase_cam.d_sigs_soa, (size_t)4 * nr * sizeof(uint32_t)) == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_norms,    (size_t)nr * sizeof(uint16_t))     == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_q_words,  4 * sizeof(uint32_t))              == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_x_norm,   sizeof(float))                     == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_scores,   (size_t)nr * sizeof(float))        == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_max_ord,  sizeof(uint32_t))                  == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_min_ord,  sizeof(uint32_t))                  == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_hist,     128 * sizeof(uint32_t))            == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_thresh,   sizeof(float))                     == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_cand_ids, (size_t)nr * sizeof(uint32_t))     == cudaSuccess &&
-                    cudaMalloc(&g_phase_cam.d_cand_cnt, sizeof(uint32_t))                  == cudaSuccess;
+                    cudaMalloc(&g_phase_cam.d_sigs_soa, (size_t)cam_words * nr * sizeof(uint32_t)) == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_norms,    (size_t)nr * sizeof(uint16_t))             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_q_words,  32 * sizeof(uint32_t))                     == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_x_norm,   sizeof(float))                             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_scores,   (size_t)nr * sizeof(float))                == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_max_ord,  sizeof(uint32_t))                          == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_min_ord,  sizeof(uint32_t))                          == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_hist,     128 * sizeof(uint32_t))                    == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_thresh,   sizeof(float))                             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_cand_ids, (size_t)nr * sizeof(uint32_t))             == cudaSuccess &&
+                    cudaMalloc(&g_phase_cam.d_cand_cnt, sizeof(uint32_t))                          == cudaSuccess;
                 if (alloc_ok) {
                     const uint32_t build_gx = (nr + 7u) / 8u;
-                    vmem_build_phase_cam_q4k_sm75<<<build_gx, dim3(32, 8), 0, stream>>>(
-                        (const block_q4_K *)src0->data, g_phase_cam.d_sigs_soa, g_phase_cam.d_norms,
-                        nr, nb_row, s01);
+                    if (cam_words == 32u)
+                        vmem_build_phase_cam_q4k_v8<32><<<build_gx, dim3(32, 8), 0, stream>>>((const block_q4_K *)src0->data, g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, nr, nb_row, s01);
+                    else if (cam_words == 16u)
+                        vmem_build_phase_cam_q4k_v8<16><<<build_gx, dim3(32, 8), 0, stream>>>((const block_q4_K *)src0->data, g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, nr, nb_row, s01);
+                    else
+                        vmem_build_phase_cam_q4k_v8<4><<<build_gx, dim3(32, 8), 0, stream>>>((const block_q4_K *)src0->data, g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, nr, nb_row, s01);
                     cudaStreamSynchronize(stream);
                     g_phase_cam.ready = true;
                 }
@@ -1137,12 +1163,16 @@ void ggml_cuda_mul_mat_vec_q(
                 const uint32_t nr = g_phase_cam.nrows;
                 const uint32_t gx_256 = (nr + 255u) / 256u;
                 const uint32_t target_k = (nr * phase_cam_pct) / 100u > 128u ? (nr * phase_cam_pct) / 100u : 128u;
-                vmem_q8_to_phase_cam_sm75<<<1, 256, 0, stream>>>(
-                    (const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
-                    g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
-                vmem_phase_cam_score_sm75<<<gx_256, 256, 0, stream>>>(
-                    g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm,
-                    g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, nr);
+                if (g_phase_cam.cam_words == 32u) {
+                    vmem_q8_to_phase_cam_v8<32><<<1, 256, 0, stream>>>((const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
+                    vmem_phase_cam_score_v8<32><<<gx_256, 256, 0, stream>>>(g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, nr);
+                } else if (g_phase_cam.cam_words == 16u) {
+                    vmem_q8_to_phase_cam_v8<16><<<1, 256, 0, stream>>>((const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
+                    vmem_phase_cam_score_v8<16><<<gx_256, 256, 0, stream>>>(g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, nr);
+                } else {
+                    vmem_q8_to_phase_cam_v8<4><<<1, 256, 0, stream>>>((const block_q8_1 *)src1_q8_1_d, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, g_phase_cam.d_cand_cnt, nb_row);
+                    vmem_phase_cam_score_v8<4><<<gx_256, 256, 0, stream>>>(g_phase_cam.d_sigs_soa, g_phase_cam.d_norms, g_phase_cam.d_q_words, g_phase_cam.d_x_norm, g_phase_cam.d_scores, (float *)dst->data, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, nr);
+                }
                 vmem_phase_cam_hist_sm75<<<gx_256, 256, 0, stream>>>(
                     g_phase_cam.d_scores, g_phase_cam.d_max_ord, g_phase_cam.d_min_ord, g_phase_cam.d_hist, nr);
                 vmem_phase_cam_pick_thresh_sm75<<<1, 1, 0, stream>>>(
@@ -1150,7 +1180,7 @@ void ggml_cuda_mul_mat_vec_q(
                 vmem_phase_cam_compact_sm75<<<gx_256, 256, 0, stream>>>(
                     g_phase_cam.d_scores, g_phase_cam.d_thresh, g_phase_cam.d_cand_ids, g_phase_cam.d_cand_cnt,
                     nr, g_phase_cam.max_cand);
-                const uint32_t sp_gx = (g_phase_cam.max_cand + 7u) / 8u < 320u ? (g_phase_cam.max_cand + 7u) / 8u : 320u;
+                const uint32_t sp_gx = (g_phase_cam.max_cand + 7u) / 8u < q4k_grid_x ? (g_phase_cam.max_cand + 7u) / 8u : q4k_grid_x;
                 vmem_q4k_b1_sparse_cam_persist<<<sp_gx, dim3(32, 8), smem_bytes, stream>>>(
                     (const block_q4_K *)src0->data, (const block_q8_1 *)src1_q8_1_d,
                     g_phase_cam.d_cand_ids, g_phase_cam.d_cand_cnt, (float *)dst->data,
@@ -1160,7 +1190,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
 
         const uint32_t full_b = ((uint32_t)ne01 + 7u) / 8u;
-        const uint32_t grid_x = full_b < 320u ? full_b : 320u;
+        const uint32_t grid_x = full_b < q4k_grid_x ? full_b : q4k_grid_x;
         vmem_q4k_b1_sy_persist<<<grid_x, dim3(32, 8), smem_bytes, stream>>>(
             (const block_q4_K *) src0->data, (const block_q8_1 *) src1_q8_1_d, (float *) dst->data,
             (uint32_t)ne01, nb_row, s01);
@@ -1184,7 +1214,7 @@ void ggml_cuda_mul_mat_vec_q(
                        src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ1_S  ||
                        src0->type == GGML_TYPE_IQ1_M;
     const bool shared_ok = !(fusion && fusion->shared_up && fusion->shared_up->type != src0->type);
-    if (!is_iq || !ids || !shared_ok || src0->ne[3] != 1) {
+    if (!is_iq || !ids || !shared_ok || src0->ne[3] != 1 || (moe_max_b > 0 && src1->ne[1] > moe_max_b)) {
         orig(ctx, src0, src1, ids, dst, fusion);
         return;
     }

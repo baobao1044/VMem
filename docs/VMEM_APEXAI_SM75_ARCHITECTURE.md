@@ -249,3 +249,27 @@ Hardware and runtime verification on Google Colab `NVIDIA Tesla T4` (`sm_75`), `
 - **Greedy Parity & External `mtp-Q4_K` (`llama-server`, `--temp 0 -n 128`, `-lm dio -lzm on`):**
   - Built-in `draft-mtp --spec-draft-n-max 6 --spec-draft-p-min 0.55`: **`v7-GA` (`VMEM_PHASE_CAM=0`) matched Stock character-for-character across all 3 prompts** (`Warmup-Python`, `Warm-Coding`, `Warm-Math`). Under `128`-bit `Phase-CAM`, `5%` degenerated (`"WHY WHY"`) on real hidden states whereas **`15%` stayed coherent** (`prompt_tok/s=112.16` vs `63.81`, exact Rust match, slight variation + `88/191` vs `97/130` draft accept on Python/Math), so `enable_phase_cam` defaults to `false` (lossless) and `phase_cam_pct` defaults to `15` when `VMEM_PHASE_CAM=1` is opted in.
   - External `-md mtp-Qwen4-35B-A3B-Q4_K.gguf` (`--spec-draft-n-max 3 --spec-draft-p-min 0.55`, throttled `585 MHz P0`, `32.8–33.0 W`): `v6` scored `45.13 / 51.16 / 60.05 pred_tok/s` (`20.93 / 69.05 / 99.66 prompt_tok/s`, `89/96`, `89/99`, `89/94` draft acc) vs `v7-GA` **`55.29 / 60.43 / 56.65 pred_tok/s`** (**`30.13 / 122.52 / 99.63 prompt_tok/s`**, `87/99`, `89/98`, `88/95` draft acc).
+
+
+---
+
+## 7. `NVIDIA RTX PRO 6000 Blackwell` (`sm_120a`) & `Resonant-ColSlab v8` (`512`/`1024`-Bit L2 Phase-CAM)
+
+Measured live inside a marimo molab notebook (`nb-q6hd8sz27er35r3q`) on **`NVIDIA RTX PRO 6000 Blackwell Server Edition`** (`sm_120a`, `94.97 GiB` VRAM, `188` SMs, `128.0 MiB` L2, `600.00 W` TDP, `2362–2370 MHz` SM / `12481 MHz` GDDR7, `nvcc 13.4.92` / `cudart 13.0.96`, `llama.cpp fe1563f36`) with **`unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ1_M` (`20.80 GiB` = `100%` VRAM, incl. `10.73 GiB` PLE)**:
+
+- **Measured D2D Memory Bandwidth (`R+W`):** `1,363.8 GB/s` (`286 MiB`, `0.4195 ms`), `1,359.2 GB/s` (`1 GiB`), `1,372.8 GB/s` (`4 GiB`). During `llama-server` decode, power draw sat at **`~80–87 W / 600 W` (`~14%`)**, confirming `B=1` MoE decode is launch/latency-bound rather than compute- or power-bound.
+- **`v8` Architecture Upgrades in [`crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu`](../crates/vmem-gguf/cuda/vmem_sm75_iq_smem.cu):**
+  - **Device-capability auto-sizing (`cudaGetDeviceProperties`):** `q4k_grid_x = (cc >= 9) ? sm_count * 8 : 320` (`320` on T4, `1,504` on RTX PRO 6000; override via `VMEM_Q4K_GRID_X`), `cam_words = (l2 >= 32 MiB) ? 16 : 4` (`128b` on T4 `4 MiB` L2, **`512b` = `15.16 MiB` on Blackwell `128 MiB` L2**; override via `VMEM_CAM_BITS=128|512|1024`), plus optional `VMEM_MOE_MAX_B`.
+  - **Multi-pass orthogonal `FWHT32` `Phase-CAM` (`CAM_WORDS = 4 / 16 / 32`):** Sequential passes keep `ptxas` at **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`** (`score_v8<4>` `20` regs, `<16>`/`<32>` `40` regs; `build_v8<4/16/32>` `40` regs; `q8_to_phase_cam_v8` `38–40` regs; `q4k_b1` `40` regs; MoE `v6` `40–56` regs).
+- **`llama-bench` (`-ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -r 3`, `NO-SPEC`):**
+  - `Stock`: `pp8 661.76`, `pp512 3,554.21 ± 409.06`, `tg64 161.90 ± 2.85`, `tg128 165.98 ± 1.09`.
+  - `v6` CTA sweep: `320` -> `tg128 168.69`; `752` -> `169.41`; `1504` -> `169.86`; `2256` -> **`170.06 ± 1.96`**.
+  - `v7-GA [1504]`: `tg128 170.56 ± 1.64`; `v7+CAM15 [1504]` (`128b`): `174.31 ± 1.75`; `v7+CAM10 [1504]` (`128b`): **`174.55 ± 1.25` (`+5.2%`)**.
+  - `v8_GA (auto 1504, CAM=0)`: `tg128 168.52 ± 3.25`; `v8_CAM512_15pct`: `tg64 169.33`, `tg128 173.03 ± 1.69`; `v8_CAM1024_15pct`: `173.64 ± 2.47`; `10pct`: `173.24 ± 1.80`; `5pct`: **`173.80 ± 1.56`**.
+- **`llama-server` Speculative, Batching & `512`-Bit `Phase-CAM` Breakthrough (`WARM`, `temp=0`, `cache_prompt=false`):**
+  - *`draft-mtp n=6` (`v8` session, `n_predict=192`):* `Stock` `JSON 352.54 (161/163)` · `Math 182.01 (130/197)` · `Edit 164.33 (122/191)` · `Code-Rust 268.58 (152/199)` vs **`v8_CAM512_15`**: **`JSON 355.35 (160/163)` · `Math 184.85 (129/204)` · `Edit 188.73 (127/173, +14.8%)` · `Code-Rust 271.60 (151/181)` (`4/4` wins over Stock; restored `draft-mtp` accept vs `128b` `146/176` / `255.43 tok/s`!)**. *(Earlier `v7` session peak for `Stock n=6` reached `379.23 tok/s` on `JSON-10obj`; `v8_CAM1024_5` hit `351.14 tok/s` `160/160` on `JSON-10obj` before the molab sandbox closed with HTTP `410`.)*
+  - *`draft-mtp n=10` (`n_predict=256`):* `Stock` `291.53 / 216.41 / 161.79` vs **`v7_GA_q4kb0`** **`312.23 / 229.02 / 167.25`** (`3/3` wins). (`Stock_n12`: `331.35 / 228.98 / 174.65`).
+  - *External `mtp-Q4_K n=3` (`n_predict=192`):* `Stock` `290.27 / 179.29 / 162.01 / 215.77` vs **`v7_GA_1504`** `281.65 /` **`190.16 / 177.16 / 272.31` (`+26.2%` Rust)**.
+  - *`dflash` (`229.2 MiB`, `n_predict=256`):* `Stock n=8` `353.49 / 194.23 / 205.90 / 288.02`; `Stock n=12` `331.44 / 188.31 / 197.81 / 269.52` vs **`v7GA n=12`** **`354.64 / 199.05`** `/ 182.73 / 268.25`; `v7GA n=8` `352.24 / 196.30 / 183.39 / 265.10`.
+  - *Continuous batching `-np 32 NO-SPEC` (`ctx=16384`):* `Stock` `338.73 agg_tok/s` (`84.26 W`), `v6_1504` `323.53` (`-4.5%`), **`v7_GA` `352.44 agg_tok/s` (`+4.0%`, `86.89 W`)**.
+- **Boundaries & Unfinished (molab HTTP `410`):** On `n=6` greedy parity (`v7` session), `JSON-10obj` matched `100%` while `Math`/`Edit`/`Code-Rust` drifted at chars `103..372` even with `VMEM_Q4K_B1=0` (`-use_fast_math` + `Gate-Abort` + FP32 order). Remaining `v8_CAM1024_5` prompts, `v8_np32_moeB16`, `v8` parity printout, `vmem-ai` Blackwell run, and `UD-Q4_K_XL` (`33.75 GiB`) did not complete before sandbox expiry (`410`).
