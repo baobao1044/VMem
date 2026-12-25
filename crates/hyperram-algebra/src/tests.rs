@@ -139,10 +139,23 @@ fn test_split_plane_edge_and_tail_lengths() {
         }
         verify_split_plane_all_ops(&data, &mut rng, &thresholds);
     }
+}
 
-    // Verify inverted range lo > hi
+#[test]
+fn test_split_plane_inverted_range_scalar_prunes_without_plane_reads() {
     let col = SplitPlanePfor::from_slice(&[10, 20, 300, 5000]);
-    assert_eq!(col.count_between(500, 100).0, 0);
+    let expected = (
+        0,
+        crate::PlanePruneStats {
+            total_blocks: 1,
+            block_meta_pruned: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(col.count_between(500, 100), expected);
+    assert_eq!(col.count_between_scalar(500, 100), expected);
+    assert_eq!(col.count_between_scalar(20, 300).0, 2);
+    assert_eq!(col.count_between_scalar(300, 300).0, 1);
 }
 
 #[test]

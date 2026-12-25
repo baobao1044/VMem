@@ -815,6 +815,16 @@ impl SplitPlanePfor {
     }
 
     pub fn count_between_scalar(&self, lo: u32, hi: u32) -> (usize, PlanePruneStats) {
+        if lo > hi {
+            return (
+                0,
+                PlanePruneStats {
+                    total_blocks: self.metas.len(),
+                    block_meta_pruned: self.metas.len(),
+                    ..Default::default()
+                },
+            );
+        }
         let mut stats = PlanePruneStats {
             total_blocks: self.metas.len(),
             ..Default::default()

@@ -1,0 +1,26 @@
+name: VMem scalar inverted range regression
+on:
+  push:
+    branches: [dot/vmem-inverted-range-scalar-20261225]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show preinstalled Rust and Cargo
+        run: |
+          rustc --version
+          cargo --version
+      - name: Run only the two named owned tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in tests::test_split_plane_inverted_range_scalar_prunes_without_plane_reads tests::test_split_plane_edge_and_tail_lengths; do
+            cargo test --locked --offline --release -p hyperram_algebra --lib "$name" -- --exact | tee "$RUNNER_TEMP/vmem-scalar-test.log"
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/vmem-scalar-test.log"
+          done
